@@ -199,10 +199,18 @@ impl WorkspaceView {
     /// 今の Lua state で `f` を呼ぶ。エラーはステータスラインに出し、呼んだ後は描き直す。
     fn run_lua(&mut self, f: impl FnOnce(&Lua) -> mlua::Result<()>, cx: &mut Context<Self>) {
         if let Some(Err(err)) = self.lua.as_ref().map(|runtime| runtime.call(f)) {
-            self.config_errors.push(err);
+            self.push_lua_error(err);
         }
         self.start_timers(cx);
         cx.notify();
+    }
+
+    /// Lua で起きたエラーをステータスラインに出す。失敗し続ける `kugutsu.timer.every` などで
+    /// 一覧が際限なく伸びないよう、既にある同じエラーは足さない。
+    fn push_lua_error(&mut self, err: String) {
+        if !self.config_errors.contains(&err) {
+            self.config_errors.push(err);
+        }
     }
 
     /// Lua で予定した `kugutsu.timer` のタイマーを待ち始める。Lua を呼んだ後に毎回呼ぶ。
@@ -389,7 +397,7 @@ impl WorkspaceView {
                 match result {
                     Ok(commands) => commands,
                     Err(err) => {
-                        self.config_errors.push(err);
+                        self.push_lua_error(err);
                         return;
                     }
                 }
@@ -3183,11 +3191,39 @@ mod tests {
         assert!(cx.debug_bounds("config-error").is_none());
         advance(cx, 100);
         assert!(cx.debug_bounds("config-error").is_some());
-        advance(cx, 100);
-        assert_eq!(lua_global(&workspace, cx, "count"), 2);
+        advance(cx, 300);
+        assert_eq!(lua_global(&workspace, cx, "count"), 4);
+        // 同じエラーは何度起きても 1 件にする
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.config_errors.clone()),
+            vec!["init.lua:2: boom".to_string()]
+        );
+    }
+
+    #[gpui::test]
+    fn different_lua_errors_are_all_kept(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"count = 0
+            kugutsu.timer.every(100, function() count = count + 1; error("boom " .. count) end)"#,
+        );
+        advance(cx, 200);
         assert_eq!(
             workspace.read_with(cx, |workspace, _| workspace.config_error_message()),
-            Some("init.lua:2: boom (+1)".to_string())
+            Some("init.lua:2: boom 1 (+1)".to_string())
+        );
+    }
+
+    #[gpui::test]
+    fn repeated_mapping_errors_are_shown_once(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"kugutsu.keymap.set("<prefix>w", function() error("boom") end)"#,
+        );
+        cx.simulate_keystrokes("ctrl-b w ctrl-b w");
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.config_error_message()),
+            Some("init.lua:1: boom".to_string())
         );
     }
 

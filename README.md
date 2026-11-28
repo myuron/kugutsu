@@ -492,9 +492,10 @@ kugutsu.timer.after(500, function() --[[ ... ]] end)                       -- on
 refresh:stop()
 ```
 
-- `ms` must be a positive integer and `fn` a function; anything else is an error.
+- `ms` must be an integer between 1 and 2147483647 (about 24.8 days) and `fn` a function; anything else is an error.
 - The wait never blocks the UI, and `fn` runs on the main thread.
-- Errors raised by `fn` are shown in the status line. A repeating timer keeps running after an error.
+- Errors raised by `fn` are shown in the status line. A repeating timer keeps running after an error, and the same error is shown only once.
+- `kugutsu.action.*` can only be called from a key mapping, so calling it from `fn` is an error.
 - `:stop()` on a timer that has already stopped or fired does nothing.
 - `reload_config` stops every timer.
 

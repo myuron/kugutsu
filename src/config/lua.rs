@@ -258,19 +258,22 @@ fn start_timer(
     Ok(id)
 }
 
-/// タイマーの間隔（正の整数のミリ秒）。
+/// タイマーの間隔の上限（ミリ秒、約 24.8 日）。大きすぎる時間は gpui のタイマーで桁があふれる。
+const MAX_TIMER_MS: f64 = i32::MAX as f64;
+
+/// タイマーの間隔（1〜[`MAX_TIMER_MS`] の整数のミリ秒）。
 fn timer_delay(ms: &Value) -> Result<Duration, String> {
-    let expected = "expected a positive integer";
-    let number = match *ms {
-        Value::Integer(n) => n as f64,
-        Value::Number(n) => n,
+    let expected = format!("expected an integer between 1 and {MAX_TIMER_MS}");
+    let (number, shown) = match *ms {
+        // 大きな整数は f64 にすると丸まるので、メッセージにはそのまま出す
+        Value::Integer(n) => (n as f64, n.to_string()),
+        Value::Number(n) => (n, n.to_string()),
         ref other => return Err(format!("{expected}, got {}", lua_type_name(other))),
     };
-    if number.is_finite() && number.fract() == 0.0 && number > 0.0 {
-        Ok(Duration::from_millis(number as u64))
-    } else {
-        Err(format!("{expected}, got {number}"))
+    if !(number.fract() == 0.0 && (1.0..=MAX_TIMER_MS).contains(&number)) {
+        return Err(format!("{expected}, got {shown}"));
     }
+    Ok(Duration::from_millis(number as u64))
 }
 
 /// `init.lua` を評価した Lua。評価の後もビューが持ち、gpui のタスクなどから Lua を呼び戻す。
@@ -1794,16 +1797,21 @@ mod tests {
                 ("1.5", "1.5"),
                 ("0/0", "NaN"),
                 ("math.huge", "inf"),
+                ("2147483648", "2147483648"),
+                ("math.maxinteger", "92233720368547758"),
+                ("1e300", "1000000000"),
                 ("'x'", "string"),
                 ("nil", "nil"),
             ] {
                 eval_err(
                     &format!("\nkugutsu.timer.{name}({ms}, function() end)"),
                     &format!(
-                        "init.lua:2: kugutsu.timer.{name}: expected a positive integer, got {shown}"
+                        "init.lua:2: kugutsu.timer.{name}: expected an integer between 1 and 2147483647, got {shown}"
                     ),
                 );
             }
+            // 上限ちょうどは使える
+            eval_ok(&format!("kugutsu.timer.{name}(2147483647, function() end)"));
             for (f, shown) in [("nil", "nil"), ("1", "number"), ("{}", "table")] {
                 eval_err(
                     &format!("\nkugutsu.timer.{name}(10, {f})"),

@@ -18,7 +18,7 @@ use std::time::Duration;
 use mlua::Lua;
 
 use crate::agents::{AgentKind, AgentState};
-use crate::config::{Config, Loaded, Runtime};
+use crate::config::{Config, Loaded, Runtime, fire_timer};
 use crate::icons::{Icon, state_icon};
 use crate::panes::{Axis, Node, PaneId, Panes};
 use crate::tabs::Tabs;
@@ -159,7 +159,7 @@ impl WorkspaceView {
         } = config;
         let first = Self::create_pane(terminal, events, &config, window, cx);
         let ui_font = resolve_ui_font(&config, window);
-        let this = Self {
+        let mut this = Self {
             workspaces: Tabs::new(Workspace::new(first)),
             keymap: PrefixKeymap::new(config.prefix.clone(), config.keymap.clone()),
             config,
@@ -178,6 +178,8 @@ impl WorkspaceView {
             tab_scroll: ScrollHandle::new(),
             _agent_poll: Self::poll_agents(window, cx),
         };
+        // `init.lua` とプラグインが予定したタイマー
+        this.start_timers(cx);
         this.activate(window, cx);
         this
     }
@@ -199,24 +201,33 @@ impl WorkspaceView {
         if let Some(Err(err)) = self.lua.as_ref().map(|runtime| runtime.call(f)) {
             self.config_errors.push(err);
         }
+        self.start_timers(cx);
         cx.notify();
+    }
+
+    /// Lua で予定した `kugutsu.timer` のタイマーを待ち始める。Lua を呼んだ後に毎回呼ぶ。
+    fn start_timers(&mut self, cx: &mut Context<Self>) {
+        let Some(runtime) = &self.lua else {
+            return;
+        };
+        for (id, delay) in runtime.take_scheduled_timers() {
+            let timer = cx.background_executor().timer(delay);
+            self.spawn_lua(timer, move |lua, ()| fire_timer(lua, id), cx);
+        }
     }
 
     /// `work` を待ってから、その結果でメインスレッドの Lua を呼び戻す（`then`）。
     /// 待っている間に `reload_config` したら、タスクを止めて `then` は呼ばない。
-    // `kugutsu.timer`（#62）と `kugutsu.system`（#63）で使う
-    #[allow(dead_code)]
     fn spawn_lua<T: 'static>(
         &mut self,
         work: impl Future<Output = T> + 'static,
         then: impl FnOnce(&Lua, T) -> mlua::Result<()> + 'static,
-        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let generation = self.lua_generation;
         let id = self.next_lua_task;
         self.next_lua_task += 1;
-        let task = cx.spawn_in(window, async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let value = work.await;
             this.update(cx, |this, cx| {
                 if this.lua_generation != generation {
@@ -373,7 +384,9 @@ impl WorkspaceView {
             Action::Lua(callback) => {
                 // 関数が Lua から書き換えた状態を描き直す
                 cx.notify();
-                match callback.call() {
+                let result = callback.call();
+                self.start_timers(cx);
+                match result {
                     Ok(commands) => commands,
                     Err(err) => {
                         self.config_errors.push(err);
@@ -461,6 +474,7 @@ impl WorkspaceView {
         self.config = config;
         self.config_errors = errors;
         self.missing_plugins = missing_plugins;
+        self.start_timers(cx);
         cx.notify();
     }
 
@@ -3003,12 +3017,11 @@ mod tests {
         delay: Duration,
         source: &'static str,
     ) {
-        workspace.update_in(cx, |workspace, window, cx| {
+        workspace.update(cx, |workspace, cx| {
             let timer = cx.background_executor().timer(delay);
             workspace.spawn_lua(
                 timer,
                 move |lua, ()| lua.load(source).set_name("=callback").exec(),
-                window,
                 cx,
             );
         });
@@ -3077,7 +3090,7 @@ mod tests {
     fn reload_discards_callbacks_of_the_old_runtime(cx: &mut TestAppContext) {
         let (workspace, cx, _source) = open_reloadable_workspace(cx, "");
         let called = Rc::new(Cell::new(false));
-        workspace.update_in(cx, |workspace, window, cx| {
+        workspace.update(cx, |workspace, cx| {
             let timer = cx.background_executor().timer(Duration::from_millis(100));
             let called = called.clone();
             workspace.spawn_lua(
@@ -3086,7 +3099,6 @@ mod tests {
                     called.set(true);
                     Ok(())
                 },
-                window,
                 cx,
             );
         });
@@ -3107,6 +3119,116 @@ mod tests {
         *source.borrow_mut() = "x = 2".into();
         cx.simulate_keystrokes("ctrl-b r");
         assert_eq!(lua_global(&workspace, cx, "x"), 2);
+    }
+
+    /// 時計を `ms` ミリ秒進め、その間に動くタスクを全部動かす。
+    fn advance(cx: &mut VisualTestContext, ms: u64) {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn timer_every_from_init_lua_fires_repeatedly(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            "count = 0\nkugutsu.timer.every(100, function() count = count + 1 end)",
+        );
+        cx.run_until_parked();
+        assert_eq!(lua_global(&workspace, cx, "count"), 0);
+        advance(cx, 99);
+        assert_eq!(lua_global(&workspace, cx, "count"), 0);
+        advance(cx, 1);
+        assert_eq!(lua_global(&workspace, cx, "count"), 1);
+        advance(cx, 100);
+        assert_eq!(lua_global(&workspace, cx, "count"), 2);
+        advance(cx, 300);
+        assert_eq!(lua_global(&workspace, cx, "count"), 5);
+    }
+
+    #[gpui::test]
+    fn timer_after_fires_once(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            "count = 0\nkugutsu.timer.after(100, function() count = count + 1 end)",
+        );
+        advance(cx, 100);
+        assert_eq!(lua_global(&workspace, cx, "count"), 1);
+        advance(cx, 500);
+        assert_eq!(lua_global(&workspace, cx, "count"), 1);
+    }
+
+    #[gpui::test]
+    fn stopped_timers_do_not_fire(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"count = 0
+            local handle = kugutsu.timer.every(100, function() count = count + 1 end)
+            kugutsu.keymap.set("<prefix>s", function() handle:stop() end)"#,
+        );
+        advance(cx, 100);
+        assert_eq!(lua_global(&workspace, cx, "count"), 1);
+        cx.simulate_keystrokes("ctrl-b s");
+        advance(cx, 500);
+        assert_eq!(lua_global(&workspace, cx, "count"), 1);
+    }
+
+    #[gpui::test]
+    fn timer_errors_are_shown_and_every_keeps_running(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"count = 0
+            kugutsu.timer.every(100, function() count = count + 1; error("boom") end)"#,
+        );
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("config-error").is_none());
+        advance(cx, 100);
+        assert!(cx.debug_bounds("config-error").is_some());
+        advance(cx, 100);
+        assert_eq!(lua_global(&workspace, cx, "count"), 2);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.config_error_message()),
+            Some("init.lua:2: boom (+1)".to_string())
+        );
+    }
+
+    #[gpui::test]
+    fn timers_can_be_started_from_mappings_and_callbacks(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"count = 0
+            kugutsu.keymap.set("<prefix>t", function()
+                kugutsu.timer.after(100, function()
+                    count = count + 1
+                    kugutsu.timer.after(100, function() count = count + 10 end)
+                end)
+            end)"#,
+        );
+        cx.simulate_keystrokes("ctrl-b t");
+        advance(cx, 100);
+        assert_eq!(lua_global(&workspace, cx, "count"), 1);
+        advance(cx, 100);
+        assert_eq!(lua_global(&workspace, cx, "count"), 11);
+    }
+
+    #[gpui::test]
+    fn reload_stops_every_timer(cx: &mut TestAppContext) {
+        let (workspace, cx, source) = open_reloadable_workspace(
+            cx,
+            r#"kugutsu.timer.every(100, function() error("old") end)"#,
+        );
+        advance(cx, 100);
+        assert!(
+            workspace
+                .read_with(cx, |workspace, _| workspace.config_error_message())
+                .is_some()
+        );
+        *source.borrow_mut() = "".into();
+        cx.simulate_keystrokes("ctrl-b r");
+        advance(cx, 500);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.config_error_message()),
+            None
+        );
     }
 
     #[gpui::test]

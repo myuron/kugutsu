@@ -19,7 +19,7 @@ use crate::theme::Theme;
 
 #[cfg(test)]
 pub use lua::evaluate;
-pub use lua::{LuaCallback, Runtime, evaluate_spec, evaluate_with};
+pub use lua::{LuaCallback, Runtime, evaluate_spec, evaluate_with, fire_timer};
 pub(crate) use lua::{error_message, lua_type_name};
 
 /// 設定ファイルの名前（エラー表示にも使う）。

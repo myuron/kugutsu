@@ -2,8 +2,10 @@
 //! 検証して [`Config`] に書き込み、`kugutsu.plugins.setup` で宣言したプラグインを読み込む。
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::Keystroke;
 use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
@@ -21,7 +23,8 @@ use crate::theme;
 /// 不正な値ならエラーメッセージを返す。`error(..., 2)` で呼び出した行をエラー位置にする。
 const PRELUDE: &str = r#"
 local set, get, ui_set, ui_get, keymap_set, keymap_del, action, action_names, plugins_setup,
-    theme_register, json_decode, json_encode, json_array, json_null, sidebar_functions = ...
+    theme_register, json_decode, json_encode, json_array, json_null, sidebar_functions,
+    timer_functions = ...
 local function check(err)
     if err then error(err, 3) end
 end
@@ -89,6 +92,18 @@ for _, name in ipairs({ "set", "del", "toggle", "show", "hide" }) do
         check(f(...))
     end
 end
+-- 予定したタイマーを `:stop()` で止めるハンドル
+local function timer(name, repeating)
+    return function(ms, fn)
+        local id, err = timer_functions.start(name, ms, fn, repeating)
+        check(err)
+        return {
+            stop = function()
+                timer_functions.stop(id)
+            end,
+        }
+    end
+end
 kugutsu = {
     opt = opt,
     ui = ui,
@@ -98,6 +113,10 @@ kugutsu = {
     theme = theme,
     json = json,
     sidebar = sidebar,
+    timer = {
+        every = timer("every", true),
+        after = timer("after", false),
+    },
 }
 -- Lua 5.4 の require はローダーのデータ（ファイルのパス）も返すので、
 -- `setup({ "a/b", require("plugins.ui") })` のように table の最後に書いても値が 1 つになるようにする
@@ -166,6 +185,94 @@ impl PartialEq for LuaCallback {
     }
 }
 
+/// `kugutsu.timer.every` / `after` で作ったタイマーの番号。
+pub type TimerId = u64;
+
+/// Lua state の app data に置くタイマー。Lua は予定を積むだけで、待つのはビュー
+/// （[`Runtime::take_scheduled_timers`] で取り出し、待ち終えたら [`fire_timer`] を呼ぶ）。
+#[derive(Default)]
+struct Timers {
+    next_id: TimerId,
+    /// 止めていないタイマー。発火した `after` と `stop` したものは消す。
+    active: HashMap<TimerId, Timer>,
+    /// まだビューに渡していない、待ち始めるタイマーと待つ時間。
+    scheduled: Vec<(TimerId, Duration)>,
+}
+
+struct Timer {
+    /// mlua の値は Lua を弱参照で持つので、app data に置いても循環参照にならない。
+    function: Function,
+    delay: Duration,
+    repeating: bool,
+}
+
+/// 待ち終えたタイマー `id` の関数を呼ぶ。止めたタイマー・発火済みの `after` なら何もしない。
+/// `every` は呼ぶ前に予定を積み直すので、関数がエラーでも続き、関数の中で止められる。
+pub fn fire_timer(lua: &Lua, id: TimerId) -> mlua::Result<()> {
+    let function = {
+        let Some(mut timers) = lua.app_data_mut::<Timers>() else {
+            return Ok(());
+        };
+        let Some(timer) = timers.active.get(&id) else {
+            return Ok(());
+        };
+        let (function, delay, repeating) = (timer.function.clone(), timer.delay, timer.repeating);
+        if repeating {
+            timers.scheduled.push((id, delay));
+        } else {
+            timers.active.remove(&id);
+        }
+        function
+    };
+    // 関数の中でタイマーを作ったり止めたりできるよう、app data の借用を外してから呼ぶ
+    function.call(())
+}
+
+/// `kugutsu.timer.<name>(ms, fn)` の引数を検証してタイマーを予定する。
+fn start_timer(
+    lua: &Lua,
+    name: &str,
+    ms: &Value,
+    function: Value,
+    repeating: bool,
+) -> Result<TimerId, String> {
+    let path = format!("kugutsu.timer.{name}");
+    let delay = timer_delay(ms).map_err(|reason| format!("{path}: {reason}"))?;
+    let Value::Function(function) = function else {
+        return Err(type_error(&path, "function", &function));
+    };
+    let mut timers = lua
+        .app_data_mut::<Timers>()
+        .ok_or_else(|| format!("{path}: timers are not available"))?;
+    let id = timers.next_id;
+    timers.next_id += 1;
+    timers.active.insert(
+        id,
+        Timer {
+            function,
+            delay,
+            repeating,
+        },
+    );
+    timers.scheduled.push((id, delay));
+    Ok(id)
+}
+
+/// タイマーの間隔（正の整数のミリ秒）。
+fn timer_delay(ms: &Value) -> Result<Duration, String> {
+    let expected = "expected a positive integer";
+    let number = match *ms {
+        Value::Integer(n) => n as f64,
+        Value::Number(n) => n,
+        ref other => return Err(format!("{expected}, got {}", lua_type_name(other))),
+    };
+    if number.is_finite() && number.fract() == 0.0 && number > 0.0 {
+        Ok(Duration::from_millis(number as u64))
+    } else {
+        Err(format!("{expected}, got {number}"))
+    }
+}
+
 /// `init.lua` を評価した Lua。評価の後もビューが持ち、gpui のタスクなどから Lua を呼び戻す。
 #[derive(Clone)]
 pub struct Runtime {
@@ -183,6 +290,14 @@ impl Runtime {
     /// メインスレッドで Lua を呼ぶ。エラーはスタックトレースを落としたメッセージで返す。
     pub fn call(&self, f: impl FnOnce(&Lua) -> mlua::Result<()>) -> Result<(), String> {
         f(&self.lua).map_err(|err| error_message(&err))
+    }
+
+    /// 前に呼んでから予定されたタイマーと待つ時間を取り出す。
+    pub fn take_scheduled_timers(&self) -> Vec<(TimerId, Duration)> {
+        self.lua
+            .app_data_mut::<Timers>()
+            .map(|mut timers| std::mem::take(&mut timers.scheduled))
+            .unwrap_or_default()
     }
 }
 
@@ -363,6 +478,22 @@ fn prepare(
         lua.create_function(|lua, value: Value| Ok(split(json::encode(lua, &value))))?;
     let json_array =
         lua.create_function(|lua, value: Value| Ok(split(json::array(lua, &value))))?;
+    lua.set_app_data(Timers::default());
+    let timer_start = lua.create_function(
+        |lua, (name, ms, function, repeating): (String, Value, Value, bool)| {
+            Ok(split(start_timer(lua, &name, &ms, function, repeating)))
+        },
+    )?;
+    let timer_stop = lua.create_function(|lua, id: TimerId| {
+        // ビューがまだ受け取っていない予定も取り消す。受け取り済みなら、待ち終えても何もしない
+        if let Some(mut timers) = lua.app_data_mut::<Timers>() {
+            timers.active.remove(&id);
+            timers.scheduled.retain(|&(scheduled, _)| scheduled != id);
+        }
+        Ok(())
+    })?;
+    // mlua の引数の組は 16 個までなので、table にまとめて渡す
+    let timer_functions = lua.create_table_from([("start", timer_start), ("stop", timer_stop)])?;
     lua.load(PRELUDE).set_name("=prelude").call::<()>((
         set,
         get,
@@ -379,6 +510,7 @@ fn prepare(
         json_array,
         lua.null(),
         sidebar::functions(lua, sidebar)?,
+        timer_functions,
     ))?;
     LuaPath::install(lua, paths.map(|paths| paths.config_dir.as_path()))
 }
@@ -1520,6 +1652,170 @@ mod tests {
             })
             .unwrap();
         assert_eq!(x, 41);
+    }
+
+    /// `init.lua` を評価した Runtime と、その中で予定されたタイマー。
+    fn timers(source: &str) -> (Runtime, Vec<(TimerId, Duration)>) {
+        let loaded = eval(source);
+        assert_eq!(loaded.errors, Vec::<String>::new());
+        let runtime = loaded.runtime.expect("runtime");
+        let scheduled = runtime.take_scheduled_timers();
+        (runtime, scheduled)
+    }
+
+    fn fire(runtime: &Runtime, id: TimerId) -> Result<(), String> {
+        runtime.call(|lua| fire_timer(lua, id))
+    }
+
+    fn global(runtime: &Runtime, name: &str) -> i64 {
+        let mut value = 0;
+        runtime
+            .call(|lua| {
+                value = lua.globals().get(name)?;
+                Ok(())
+            })
+            .unwrap();
+        value
+    }
+
+    #[test]
+    fn timer_after_fires_once() {
+        let (runtime, scheduled) =
+            timers("count = 0\nkugutsu.timer.after(250, function() count = count + 1 end)");
+        assert_eq!(scheduled.len(), 1);
+        let (id, delay) = scheduled[0];
+        assert_eq!(delay, Duration::from_millis(250));
+        assert_eq!(global(&runtime, "count"), 0);
+        fire(&runtime, id).unwrap();
+        assert_eq!(global(&runtime, "count"), 1);
+        assert_eq!(runtime.take_scheduled_timers(), vec![]);
+        // 発火済みのタイマーは何もしない
+        fire(&runtime, id).unwrap();
+        assert_eq!(global(&runtime, "count"), 1);
+    }
+
+    #[test]
+    fn timer_every_is_scheduled_again_after_firing() {
+        let (runtime, scheduled) =
+            timers("count = 0\nkugutsu.timer.every(100, function() count = count + 1 end)");
+        let (id, delay) = scheduled[0];
+        assert_eq!(delay, Duration::from_millis(100));
+        for expected in 1..=3 {
+            fire(&runtime, id).unwrap();
+            assert_eq!(global(&runtime, "count"), expected);
+            assert_eq!(runtime.take_scheduled_timers(), vec![(id, delay)]);
+        }
+    }
+
+    #[test]
+    fn stopped_timers_do_nothing() {
+        let (runtime, scheduled) = timers(
+            r#"count = 0
+            after = kugutsu.timer.after(10, function() count = count + 1 end)
+            every = kugutsu.timer.every(10, function() count = count + 1 end)"#,
+        );
+        assert_eq!(scheduled.len(), 2);
+        // ビューが待ち始めた後に止める。2 回止めても何もしない
+        runtime
+            .call(|lua| lua.load("after:stop() every:stop() every:stop()").exec())
+            .unwrap();
+        for (id, _) in scheduled {
+            fire(&runtime, id).unwrap();
+        }
+        assert_eq!(global(&runtime, "count"), 0);
+        assert_eq!(runtime.take_scheduled_timers(), vec![]);
+    }
+
+    #[test]
+    fn timers_stopped_before_they_are_taken_are_not_scheduled() {
+        let (_, scheduled) = timers("kugutsu.timer.every(10, function() end):stop()");
+        assert_eq!(scheduled, vec![]);
+    }
+
+    #[test]
+    fn stopping_a_fired_timer_does_nothing() {
+        let (runtime, scheduled) = timers("handle = kugutsu.timer.after(10, function() end)");
+        fire(&runtime, scheduled[0].0).unwrap();
+        runtime
+            .call(|lua| lua.load("handle:stop() handle.stop()").exec())
+            .unwrap();
+    }
+
+    #[test]
+    fn timer_can_stop_itself_from_its_callback() {
+        let (runtime, scheduled) = timers(
+            r#"count = 0
+            local handle
+            handle = kugutsu.timer.every(10, function()
+                count = count + 1
+                if count == 2 then handle:stop() end
+            end)"#,
+        );
+        let id = scheduled[0].0;
+        fire(&runtime, id).unwrap();
+        assert_eq!(runtime.take_scheduled_timers().len(), 1);
+        fire(&runtime, id).unwrap();
+        assert_eq!(runtime.take_scheduled_timers(), vec![]);
+        fire(&runtime, id).unwrap();
+        assert_eq!(global(&runtime, "count"), 2);
+    }
+
+    #[test]
+    fn timer_callbacks_can_start_timers() {
+        let (runtime, scheduled) = timers(
+            r#"count = 0
+            kugutsu.timer.after(10, function()
+                kugutsu.timer.after(20, function() count = count + 1 end)
+            end)"#,
+        );
+        fire(&runtime, scheduled[0].0).unwrap();
+        let next = runtime.take_scheduled_timers();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].1, Duration::from_millis(20));
+        fire(&runtime, next[0].0).unwrap();
+        assert_eq!(global(&runtime, "count"), 1);
+    }
+
+    #[test]
+    fn timer_errors_are_returned_and_every_keeps_running() {
+        let (runtime, scheduled) =
+            timers("kugutsu.timer.every(10, function()\nerror('boom')\nend)");
+        let id = scheduled[0].0;
+        assert_eq!(fire(&runtime, id), Err("init.lua:2: boom".to_string()));
+        assert_eq!(runtime.take_scheduled_timers().len(), 1);
+    }
+
+    #[test]
+    fn invalid_timer_arguments_are_errors() {
+        for name in ["every", "after"] {
+            for (ms, shown) in [
+                ("0", "0"),
+                ("-1", "-1"),
+                ("1.5", "1.5"),
+                ("0/0", "NaN"),
+                ("math.huge", "inf"),
+                ("'x'", "string"),
+                ("nil", "nil"),
+            ] {
+                eval_err(
+                    &format!("\nkugutsu.timer.{name}({ms}, function() end)"),
+                    &format!(
+                        "init.lua:2: kugutsu.timer.{name}: expected a positive integer, got {shown}"
+                    ),
+                );
+            }
+            for (f, shown) in [("nil", "nil"), ("1", "number"), ("{}", "table")] {
+                eval_err(
+                    &format!("\nkugutsu.timer.{name}(10, {f})"),
+                    &format!("init.lua:2: kugutsu.timer.{name}: expected function, got {shown}"),
+                );
+            }
+        }
+        let loaded = eval("kugutsu.timer.after(0, function() end)");
+        assert_eq!(
+            loaded.runtime.expect("runtime").take_scheduled_timers(),
+            vec![]
+        );
     }
 
     #[test]

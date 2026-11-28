@@ -481,6 +481,23 @@ end, { desc = "Toggle usage" })
 - An `id` that is not a non-empty string, a `title` that is not a string, `lines` that is not a list of strings, unknown keys, and `del` / `toggle` / `show` / `hide` with an unknown `id` are errors.
 - `reload_config` clears the sections, and `init.lua` and the plugins set them again. A section hidden before the reload stays hidden when the same `id` is set again.
 
+### Timers
+
+`kugutsu.timer` runs Lua periodically or after a delay, e.g. to refresh something every minute. Timers can be started while `init.lua` and `plugin/*.lua` are evaluated, from mapped functions and from other callbacks.
+
+```lua
+local refresh = kugutsu.timer.every(60 * 1000, function() --[[ ... ]] end) -- every minute
+kugutsu.timer.after(500, function() --[[ ... ]] end)                       -- once, after 500 ms
+
+refresh:stop()
+```
+
+- `ms` must be a positive integer and `fn` a function; anything else is an error.
+- The wait never blocks the UI, and `fn` runs on the main thread.
+- Errors raised by `fn` are shown in the status line. A repeating timer keeps running after an error.
+- `:stop()` on a timer that has already stopped or fired does nothing.
+- `reload_config` stops every timer.
+
 ### External plugins (Nix)
 
 A symlink or a directory without `.git` under `$XDG_DATA_HOME/kugutsu/plugins/` is **external**: `kugutsu install` never clones, checks out or removes it, and Kugutsu loads it like any other plugin when its name is in the spec. This way plugins can be provided from the Nix store, and the same `init.lua` works on machines with and without Nix.

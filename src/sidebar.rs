@@ -9,7 +9,52 @@ use std::collections::HashSet;
 pub struct Section {
     pub id: String,
     pub title: String,
-    pub lines: Vec<String>,
+    pub body: Body,
+}
+
+/// セクションの中身。`lines`（文字列の行）か `items`（構造化した項目）のどちらか。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Body {
+    Lines(Vec<String>),
+    Items(Vec<Item>),
+}
+
+/// `items` の 1 項目。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    /// 項目をまとめる角丸の箱。入れ子にはできない（parse で弾く）。
+    Card(Vec<Item>),
+    /// ラベル・大きな値・注記。
+    Stat {
+        label: String,
+        value: String,
+        note: Option<String>,
+    },
+    /// 左に見出し、右に値。
+    Heading { text: String, value: Option<String> },
+    /// 横棒グラフ。`highlight` は強調する棒の 1 始まりの番号。
+    Bars {
+        bars: Vec<Bar>,
+        highlight: Option<usize>,
+    },
+    /// `lines` の 1 行と同じ。
+    Text(String),
+}
+
+/// 横棒グラフの 1 本。`value` は 0 以上の有限の数。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bar {
+    pub label: String,
+    pub value: f64,
+    pub text: Option<String>,
+}
+
+/// 各棒の長さの割合（最大の `value` を 1.0 とする）。最大が 0 なら全部 0.0。
+pub fn fractions(bars: &[Bar]) -> Vec<f64> {
+    let max = bars.iter().map(|bar| bar.value).fold(0.0, f64::max);
+    bars.iter()
+        .map(|bar| if max > 0.0 { bar.value / max } else { 0.0 })
+        .collect()
 }
 
 /// セクションの一覧と、隠しているセクションの id。
@@ -93,8 +138,26 @@ mod tests {
         Section {
             id: id.into(),
             title: id.to_uppercase(),
-            lines: lines.iter().map(|line| line.to_string()).collect(),
+            body: Body::Lines(lines.iter().map(|line| line.to_string()).collect()),
         }
+    }
+
+    fn bars(values: &[f64]) -> Vec<Bar> {
+        values
+            .iter()
+            .map(|&value| Bar {
+                label: String::new(),
+                value,
+                text: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fractions_are_scaled_to_the_largest_value() {
+        assert_eq!(fractions(&bars(&[2.0, 8.0, 0.0])), [0.25, 1.0, 0.0]);
+        assert_eq!(fractions(&bars(&[0.0, 0.0])), [0.0, 0.0]);
+        assert_eq!(fractions(&[]), Vec::<f64>::new());
     }
 
     fn visible(sidebar: &Sidebar) -> Vec<Section> {

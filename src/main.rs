@@ -6,6 +6,7 @@ mod icons;
 mod panes;
 mod plugins;
 mod sidebar;
+mod sidebar_view;
 mod tabs;
 mod terminal;
 mod terminal_view;

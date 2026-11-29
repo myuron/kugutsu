@@ -85,12 +85,20 @@ pub struct UiColors {
     pub overlay_background: u32,
     /// ペインやモーダルの枠（既定: `bar_border`）。
     pub strong_border: u32,
+    /// サイドバーの棒グラフの溝（既定: `bar_border`）。
+    pub chart_track: u32,
+    /// 棒グラフの棒（既定: `inactive_foreground` を `bar_background` へ寄せた色）。
+    pub chart_fill: u32,
+    /// 強調する棒・stat や heading の値（既定: `prefix_indicator`）。
+    pub chart_highlight: u32,
 }
 
 /// `raised_background` を省略したときに `bar_background` を `foreground` へ寄せる割合。
 const RAISED_MIX: f32 = 0.06;
 /// `overlay_background` を省略したときの割合。
 const OVERLAY_MIX: f32 = 0.1;
+/// `chart_fill` を省略したときに `inactive_foreground` を `bar_background` へ寄せる割合。
+const CHART_FILL_MIX: f32 = 0.4;
 
 /// 色 `a` と `b` を `t`（0.0 で `a`、1.0 で `b`）の割合で混ぜる。
 pub fn mix(a: u32, b: u32, t: f32) -> u32 {
@@ -277,6 +285,9 @@ ui_patch!(
     raised_background,
     overlay_background,
     strong_border,
+    chart_track,
+    chart_fill,
+    chart_highlight,
 );
 
 impl UiPatch {
@@ -285,6 +296,14 @@ impl UiPatch {
         self.foreground = self.foreground.or(terminal_foreground);
         self.accent = self.accent.or(self.active_pane_border);
         self.strong_border = self.strong_border.or(self.bar_border);
+        self.chart_track = self.chart_track.or(self.bar_border);
+        self.chart_highlight = self.chart_highlight.or(self.prefix_indicator);
+        if let (Some(inactive), Some(background)) = (self.inactive_foreground, self.bar_background)
+        {
+            self.chart_fill = self
+                .chart_fill
+                .or(Some(mix(inactive, background, CHART_FILL_MIX)));
+        }
         if let (Some(background), Some(foreground)) = (self.bar_background, self.foreground) {
             self.raised_background = self
                 .raised_background
@@ -303,6 +322,9 @@ impl UiPatch {
             raised_background: None,
             overlay_background: None,
             strong_border: None,
+            chart_track: None,
+            chart_fill: None,
+            chart_highlight: None,
             ..self.clone()
         }
     }
@@ -598,6 +620,9 @@ mod tests {
                 raised_background: 0x111213,
                 overlay_background: 0x18191b,
                 strong_border: 0x222326,
+                chart_track: 0x1a1b1d,
+                chart_fill: mix(0x808080, 0x060606, CHART_FILL_MIX),
+                chart_highlight: 0xececec,
             }
         );
     }
@@ -644,17 +669,25 @@ mod tests {
             mix(0x000000, 0xd4d4d4, OVERLAY_MIX)
         );
         assert_ne!(theme.ui.raised_background, theme.ui.bar_background);
+        assert_eq!(theme.ui.chart_track, 0x2b2b2b);
+        // 非アクティブな文字色を背景の方へ寄せる
+        assert_eq!(theme.ui.chart_fill, mix(0x8a8a8a, 0x000000, CHART_FILL_MIX));
+        assert_eq!(theme.ui.chart_highlight, 0xdcdcaa);
     }
 
     #[test]
     fn optional_ui_keys_override_the_fallbacks() {
         let source = LEGACY.replace(
             r##"error = "#f14c4c","##,
-            r##"error = "#f14c4c", accent = "#123456", raised_background = "#010203","##,
+            r##"error = "#f14c4c", accent = "#123456", raised_background = "#010203",
+            chart_track = "#040506", chart_fill = "#070809", chart_highlight = "#0a0b0c","##,
         );
         let theme = parse(&source, "legacy").unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(theme.ui.accent, 0x123456);
         assert_eq!(theme.ui.raised_background, 0x010203);
+        assert_eq!(theme.ui.chart_track, 0x040506);
+        assert_eq!(theme.ui.chart_fill, 0x070809);
+        assert_eq!(theme.ui.chart_highlight, 0x0a0b0c);
         // 指定しなかったものはフォールバックのまま
         assert_eq!(theme.ui.strong_border, 0x2b2b2b);
     }

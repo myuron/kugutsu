@@ -21,6 +21,7 @@ use crate::agents::{AgentKind, AgentState};
 use crate::config::{Config, Loaded, Runtime, fire_timer, run_command};
 use crate::icons::{Icon, state_icon};
 use crate::panes::{Axis, Node, PaneId, Panes};
+use crate::sidebar_view::render_section;
 use crate::tabs::Tabs;
 use crate::tabs::prefix::{Action, Command, KeyOutcome, PrefixKeymap};
 use crate::terminal::size::GridSize;
@@ -39,12 +40,12 @@ pub const INITIAL_SIZE: GridSize = GridSize {
 const DEFAULT_TITLE: &str = "kugutsu";
 /// タイトル未設定のタブに表示する名前。
 const UNTITLED_TAB: &str = "shell";
-const WORKSPACE_BAR_HEIGHT: f32 = 34.0;
+pub(crate) const WORKSPACE_BAR_HEIGHT: f32 = 34.0;
 const TAB_BAR_HEIGHT: f32 = 34.0;
 /// UI の文字の大きさ（補足・本文・見出し）。
-const TEXT_SM: f32 = 11.0;
+pub(crate) const TEXT_SM: f32 = 11.0;
 const TEXT_MD: f32 = 12.0;
-const TEXT_LG: f32 = 13.0;
+pub(crate) const TEXT_LG: f32 = 13.0;
 /// working のアイコンが 1 回転する時間と、blocked のアイコンが点滅する周期。
 const SPINNER_PERIOD: Duration = Duration::from_millis(1200);
 const PULSE_PERIOD: Duration = Duration::from_millis(1600);
@@ -852,31 +853,7 @@ impl WorkspaceView {
         let ui = &self.config.theme.ui;
         let sections: Vec<_> = sidebar
             .visible()
-            .map(|section| {
-                let id = section.id.clone();
-                let title_selector = format!("plugin-section-{id}-title");
-                let lines = section.lines.iter().enumerate().map(|(index, line)| {
-                    let selector = format!("plugin-section-{id}-line-{}", index + 1);
-                    div()
-                        .debug_selector(move || selector)
-                        .px(px(14.0))
-                        .text_color(rgb(ui.foreground))
-                        .child(line.clone())
-                });
-                div()
-                    .debug_selector({
-                        let id = id.clone();
-                        move || format!("plugin-section-{id}")
-                    })
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .child(
-                        sidebar_heading(ui, section.title.clone())
-                            .debug_selector(move || title_selector),
-                    )
-                    .children(lines)
-            })
+            .map(|section| render_section(ui, section))
             .collect();
         if sections.is_empty() {
             return None;
@@ -3710,5 +3687,104 @@ mod tests {
             workspace.read_with(cx, |workspace, _| workspace.config_error_message()),
             Some("init.lua:1: kugutsu.sidebar.toggle: no section 'a'".to_string())
         );
+    }
+
+    #[gpui::test]
+    fn section_titles_are_header_rows_aligned_with_the_workspace_bar(cx: &mut TestAppContext) {
+        let (_workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"kugutsu.sidebar.set("a", { title = "A", lines = { "1" } })
+            kugutsu.sidebar.set("b", { title = "B", items = {} })"#,
+        );
+        cx.run_until_parked();
+        // `workspace-bar` は workspace ラインの内側のスクロール領域
+        let workspace_bar = bounds(cx, "workspace-bar");
+        let a = bounds(cx, "plugin-section-a-title");
+        assert_eq!(a.top(), bounds(cx, "plugin-sidebar").top());
+        assert!(a.top() <= workspace_bar.top() && workspace_bar.bottom() <= a.bottom());
+        assert_eq!(a.size.height, px(WORKSPACE_BAR_HEIGHT));
+        assert_eq!(
+            bounds(cx, "plugin-section-b-title").size.height,
+            px(WORKSPACE_BAR_HEIGHT)
+        );
+    }
+
+    /// card・stat・heading・bars・text を持つセクション `u`。
+    const ITEMS: &str = r#"kugutsu.sidebar.set("u", { title = "U", items = {
+      { type = "card", items = {
+        { type = "stat", label = "TODAY", value = "$1", note = "note" },
+      } },
+      { type = "card", items = {
+        { type = "heading", text = "WEEK", value = "$50.01" },
+        { type = "bars", highlight = 2, bars = {
+          { label = "Tuesday", value = 40, text = "$40" },
+          { label = "W", value = 10, text = "$10" },
+          { label = "T", value = 0 },
+          { label = "F", value = 0.01, text = "$0.01" },
+        } },
+      } },
+      { type = "text", text = "updated" },
+    } })"#;
+
+    #[gpui::test]
+    fn items_are_stacked_in_cards(cx: &mut TestAppContext) {
+        let (_workspace, cx) = open_workspace_with_init_lua(cx, ITEMS);
+        cx.run_until_parked();
+        let sidebar = bounds(cx, "plugin-sidebar");
+        let title = bounds(cx, "plugin-section-u-title");
+        let first = bounds(cx, "plugin-section-u-item-1");
+        let second = bounds(cx, "plugin-section-u-item-2");
+        let text = bounds(cx, "plugin-section-u-item-3");
+        assert!(title.bottom() <= first.top());
+        // 10px の間隔で縦に並び、左右に 10px の余白
+        assert_eq!(second.top() - first.bottom(), px(10.0));
+        assert_eq!(text.top() - second.bottom(), px(10.0));
+        assert_eq!(sidebar.right() - first.right(), px(10.0));
+        assert_eq!(first.size.width, second.size.width);
+        assert!(first.contains(&bounds(cx, "plugin-section-u-item-1-1").center()));
+        let heading = bounds(cx, "plugin-section-u-item-2-1");
+        let chart = bounds(cx, "plugin-section-u-item-2-2");
+        assert!(second.contains(&heading.center()) && second.contains(&chart.center()));
+        assert!(heading.bottom() <= chart.top());
+        assert!(sidebar.contains(&text.center()));
+    }
+
+    #[gpui::test]
+    fn bars_are_scaled_to_the_largest_value(cx: &mut TestAppContext) {
+        let (_workspace, cx) = open_workspace_with_init_lua(cx, ITEMS);
+        cx.run_until_parked();
+        let tracks = [
+            bounds(cx, "plugin-section-u-item-2-2-bar-1-track"),
+            bounds(cx, "plugin-section-u-item-2-2-bar-2-track"),
+            bounds(cx, "plugin-section-u-item-2-2-bar-3-track"),
+            bounds(cx, "plugin-section-u-item-2-2-bar-4-track"),
+        ];
+        // ラベルの列は一番長いラベルの幅で、溝は揃う
+        let longest = bounds(cx, "plugin-section-u-item-2-2-bar-1-label");
+        let short = bounds(cx, "plugin-section-u-item-2-2-bar-2-label");
+        assert!(short.size.width < longest.size.width);
+        for track in &tracks {
+            assert_eq!(track.left(), tracks[0].left());
+            assert_eq!(track.size.width, tracks[0].size.width);
+            assert_eq!(track.size.height, px(8.0));
+            assert!(track.left() > longest.right());
+        }
+        assert!(tracks[0].top() < tracks[1].top());
+        let width = tracks[0].size.width;
+        let fill = |cx: &mut VisualTestContext, selector| bounds(cx, selector).size.width;
+        assert_eq!(fill(cx, "plugin-section-u-item-2-2-bar-1-fill"), width);
+        let quarter = fill(cx, "plugin-section-u-item-2-2-bar-2-fill") / width;
+        assert!((quarter - 0.25).abs() < 0.01, "{quarter}");
+        // 0 は溝だけ、小さい正の値も 3px は描く
+        assert!(
+            cx.debug_bounds("plugin-section-u-item-2-2-bar-3-fill")
+                .is_none()
+        );
+        assert_eq!(fill(cx, "plugin-section-u-item-2-2-bar-4-fill"), px(3.0));
+        // 値の文字は右に揃える
+        let text = bounds(cx, "plugin-section-u-item-2-2-bar-1-text");
+        let other = bounds(cx, "plugin-section-u-item-2-2-bar-2-text");
+        assert_eq!(text.right(), other.right());
+        assert!(text.left() > tracks[0].right());
     }
 }

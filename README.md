@@ -249,6 +249,9 @@ return {
     raised_background = "#111213",   -- active items
     overlay_background = "#18191b",  -- which-key and the key binding list
     strong_border = "#222326",       -- borders of panes and floating panels
+    chart_track = "#1a1b1d",         -- tracks of bar charts in the right sidebar
+    chart_fill = "#4f4f4f",          -- bars of bar charts
+    chart_highlight = "#ececec",     -- the highlighted bar and the values of stats and headings
   },
 }
 ```
@@ -262,6 +265,9 @@ Every key is optional. The keys in `terminal` and the first group of `ui` keys t
 | `raised_background` | `bar_background` mixed with 6% of `foreground` |
 | `overlay_background` | `bar_background` mixed with 10% of `foreground` |
 | `strong_border` | `bar_border` |
+| `chart_track` | `bar_border` |
+| `chart_fill` | `inactive_foreground` mixed with 40% of `bar_background` |
+| `chart_highlight` | `prefix_indicator` |
 
 Unknown keys, colors that are not `"#rrggbb"` and an `ansi` list without exactly 16 colors are errors. The theme's name is the file name; a `name` key is allowed but ignored.
 
@@ -473,13 +479,50 @@ kugutsu.keymap.set("<prefix>u", function()
 end, { desc = "Toggle usage" })
 ```
 
-- `kugutsu.sidebar.set(id, { title = "...", lines = { "...", ... } })` adds a section, or replaces the one with the same `id`. Both `title` and `lines` are required.
+- `kugutsu.sidebar.set(id, { title = "...", lines = { "...", ... } })` adds a section, or replaces the one with the same `id`. `title` is required, and exactly one of `lines` and `items` (see [Items](#items)) is given. The title is drawn as a header row as high as the workspace bar.
 - `kugutsu.sidebar.del(id)` removes a section.
 - `kugutsu.sidebar.toggle(id)` hides or shows a section without losing its content. `kugutsu.sidebar.show(id)` and `kugutsu.sidebar.hide(id)` set it explicitly. A hidden section keeps receiving `set` updates and shows the latest lines when shown again.
 - They can be called anywhere: while `init.lua` is evaluated, from mapped functions and from callbacks. Unlike `kugutsu.action`, they apply immediately.
 - Sections are listed in the order they were first set. The right sidebar is not shown when no section is visible.
-- An `id` that is not a non-empty string, a `title` that is not a string, `lines` that is not a list of strings, unknown keys, and `del` / `toggle` / `show` / `hide` with an unknown `id` are errors.
+- An `id` that is not a non-empty string, a `title` that is not a string, `lines` that is not a list of strings, both or neither of `lines` and `items`, unknown keys, and `del` / `toggle` / `show` / `hide` with an unknown `id` are errors.
 - `reload_config` clears the sections, and `init.lua` and the plugins set them again. A section hidden before the reload stays hidden when the same `id` is set again.
+
+#### Items
+
+Instead of `lines`, a section can hold `items`: cards, stats, headings and horizontal bar charts that Kugutsu draws itself, so amounts line up.
+
+```lua
+kugutsu.sidebar.set("ccusage", {
+  title = "ccusage",
+  items = {
+    { type = "card", items = {
+      { type = "stat", label = "TODAY", value = "$12.51", note = "−$14.95 vs yesterday" },
+    } },
+    { type = "card", items = {
+      { type = "heading", text = "LAST 3 MONTHS", value = "$559.75" },
+      { type = "bars", highlight = 3, bars = {
+        { label = "Sep", value = 0, text = "$0.00" },
+        { label = "Oct", value = 49.98, text = "$49.98" },
+        { label = "Nov", value = 509.77, text = "$509.77" },
+      } },
+    } },
+  },
+})
+```
+
+| `type` | Keys | Drawn as |
+| --- | --- | --- |
+| `card` | `items` | A rounded box with its items stacked inside. Cards cannot be nested |
+| `stat` | `label`, `value`, optional `note` | A small label, a large value in `chart_highlight` and a small note |
+| `heading` | `text`, optional `value` | A small heading on the left and its value in `chart_highlight` on the right |
+| `bars` | `bars = { { label = "...", value = <number>, text = "..." }, ... }` (`text` is optional), optional `highlight` | One row per bar: the label, a track with a fill of `value` scaled to the largest `value` of the list, and `text` aligned to the right |
+| `text` | `text` | One line of text, like an entry of `lines` |
+
+- Items are stacked with 10px gaps. Labels of a `bars` item share a column as wide as the longest label.
+- A positive `value` draws at least a 3px fill; `0` draws only the track.
+- `highlight` is the index (from 1) of the bar drawn in `chart_highlight`, with a brighter label and text. The other bars use `chart_fill` (see [Themes](#themes)).
+- Values and texts use tabular figures when the UI font supports them.
+- An item without a known `type`, missing or wrongly typed keys, unknown keys, a negative or non-finite `value`, a `highlight` outside `1..#bars`, and a `card` inside a `card` are errors. Errors name the item, e.g. `items[2].bars[1].value`.
 
 ### Timers
 

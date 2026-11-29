@@ -499,6 +499,28 @@ refresh:stop()
 - `:stop()` on a timer that has already stopped or fired does nothing.
 - `reload_config` stops every timer.
 
+### Running commands
+
+`kugutsu.system(cmd, callback)` runs an external command in the background and calls `callback` with its result when it exits. Kugutsu keeps responding while the command runs, so slow tools are fine.
+
+```lua
+kugutsu.system({ "ccusage", "daily", "--json" }, function(result)
+  if result.code ~= 0 then
+    error("ccusage failed: " .. result.stderr)
+  end
+  local data = kugutsu.json.decode(result.stdout)
+  -- ...
+end)
+```
+
+- `cmd` is a list of the program and its arguments. No shell is involved; the program is looked up in `PATH`. Use `{ "sh", "-c", "..." }` for pipes and redirections.
+- `callback` receives `{ code = <exit code>, stdout = <string>, stderr = <string> }`. The command gets no input (stdin is empty).
+- `code` is `nil` when the command could not be started (e.g. it is not in `PATH`; the reason is in `stderr`) or was killed by a signal. These are not errors.
+- `cmd` that is not a non-empty list of strings, or `callback` that is not a function, raises an error. Errors raised by `callback` are shown in the status line.
+- It can be called while `init.lua` and plugins are loading, from mapped functions and from callbacks.
+- `callback` is called as soon as the command exits. Processes it leaves running in the background keep running, but their output after that point is not captured, so redirect it (e.g. `sh -c "server >server.log 2>&1 &"`).
+- `reload_config` kills the commands still running, together with the processes they started (e.g. under `sh -c`), and their callbacks are not called.
+
 ### External plugins (Nix)
 
 A symlink or a directory without `.git` under `$XDG_DATA_HOME/kugutsu/plugins/` is **external**: `kugutsu install` never clones, checks out or removes it, and Kugutsu loads it like any other plugin when its name is in the spec. This way plugins can be provided from the Nix store, and the same `init.lua` works on machines with and without Nix.

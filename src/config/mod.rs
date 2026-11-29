@@ -6,6 +6,7 @@
 mod json;
 mod lua;
 mod sidebar;
+mod system;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ use crate::theme::Theme;
 pub use lua::evaluate;
 pub use lua::{LuaCallback, Runtime, evaluate_spec, evaluate_with, fire_timer};
 pub(crate) use lua::{error_message, lua_type_name};
+pub use system::run as run_command;
 
 /// 設定ファイルの名前（エラー表示にも使う）。
 pub const FILE_NAME: &str = "init.lua";

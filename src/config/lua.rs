@@ -11,6 +11,7 @@ use gpui::Keystroke;
 use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
 
 use super::sidebar::{self, SharedSidebar};
+use super::system::{self, SystemRequest};
 use super::{Config, Loaded, json};
 use crate::plugins::loader::{self, LuaPath};
 use crate::plugins::paths::Paths;
@@ -24,7 +25,8 @@ use crate::theme;
 const PRELUDE: &str = r#"
 local set, get, ui_set, ui_get, keymap_set, keymap_del, action, action_names, plugins_setup,
     theme_register, json_decode, json_encode, json_array, json_null, sidebar_functions,
-    timer_functions = ...
+    async_functions = ...
+local timer_functions, system = async_functions.timer, async_functions.system
 local function check(err)
     if err then error(err, 3) end
 end
@@ -117,6 +119,9 @@ kugutsu = {
         every = timer("every", true),
         after = timer("after", false),
     },
+    system = function(cmd, callback)
+        check(system(cmd, callback))
+    end,
 }
 -- Lua 5.4 の require はローダーのデータ（ファイルのパス）も返すので、
 -- `setup({ "a/b", require("plugins.ui") })` のように table の最後に書いても値が 1 つになるようにする
@@ -282,7 +287,11 @@ pub struct Runtime {
     lua: Rc<Lua>,
     /// `kugutsu.sidebar` で書き込んだ右サイドバーのセクション。
     sidebar: SharedSidebar,
+    system_requests: SystemQueue,
 }
+
+/// `kugutsu.system` で頼まれ、まだ起動していないコマンド。
+type SystemQueue = Rc<RefCell<Vec<SystemRequest>>>;
 
 impl Runtime {
     /// 右サイドバーのセクション。ビューは描画のたびに読む。
@@ -301,6 +310,11 @@ impl Runtime {
             .app_data_mut::<Timers>()
             .map(|mut timers| std::mem::take(&mut timers.scheduled))
             .unwrap_or_default()
+    }
+
+    /// `kugutsu.system` で頼まれたコマンドを取り出す。起動するのは呼んだ側。
+    pub fn take_system_requests(&self) -> Vec<SystemRequest> {
+        std::mem::take(&mut self.system_requests.borrow_mut())
     }
 }
 
@@ -346,10 +360,11 @@ fn evaluate_in(
     load_plugins: bool,
 ) -> (Loaded, Vec<Spec>) {
     let state = SharedState::default();
+    let system_requests = SystemQueue::default();
     let lua = Lua::new();
     let mut errors = Vec::new();
     let sidebar = SharedSidebar::default();
-    let lua_path = match prepare(&lua, &state, &sidebar, paths) {
+    let lua_path = match prepare(&lua, &state, &sidebar, &system_requests, paths) {
         Ok(lua_path) => {
             // `=` で始まる名前はそのままエラー位置に出る（`init.lua:3: ...`）
             let result = lua.load(source).set_name(format!("={chunk_name}")).exec();
@@ -417,6 +432,7 @@ fn evaluate_in(
         runtime: Some(Runtime {
             lua: Rc::new(lua),
             sidebar,
+            system_requests,
         }),
     };
     (loaded, specs)
@@ -427,6 +443,7 @@ fn prepare(
     lua: &Lua,
     state: &SharedState,
     sidebar: &SharedSidebar,
+    system_requests: &SystemQueue,
     paths: Option<&Paths>,
 ) -> mlua::Result<LuaPath> {
     let queue: ActionQueue = Rc::default();
@@ -495,8 +512,21 @@ fn prepare(
         }
         Ok(())
     })?;
-    // mlua の引数の組は 16 個までなので、table にまとめて渡す
     let timer_functions = lua.create_table_from([("start", timer_start), ("stop", timer_stop)])?;
+    let target = Rc::clone(system_requests);
+    let system = lua.create_function(move |_, (cmd, callback): (Value, Value)| {
+        Ok(match system::parse(&cmd, callback) {
+            Ok(request) => {
+                target.borrow_mut().push(request);
+                None
+            }
+            Err(err) => Some(err),
+        })
+    })?;
+    // mlua の引数の組は 16 個までなので、table にまとめて渡す
+    let async_functions = lua.create_table()?;
+    async_functions.set("timer", timer_functions)?;
+    async_functions.set("system", system)?;
     lua.load(PRELUDE).set_name("=prelude").call::<()>((
         set,
         get,
@@ -513,7 +543,7 @@ fn prepare(
         json_array,
         lua.null(),
         sidebar::functions(lua, sidebar)?,
-        timer_functions,
+        async_functions,
     ))?;
     LuaPath::install(lua, paths.map(|paths| paths.config_dir.as_path()))
 }
@@ -835,9 +865,11 @@ pub(crate) fn error_message(err: &mlua::Error) -> String {
 mod tests {
     use super::*;
     use crate::config::UiConfig;
+    use crate::config::system::SystemOutput;
     use crate::tabs::prefix::{Action, Binding, Keymap, Trigger};
     use crate::theme::Theme;
     use gpui::Keystroke;
+    use std::ffi::OsString;
 
     fn eval(source: &str) -> Loaded {
         evaluate(source, "init.lua")
@@ -1823,6 +1855,137 @@ mod tests {
         assert_eq!(
             loaded.runtime.expect("runtime").take_scheduled_timers(),
             vec![]
+        );
+    }
+
+    #[test]
+    fn system_queues_commands_without_running_them() {
+        let loaded = eval(
+            r#"kugutsu.system({ "ccusage", "daily", "--json" }, function() end)
+            kugutsu.system({ "true" }, function() end)"#,
+        );
+        assert_eq!(loaded.errors, Vec::<String>::new());
+        let runtime = loaded.runtime.expect("runtime");
+        let argvs: Vec<_> = runtime
+            .take_system_requests()
+            .into_iter()
+            .map(|request| request.argv)
+            .collect();
+        assert_eq!(
+            argvs,
+            [vec!["ccusage", "daily", "--json"], vec!["true"]]
+                .map(|argv| argv.into_iter().map(OsString::from).collect::<Vec<_>>())
+        );
+        // 取り出した分はキューから消える
+        assert!(runtime.take_system_requests().is_empty());
+    }
+
+    #[test]
+    fn system_keeps_arguments_that_are_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let runtime = eval(r#"kugutsu.system({ "cat", "caf\xe9.txt" }, function() end)"#)
+            .runtime
+            .expect("runtime");
+        let request = runtime.take_system_requests().pop().unwrap();
+        assert_eq!(
+            request.argv,
+            [
+                OsString::from("cat"),
+                OsString::from_vec(b"caf\xe9.txt".to_vec())
+            ]
+        );
+    }
+
+    #[test]
+    fn system_rejects_invalid_arguments() {
+        eval_err(
+            r#"kugutsu.system("ls", function() end)"#,
+            "init.lua:1: kugutsu.system: cmd: expected a non-empty list of strings, got string",
+        );
+        eval_err(
+            "kugutsu.system({}, function() end)",
+            "init.lua:1: kugutsu.system: cmd: expected a non-empty list of strings, got an empty table",
+        );
+        eval_err(
+            r#"kugutsu.system({ "echo", 1 }, function() end)"#,
+            "init.lua:1: kugutsu.system: cmd[2]: expected string, got number",
+        );
+        eval_err(
+            r#"kugutsu.system({ "echo", name = "x" }, function() end)"#,
+            "init.lua:1: kugutsu.system: cmd: expected a non-empty list of strings, got a table with key \"name\"",
+        );
+        eval_err(
+            r#"kugutsu.system({ "echo" })"#,
+            "init.lua:1: kugutsu.system: callback: expected function, got nil",
+        );
+    }
+
+    #[test]
+    fn system_errors_can_be_caught() {
+        let loaded = eval(
+            r#"local ok, err = pcall(kugutsu.system, 1, function() end)
+            assert(not ok)
+            assert(err:find("kugutsu.system", 1, true))"#,
+        );
+        assert_eq!(loaded.errors, Vec::<String>::new());
+        assert!(loaded.runtime.unwrap().take_system_requests().is_empty());
+    }
+
+    /// `init.lua` で 1 つだけ頼んだコマンドの callback を `output` で呼ぶ。
+    fn respond(source: &str, output: SystemOutput, check: impl FnOnce(&Lua) -> mlua::Result<()>) {
+        let runtime = eval(source).runtime.expect("runtime");
+        let mut requests = runtime.take_system_requests();
+        assert_eq!(requests.len(), 1);
+        let request = requests.pop().unwrap();
+        runtime
+            .call(|lua| {
+                request.respond(lua, output)?;
+                check(lua)
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn system_callbacks_receive_the_output() {
+        respond(
+            r#"kugutsu.system({ "x" }, function(result)
+                code, stdout, stderr = result.code, result.stdout, result.stderr
+            end)"#,
+            SystemOutput {
+                code: Some(2),
+                stdout: b"out\xff".to_vec(),
+                stderr: b"err".to_vec(),
+            },
+            |lua| {
+                let globals = lua.globals();
+                assert_eq!(globals.get::<i64>("code")?, 2);
+                // UTF-8 でない出力もそのまま渡す
+                assert_eq!(
+                    globals
+                        .get::<mlua::LuaString>("stdout")?
+                        .as_bytes()
+                        .to_vec(),
+                    b"out\xff"
+                );
+                assert_eq!(globals.get::<String>("stderr")?, "err");
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn system_callbacks_get_nil_code_when_there_is_none() {
+        respond(
+            r#"kugutsu.system({ "x" }, function(result) has_code = result.code ~= nil end)"#,
+            SystemOutput {
+                code: None,
+                stdout: Vec::new(),
+                stderr: b"x: not found".to_vec(),
+            },
+            |lua| {
+                assert!(!lua.globals().get::<bool>("has_code")?);
+                Ok(())
+            },
         );
     }
 

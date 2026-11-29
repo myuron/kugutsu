@@ -18,7 +18,7 @@ use std::time::Duration;
 use mlua::Lua;
 
 use crate::agents::{AgentKind, AgentState};
-use crate::config::{Config, Loaded, Runtime, fire_timer};
+use crate::config::{Config, Loaded, Runtime, fire_timer, run_command};
 use crate::icons::{Icon, state_icon};
 use crate::panes::{Axis, Node, PaneId, Panes};
 use crate::tabs::Tabs;
@@ -178,8 +178,8 @@ impl WorkspaceView {
             tab_scroll: ScrollHandle::new(),
             _agent_poll: Self::poll_agents(window, cx),
         };
-        // `init.lua` とプラグインが予定したタイマー
-        this.start_timers(cx);
+        // `init.lua` とプラグインが予定したタイマーと、頼んだコマンド
+        this.start_lua_tasks(cx);
         this.activate(window, cx);
         this
     }
@@ -201,7 +201,7 @@ impl WorkspaceView {
         if let Some(Err(err)) = self.lua.as_ref().map(|runtime| runtime.call(f)) {
             self.push_lua_error(err);
         }
-        self.start_timers(cx);
+        self.start_lua_tasks(cx);
         cx.notify();
     }
 
@@ -213,7 +213,14 @@ impl WorkspaceView {
         }
     }
 
-    /// Lua で予定した `kugutsu.timer` のタイマーを待ち始める。Lua を呼んだ後に毎回呼ぶ。
+    /// Lua が `kugutsu.timer` で予定したタイマーと `kugutsu.system` で頼んだコマンドを始める。
+    /// Lua を呼んだ後に毎回呼ぶ。
+    fn start_lua_tasks(&mut self, cx: &mut Context<Self>) {
+        self.start_timers(cx);
+        self.start_system_commands(cx);
+    }
+
+    /// Lua で予定した `kugutsu.timer` のタイマーを待ち始める。
     fn start_timers(&mut self, cx: &mut Context<Self>) {
         let Some(runtime) = &self.lua else {
             return;
@@ -224,8 +231,22 @@ impl WorkspaceView {
         }
     }
 
+    /// Lua から `kugutsu.system` で頼まれたコマンドを起動する。
+    fn start_system_commands(&mut self, cx: &mut Context<Self>) {
+        let requests = self
+            .lua
+            .as_ref()
+            .map(Runtime::take_system_requests)
+            .unwrap_or_default();
+        for request in requests {
+            // 出力を読むのはメインスレッドの外で行う。タスクを落とすと（reload）コマンドも kill される
+            let command = cx.background_spawn(run_command(request.argv.clone()));
+            self.spawn_lua(command, move |lua, output| request.respond(lua, output), cx);
+        }
+    }
+
     /// `work` を待ってから、その結果でメインスレッドの Lua を呼び戻す（`then`）。
-    /// 待っている間に `reload_config` したら、タスクを止めて `then` は呼ばない。
+    /// 待っている間に `reload_config` したら、タスクを止めて（`work` を落として）`then` は呼ばない。
     fn spawn_lua<T: 'static>(
         &mut self,
         work: impl Future<Output = T> + 'static,
@@ -393,7 +414,8 @@ impl WorkspaceView {
                 // 関数が Lua から書き換えた状態を描き直す
                 cx.notify();
                 let result = callback.call();
-                self.start_timers(cx);
+                // エラーで止まっても、それまでに予定したタイマーや頼んだコマンドは始める
+                self.start_lua_tasks(cx);
                 match result {
                     Ok(commands) => commands,
                     Err(err) => {
@@ -482,7 +504,7 @@ impl WorkspaceView {
         self.config = config;
         self.config_errors = errors;
         self.missing_plugins = missing_plugins;
-        self.start_timers(cx);
+        self.start_lua_tasks(cx);
         cx.notify();
     }
 
@@ -3278,6 +3300,202 @@ mod tests {
         let (count, _subscription) = count_notifications(&workspace, cx);
         cx.simulate_keystrokes("ctrl-shift-w");
         assert!(count.get() > 0);
+    }
+
+    /// ビューが持つ Lua state で `expr` を評価し、`tostring` した値。
+    fn lua_value(
+        workspace: &Entity<WorkspaceView>,
+        cx: &mut VisualTestContext,
+        expr: &str,
+    ) -> String {
+        workspace.read_with(cx, |workspace, _| {
+            let mut value = String::new();
+            let runtime = workspace.lua.as_ref().expect("runtime");
+            runtime
+                .call(|lua| {
+                    value = lua.load(format!("return tostring({expr})")).eval()?;
+                    Ok(())
+                })
+                .unwrap();
+            value
+        })
+    }
+
+    /// 本物のプロセスの終了を待つ。`done` が真になるまでタスクを進める。
+    fn wait_until(
+        cx: &mut VisualTestContext,
+        mut done: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        cx.executor().allow_parking();
+        let start = std::time::Instant::now();
+        loop {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Lua のグローバル変数 `result` が設定されるまで待ち、その値を返す。
+    fn wait_for_result(workspace: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> String {
+        wait_until(cx, |cx| lua_value(workspace, cx, "result") != "nil");
+        lua_value(workspace, cx, "result")
+    }
+
+    #[gpui::test]
+    fn system_callbacks_receive_the_command_output(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"kugutsu.system({ "sh", "-c", "printf out; printf err >&2; exit 3" }, function(r)
+                result = r.code .. " " .. r.stdout .. " " .. r.stderr
+            end)"#,
+        );
+        assert_eq!(wait_for_result(&workspace, cx), "3 out err");
+    }
+
+    #[gpui::test]
+    fn system_reports_programs_that_cannot_be_started(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"kugutsu.system({ "kugutsu-no-such-program" }, function(r)
+                result = tostring(r.code) .. " " .. r.stderr
+            end)"#,
+        );
+        let result = wait_for_result(&workspace, cx);
+        assert!(
+            result.starts_with("nil kugutsu-no-such-program: "),
+            "{result}"
+        );
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.config_error_message()),
+            None
+        );
+    }
+
+    #[gpui::test]
+    fn system_can_be_called_from_mapped_functions(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"kugutsu.keymap.set("ctrl-shift-w", function()
+                kugutsu.system({ "sh", "-c", "exit 4" }, function(r) result = r.code end)
+            end)"#,
+        );
+        cx.simulate_keystrokes("ctrl-shift-w");
+        assert_eq!(wait_for_result(&workspace, cx), "4");
+    }
+
+    #[gpui::test]
+    fn system_can_be_called_from_callbacks(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"kugutsu.system({ "true" }, function()
+                kugutsu.system({ "sh", "-c", "exit 5" }, function(r) result = r.code end)
+            end)"#,
+        );
+        assert_eq!(wait_for_result(&workspace, cx), "5");
+    }
+
+    #[gpui::test]
+    fn system_callback_errors_are_shown_in_status_line(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"kugutsu.system({ "true" }, function() error("boom") end)"#,
+        );
+        wait_until(cx, |cx| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.config_error_message().is_some()
+            })
+        });
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.config_error_message()),
+            Some("init.lua:1: boom".to_string())
+        );
+    }
+
+    #[gpui::test]
+    fn system_runs_commands_of_the_reloaded_init_lua(cx: &mut TestAppContext) {
+        let (workspace, cx, source) = open_reloadable_workspace(cx, "");
+        *source.borrow_mut() =
+            r#"kugutsu.system({ "sh", "-c", "exit 6" }, function(r) result = r.code end)"#.into();
+        cx.simulate_keystrokes("ctrl-b r");
+        assert_eq!(wait_for_result(&workspace, cx), "6");
+    }
+
+    #[gpui::test]
+    fn system_commands_of_the_old_runtime_are_killed_on_reload(cx: &mut TestAppContext) {
+        let dir = SystemTestDir::new("system-reload");
+        let init_lua = dir.init_lua(
+            "touch '{dir}/started'; sleep 1; touch '{dir}/marker'",
+            r#"error("called")"#,
+        );
+        let (workspace, cx, source) = open_reloadable_workspace(cx, &init_lua);
+        wait_until(cx, |_| dir.has("started"));
+        *source.borrow_mut() = String::new();
+        cx.simulate_keystrokes("ctrl-b r");
+        dir.wait_for_marker(cx);
+        assert!(!dir.has("marker"));
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.config_error_message()),
+            None
+        );
+    }
+
+    #[gpui::test]
+    fn reload_leaves_processes_that_finished_commands_started(cx: &mut TestAppContext) {
+        let dir = SystemTestDir::new("system-reload-background");
+        // sh はすぐ終わり、バックグラウンドのサブシェルが stdout を開いたまま残る
+        let init_lua = dir.init_lua(
+            "(touch '{dir}/started'; sleep 3; touch '{dir}/marker') & printf done",
+            "result = r.stdout",
+        );
+        let (workspace, cx, source) = open_reloadable_workspace(cx, &init_lua);
+        assert_eq!(wait_for_result(&workspace, cx), "done");
+        // サブシェルが終わるのを待たずに callback が呼ばれる
+        assert!(!dir.has("marker"));
+        wait_until(cx, |_| dir.has("started"));
+        *source.borrow_mut() = String::new();
+        cx.simulate_keystrokes("ctrl-b r");
+        // kill されていなければ、サブシェルはやがて marker を作る（10 秒で諦める）
+        wait_until(cx, |_| dir.has("marker"));
+    }
+
+    /// `kugutsu.system` のテストで、コマンドに印のファイルを作らせる一時ディレクトリ。
+    /// 落とすと消す。
+    struct SystemTestDir(std::path::PathBuf);
+
+    impl SystemTestDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("kugutsu-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        /// `script` を `sh -c` で動かし、終わったら `callback`（引数は `r`）を実行する init.lua。
+        /// `script` の `{dir}` はこのディレクトリに置き換える。
+        fn init_lua(&self, script: &str, callback: &str) -> String {
+            let script = script.replace("{dir}", &self.0.display().to_string());
+            format!(r#"kugutsu.system({{ "sh", "-c", "{script}" }}, function(r) {callback} end)"#)
+        }
+
+        fn has(&self, name: &str) -> bool {
+            self.0.join(name).exists()
+        }
+
+        /// `started` を作ってから 1 秒後に `marker` を作るコマンドが、作り終えるのに十分な時間待つ。
+        /// marker が無いことを確かめる用なので、遅れても誤って失敗はしない。
+        fn wait_for_marker(&self, cx: &mut VisualTestContext) {
+            let start = std::time::Instant::now();
+            wait_until(cx, |_| start.elapsed() > Duration::from_millis(1500));
+        }
+    }
+
+    impl Drop for SystemTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[gpui::test]

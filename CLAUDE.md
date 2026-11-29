@@ -41,6 +41,13 @@
   - 例: `git worktree add ../kugutsu-<branch> -b <branch>`
 - 作業が終わってマージしたら `git worktree remove` で片付ける
 
+## Pull Request
+
+- PR を出したら CI を監視し、すべてのジョブが終わるまで見届ける（例: `gh pr checks <番号> --watch`）
+- 失敗したジョブがあれば、ログ（例: `gh run view <run-id> --log-failed`）を読んで原因を調べる
+  - 変更が原因で修正が必要なら、ローカルで直して同じチェックが通ることを確かめてから push し、再び CI を監視する
+  - 不安定なテストや CI 側の一時的な問題など、変更と関係のない失敗であれば、そう判断した理由をユーザーに伝える
+
 ## コミット規約
 
 - Conventional Commitsに準拠すること

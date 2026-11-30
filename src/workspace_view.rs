@@ -43,8 +43,9 @@ pub const INITIAL_SIZE: GridSize = GridSize {
 };
 
 const DEFAULT_TITLE: &str = "kugutsu";
-/// タイトルの無いターミナル・チャットのタブに表示する名前。
+/// タイトルの無いターミナルのタブに表示する名前。
 const UNTITLED_TERMINAL: &str = "shell";
+/// タイトルの無いチャットのタブに表示する名前。
 const UNTITLED_CHAT: &str = "chat";
 pub(crate) const WORKSPACE_BAR_HEIGHT: f32 = 34.0;
 const TAB_BAR_HEIGHT: f32 = 34.0;
@@ -4572,7 +4573,7 @@ mod tests {
         }
 
         /// ウィンドウに最後に設定したタイトル。
-        fn window_title_text(
+        fn applied_window_title(
             workspace: &Entity<WorkspaceView>,
             cx: &mut VisualTestContext,
         ) -> String {
@@ -4634,7 +4635,7 @@ mod tests {
             assert_eq!(tab_labels(&workspace, cx), ["1: shell", "2: Claude Code"]);
             assert!(cx.debug_bounds("tab-1-icon-chat").is_some());
             assert!(cx.debug_bounds("tab-0-icon-terminal").is_some());
-            assert_eq!(window_title_text(&workspace, cx), "Claude Code");
+            assert_eq!(applied_window_title(&workspace, cx), "Claude Code");
             assert!(
                 status_location_text(&workspace, cx).ends_with(" › 2: Claude Code › pane 1/1"),
                 "{}",
@@ -4643,7 +4644,7 @@ mod tests {
 
             cx.simulate_keystrokes("ctrl-b t");
             assert_eq!(tab_labels(&workspace, cx), ["1: shell", "2: Refactor"]);
-            assert_eq!(window_title_text(&workspace, cx), "Refactor");
+            assert_eq!(applied_window_title(&workspace, cx), "Refactor");
             assert!(status_location_text(&workspace, cx).ends_with(" › 2: Refactor › pane 1/1"));
 
             // title と icon を省くと、チャットの既定の名前とアイコン
@@ -4700,6 +4701,30 @@ mod tests {
             click(cx, "tab-1");
             cx.simulate_keystrokes("k");
             assert_eq!(chat_keys(&workspace, cx, 1), ["k", "k"]);
+        }
+
+        #[gpui::test]
+        fn terminal_views_can_be_split(cx: &mut TestAppContext) {
+            let init = format!(
+                "{}\n{}",
+                counting(r#"kind = "terminal", title = "T", cmd = { "sleep", "30" }"#),
+                r#"kugutsu.keymap.set("<prefix>k", function() v:close() end)"#
+            );
+            let (workspace, cx) = open_workspace_with_init_lua(cx, &init);
+            cx.simulate_keystrokes("ctrl-b o");
+            assert_eq!(tab_labels(&workspace, cx), ["1: shell", "2: T"]);
+            // 分割で増えたペインはビューのものではないので、アクティブになるとその名前が出る
+            cx.simulate_keystrokes("ctrl-b v");
+            assert_eq!(active_pane_count(&workspace, cx), 2);
+            assert_eq!(tab_labels(&workspace, cx), ["1: shell", "2: shell"]);
+            cx.simulate_keystrokes("ctrl-b h");
+            assert_eq!(tab_labels(&workspace, cx), ["1: shell", "2: T"]);
+            // view:close() はビュー自身のペインだけを閉じ、タブは残る
+            cx.simulate_keystrokes("ctrl-b k");
+            cx.run_until_parked();
+            assert_eq!(active_pane_count(&workspace, cx), 1);
+            assert_eq!(tab_labels(&workspace, cx), ["1: shell", "2: shell"]);
+            assert_eq!(lua_global(&workspace, cx, "closed"), 1);
         }
 
         #[gpui::test]

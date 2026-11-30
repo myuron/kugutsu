@@ -2359,7 +2359,7 @@ mod tests {
                 format!("{open}: opts.cwd: expected UTF-8 text"),
             ),
             (
-                r#"kugutsu.view.open({ kind = "terminal", cwd = "/tmp/caf\xe9" })"#,
+                r#"kugutsu.view.open({ kind = "terminal", cwd = "~/caf\xe9" })"#,
                 format!("{open}: opts.cwd: expected UTF-8 text"),
             ),
             (

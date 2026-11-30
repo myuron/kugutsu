@@ -136,6 +136,9 @@ local view = {
             set_title = function(_, title)
                 check(view_functions.set_title(id, title))
             end,
+            set_agent = function(_, agent)
+                check(view_functions.set_agent(id, agent))
+            end,
             close = function()
                 view_functions.close(id)
             end,
@@ -915,11 +918,12 @@ pub(crate) fn error_message(err: &mlua::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::AgentState;
     use crate::config::UiConfig;
     use crate::config::process::{ProcessEvent, StdinCommand, dispatch as dispatch_process};
     use crate::config::system::SystemOutput;
     use crate::config::view::{
-        ViewKind, ViewRequest, ViewSpec, dispatch_close as dispatch_view_close,
+        ReportedAgent, ViewKind, ViewRequest, ViewSpec, dispatch_close as dispatch_view_close,
     };
     use crate::icons::Icon;
     use crate::tabs::prefix::{Action, Binding, Keymap, Trigger};
@@ -2376,6 +2380,151 @@ mod tests {
         for (source, expected) in cases {
             eval_err(source, &expected);
         }
+    }
+
+    #[test]
+    fn view_set_agent_queues_requests() {
+        let (runtime, requests) = view_requests(
+            r#"local v = kugutsu.view.open({ kind = "chat" })
+            v:set_agent({ kind = "Claude Code", state = "working" })
+            v:set_agent({ kind = "Claude Code", state = "blocked" })
+            v:set_agent({ kind = "Codex", state = "idle" })
+            v:set_agent(nil)
+            v:set_agent()
+            closing = kugutsu.view.open({ kind = "chat" })
+            closing:close()
+            closing:set_agent({ kind = "Claude Code", state = "idle" })"#,
+        );
+        let agent = |kind: &str, state| {
+            Some(ReportedAgent {
+                kind: kind.into(),
+                state,
+            })
+        };
+        let chat_spec = ViewSpec {
+            kind: ViewKind::Chat,
+            title: None,
+            icon: None,
+        };
+        assert_eq!(
+            requests,
+            [
+                ViewRequest::Open {
+                    id: 0,
+                    spec: chat_spec.clone(),
+                },
+                ViewRequest::SetAgent {
+                    id: 0,
+                    agent: agent("Claude Code", AgentState::Working),
+                },
+                ViewRequest::SetAgent {
+                    id: 0,
+                    agent: agent("Claude Code", AgentState::Blocked),
+                },
+                ViewRequest::SetAgent {
+                    id: 0,
+                    agent: agent("Codex", AgentState::Idle),
+                },
+                ViewRequest::SetAgent { id: 0, agent: None },
+                ViewRequest::SetAgent { id: 0, agent: None },
+                ViewRequest::Open {
+                    id: 1,
+                    spec: chat_spec,
+                },
+                // close は積むだけなので、閉じ終わるまでは後の set_agent も積まれる
+                ViewRequest::Close { id: 1 },
+                ViewRequest::SetAgent {
+                    id: 1,
+                    agent: agent("Claude Code", AgentState::Idle),
+                },
+            ]
+        );
+        // 閉じたビューへの set_agent は積まない
+        runtime.call(|lua| dispatch_view_close(lua, 1)).unwrap();
+        runtime
+            .call(|lua| {
+                lua.load(r#"closing:set_agent({ kind = "Codex", state = "working" })"#)
+                    .exec()
+            })
+            .unwrap();
+        assert!(runtime.take_view_requests().is_empty());
+    }
+
+    #[test]
+    fn view_set_agent_rejects_invalid_arguments() {
+        let set_agent = "init.lua:2: kugutsu.view: set_agent";
+        let states = r#"expected "working", "blocked" or "idle""#;
+        let cases = [
+            (
+                "1",
+                format!("{set_agent}: expected table or nil, got number"),
+            ),
+            (
+                r#""working""#,
+                format!("{set_agent}: expected table or nil, got string"),
+            ),
+            (
+                "true",
+                format!("{set_agent}: expected table or nil, got boolean"),
+            ),
+            (
+                r#"{ state = "working" }"#,
+                format!("{set_agent}: kind: expected non-empty string, got nil"),
+            ),
+            (
+                r#"{ kind = 1, state = "working" }"#,
+                format!("{set_agent}: kind: expected non-empty string, got number"),
+            ),
+            (
+                r#"{ kind = "", state = "working" }"#,
+                format!("{set_agent}: kind: expected non-empty string, got an empty string"),
+            ),
+            (
+                r#"{ kind = "Claude Code" }"#,
+                format!("{set_agent}: state: {states}, got nil"),
+            ),
+            (
+                r#"{ kind = "Claude Code", state = 1 }"#,
+                format!("{set_agent}: state: {states}, got number"),
+            ),
+            (
+                r#"{ kind = "Claude Code", state = "done" }"#,
+                format!("{set_agent}: state: {states}, got \"done\""),
+            ),
+            (
+                r#"{ kind = "Claude Code", state = "busy" }"#,
+                format!("{set_agent}: state: {states}, got \"busy\""),
+            ),
+            (
+                r#"{ kind = "Claude Code", state = "idle", foo = 1 }"#,
+                format!("{set_agent}: unknown key 'foo'"),
+            ),
+            (
+                r#"{ kind = "Claude Code", state = "idle", [1] = 1 }"#,
+                format!("{set_agent}: unknown key of type number"),
+            ),
+        ];
+        for (agent, expected) in cases {
+            let source = format!(
+                "local view = kugutsu.view.open({{ kind = \"chat\" }})\nview:set_agent({agent})"
+            );
+            eval_err(&source, &expected);
+        }
+    }
+
+    #[test]
+    fn view_set_agent_errors_can_be_caught() {
+        let (_, requests) = view_requests(
+            r#"local view = kugutsu.view.open({ kind = "chat" })
+            local ok, err = pcall(view.set_agent, view, { kind = "x", state = "done" })
+            assert(not ok)
+            assert(err:find("set_agent", 1, true))"#,
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|request| matches!(request, ViewRequest::SetAgent { .. }))
+        );
     }
 
     #[test]

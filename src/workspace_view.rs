@@ -474,6 +474,7 @@ impl WorkspaceView {
                         cx.notify();
                     }
                 }
+                ViewRequest::SetAgent { .. } => {}
                 ViewRequest::Close { id } => {
                     if let Some((workspace_index, tab_index, pane_id)) = self.find_view(id) {
                         self.close_pane(workspace_index, tab_index, pane_id, window, cx);

@@ -81,7 +81,8 @@ impl Parser {
                 None => self.push(&text, false),
             },
             Event::Code(text) => self.push(&text, true),
-            Event::Html(text) | Event::InlineHtml(text) => self.push(text.trim_end(), false),
+            // HTML ブロックは 1 行ずつ（改行を含めて）届く。最後の改行は flush で落とす
+            Event::Html(text) | Event::InlineHtml(text) => self.push(&text, false),
             Event::SoftBreak | Event::HardBreak => self.push("\n", false),
             Event::Rule => {
                 self.flush();
@@ -379,6 +380,13 @@ mod tests {
         assert_eq!(
             parse("<div>x</div>"),
             [Block::Paragraph(vec![plain("<div>x</div>")])]
+        );
+        assert_eq!(
+            parse("<div>\n<p>x</p>\n</div>\n\nafter"),
+            [
+                Block::Paragraph(vec![plain("<div>\n<p>x</p>\n</div>")]),
+                Block::Paragraph(vec![plain("after")]),
+            ]
         );
     }
 }

@@ -5168,7 +5168,9 @@ mod tests {
                 cx,
                 r#"log = ""
                 v = kugutsu.view.open({ kind = "chat", title = "boot",
-                  on_submit = function(text) log = log .. "submit:" .. text .. ";" end })
+                  on_submit = function(text) log = log .. "submit:" .. text .. ";" end,
+                  on_link = function(item, label) log = log .. "link:" .. label .. ";" end })
+                v:set_header({ title = "boot", links = { "Open" } })
                 v:ask({ title = "Run?", options = { { label = "Allow" } } },
                   function(option) log = log .. "ask:" .. option .. ";" end)
                 v:set_working({ label = "Bash" })"#,
@@ -5187,6 +5189,8 @@ mod tests {
             assert!(is_rendered(cx, "chat-composer-detached"));
             cx.simulate_keystrokes("1 x enter");
             cx.run_until_parked();
+            // リンクのクリックは切り離した後も emit されるが、Lua には渡さない
+            click(cx, "chat-header-link-1:Open");
             // 新しい Lua state の同じ id のビューには届かない
             assert_eq!(lua_text(&workspace, cx, "log"), "");
             cx.simulate_keystrokes("ctrl-b 3 1");

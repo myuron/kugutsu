@@ -54,6 +54,8 @@ pub struct ChatView {
     composer: String,
     /// 許可のリクエストで、メッセージを書いている option（1 始まり）。
     message_option: Option<usize>,
+    /// メッセージを書き始める前の入力欄の文字（書き終えたら戻す）。
+    draft: String,
     /// reload で Lua から切り離された。
     detached: bool,
     /// 受け取ったキー（テスト用）。prefix を 2 回押したときに prefix がビューへ届くことなど、
@@ -76,6 +78,7 @@ impl ChatView {
             working: None,
             composer: String::new(),
             message_option: None,
+            draft: String::new(),
             detached: false,
             #[cfg(test)]
             received_keys: Vec::new(),
@@ -124,6 +127,7 @@ impl ChatView {
         self.detached = true;
         self.message_option = None;
         self.composer.clear();
+        self.draft.clear();
         self.working = None;
         cx.notify();
     }
@@ -141,11 +145,6 @@ impl ChatView {
     #[cfg(test)]
     pub fn composer(&self) -> &str {
         &self.composer
-    }
-
-    /// 許可のリクエストのカードの色。
-    fn ask_tint(&self) -> u32 {
-        self.colors.agent_blocked
     }
 
     /// transcript の list の `splice` の範囲を作り直す。
@@ -185,8 +184,15 @@ impl ChatView {
         }
     }
 
-    fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(splice) = self.transcript.toggle(index) {
+    /// 項目 `item` の tool の output を開閉する。描いた後に clear や append があっても、
+    /// 位置ではなく番号で引くので別の項目は開かない。
+    fn toggle(&mut self, item: ItemId, cx: &mut Context<Self>) {
+        let index = self
+            .transcript
+            .entries()
+            .iter()
+            .position(|entry| entry.id == item);
+        if let Some(splice) = index.and_then(|index| self.transcript.toggle(index)) {
             self.splice(splice);
             cx.notify();
         }
@@ -197,12 +203,15 @@ impl ChatView {
         let Some((_, ask)) = self.transcript.front_ask() else {
             return;
         };
-        let Some(picked) = ask.options.get(option.wrapping_sub(1)) else {
+        let Some(picked) = option
+            .checked_sub(1)
+            .and_then(|index| ask.options.get(index))
+        else {
             return;
         };
         if picked.message {
             self.message_option = Some(option);
-            self.composer.clear();
+            self.draft = std::mem::take(&mut self.composer);
             cx.notify();
         } else {
             self.answer(option, None, cx);
@@ -221,10 +230,10 @@ impl ChatView {
         cx.notify();
     }
 
-    /// メッセージを書くのをやめる。
+    /// メッセージを書くのをやめ、書きかけを捨てて下書きに戻す。
     fn leave_message(&mut self) {
         if self.message_option.take().is_some() {
-            self.composer.clear();
+            self.composer = std::mem::take(&mut self.draft);
         }
     }
 
@@ -278,7 +287,10 @@ impl ChatView {
         // enter の key_char は "\n" なので、文字より先に見る
         match keystroke.key.as_str() {
             "enter" if modifiers.shift => self.composer.push('\n'),
-            "enter" => return self.submit(cx),
+            "enter" => {
+                self.submit(cx);
+                return;
+            }
             "backspace" => {
                 self.composer.pop();
             }
@@ -431,7 +443,7 @@ impl ChatView {
                 self.render_user(&message.text, &message.attachments, &prefix)
             }
             ChatItem::Assistant(_) => self.render_assistant(&entry, &prefix, window),
-            ChatItem::Tool(_) => self.render_tool(&entry, index, &prefix, cx),
+            ChatItem::Tool(_) => self.render_tool(&entry, &prefix, cx),
             ChatItem::Diff(_) => self.render_diff(&entry, &prefix, cx),
             ChatItem::Todo(items) => self.render_todo(items, &prefix),
         };
@@ -551,13 +563,7 @@ impl ChatView {
         .into_any_element()
     }
 
-    fn render_tool(
-        &self,
-        entry: &Entry,
-        index: usize,
-        prefix: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_tool(&self, entry: &Entry, prefix: &str, cx: &mut Context<Self>) -> AnyElement {
         let ChatItem::Tool(tool) = &entry.item else {
             return div().into_any_element();
         };
@@ -568,6 +574,7 @@ impl ChatView {
             ToolStatus::Error => ui.error,
         };
         let small = px(self.font_size * SMALL);
+        let item = entry.id;
         let row = tagged(
             div()
                 .id(SharedString::from(format!("{prefix}-tool")))
@@ -576,7 +583,7 @@ impl ChatView {
                 .gap(px(10.0))
                 .text_size(small)
                 .when(tool.output.is_some(), |row| row.cursor_pointer())
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle(item, cx)))
                 .child(
                     div()
                         .flex_none()
@@ -609,12 +616,12 @@ impl ChatView {
             .map(|output| {
                 let lines: Vec<&str> = output.lines().collect();
                 let hidden = lines.len().saturating_sub(MAX_LINES);
-                let shown = lines[..lines.len().min(MAX_LINES)].join("\n");
+                let shown = &lines[..lines.len().min(MAX_LINES)];
                 tagged(
                     self.text(self.font_size * SMALL)
-                        .code_block(&shown)
+                        .code_block(&shown.join("\n"))
                         .children((hidden > 0).then(|| more_lines(hidden, prefix, ui))),
-                    format!("{prefix}-output"),
+                    format!("{prefix}-output:{}", shown.len()),
                 )
             });
         div()
@@ -781,7 +788,7 @@ impl ChatView {
 
     fn render_ask(&self, ask_id: u64, ask: &Ask, cx: &mut Context<Self>) -> AnyElement {
         let ui = &self.colors;
-        let tint = self.ask_tint();
+        let tint = self.colors.agent_blocked;
         let prefix = format!("chat-ask-{ask_id}");
         let small = px(self.font_size * SMALL);
         let options = ask.options.iter().enumerate().map(|(index, option)| {
@@ -865,7 +872,9 @@ impl ChatView {
                 .children(
                     self.message_option
                         .map(|option| tagged(div(), format!("{prefix}-message:{option}"))),
-                ),
+                )
+                // テストで色を確かめるための目印
+                .child(tagged(div(), format!("{prefix}-tint:#{tint:06x}"))),
             prefix.clone(),
         )
         .into_any_element()
@@ -883,7 +892,8 @@ impl ChatView {
         } else {
             ("chat-composer-enabled", "Message")
         };
-        let text = if self.composer.is_empty() {
+        // 答えを待つ間は、残っている下書きの代わりに案内を出す
+        let text = if self.composer.is_empty() || !self.composer_enabled() {
             div()
                 .text_color(rgb(ui.inactive_foreground))
                 .child(placeholder)
@@ -1416,9 +1426,12 @@ mod tests {
         // user の吹き出しは右に寄せる
         let bubble = bounds(cx, "chat-item-0-user".into());
         let transcript = bounds(cx, "chat-transcript".into());
-        let code = bounds(cx, "chat-item-1-assistant".into());
-        assert!(bubble.right() > code.left() + (transcript.size.width / 2.0));
-        assert!(bubble.left() > transcript.left() + px(40.0));
+        let right = transcript.right() - px(TRANSCRIPT_PADDING);
+        assert!(
+            (bubble.right() - right).abs() < px(1.0),
+            "{bubble:?} {transcript:?}"
+        );
+        assert!(bubble.left() > transcript.left() + px(TRANSCRIPT_PADDING + 40.0));
         // メーターは使用率の分だけ塗る
         let track = bounds(cx, "chat-header-meter".into());
         let fill = bounds(cx, "chat-header-meter-fill".into());
@@ -1486,6 +1499,25 @@ mod tests {
     }
 
     #[gpui::test]
+    fn clearing_while_scrolled_up_follows_the_new_items(cx: &mut TestAppContext) {
+        let (view, _, cx) = open_chat(cx);
+        overflow(&view, cx, 30);
+        scroll(cx, 400.0);
+        assert!(!following(&view, cx));
+        // コールバックの中でまとめて頼まれたように、描き直す前に続けて当てる
+        view.update(cx, |view, cx| {
+            view.apply_change(ChatChange::Clear, cx);
+            for id in 30..60 {
+                let item = assistant(&format!("line {id}"));
+                view.apply_change(ChatChange::Append { item_id: id, item }, cx);
+            }
+        });
+        cx.run_until_parked();
+        assert!(following(&view, cx));
+        assert!(drawn(cx, "chat-item-59-assistant".into()));
+    }
+
+    #[gpui::test]
     fn updating_the_top_item_while_scrolled_up_keeps_the_position(cx: &mut TestAppContext) {
         let (view, _, cx) = open_chat(cx);
         overflow(&view, cx, 30);
@@ -1503,23 +1535,37 @@ mod tests {
     #[gpui::test]
     fn tools_open_and_close(cx: &mut TestAppContext) {
         let (view, _, cx) = open_chat(cx);
+        // clear の後に足して、項目の番号と並びの位置をずらす
+        append(&view, cx, 0, assistant("cleared"));
+        apply(&view, cx, ChatChange::Clear);
+        append(&view, cx, 5, tool(Some("first\nsecond")));
+        append(&view, cx, 6, assistant("below"));
+        append(&view, cx, 7, tool(None));
+        assert!(!rendered(cx, "chat-item-5-output:2".into()));
+        click(cx, "chat-item-5-tool".into());
+        assert!(rendered(cx, "chat-item-5-output:2".into()));
+        // 開いたまま中身を変えても開いたまま
+        set(&view, cx, 5, tool(Some("changed")));
+        assert!(rendered(cx, "chat-item-5-output:1".into()));
+        click(cx, "chat-item-5-tool".into());
+        assert!(!rendered(cx, "chat-item-5-output:1".into()));
+        // output が無ければ開かない
+        click(cx, "chat-item-7-tool".into());
+        assert!(!rendered(cx, "chat-item-7-output:0".into()));
+        assert!(!rendered(cx, "chat-item-7-output:1".into()));
+    }
+
+    #[gpui::test]
+    fn opening_a_tool_changes_its_height(cx: &mut TestAppContext) {
+        // 位置を比べるので、プローブ（rendered）は使わない
+        let (view, _, cx) = open_chat(cx);
         append(&view, cx, 0, tool(Some("first\nsecond")));
         append(&view, cx, 1, assistant("below"));
-        append(&view, cx, 2, tool(None));
         let before = gap(cx, "chat-item-0-tool", "chat-item-1-assistant");
-        assert!(!rendered(cx, "chat-item-0-output".into()));
         click(cx, "chat-item-0-tool".into());
-        assert!(rendered(cx, "chat-item-0-output".into()));
-        // 開いた分だけ項目の高さが変わる（測り直す。項目は下に寄せるので、上の項目が上へ伸びる）
+        assert!(drawn(cx, "chat-item-0-output:2".into()));
+        // 項目は下に寄せるので、開いた項目は上へ伸びる
         assert!(gap(cx, "chat-item-0-tool", "chat-item-1-assistant") > before);
-        // 開いたまま中身を変えても開いたまま
-        set(&view, cx, 0, tool(Some("changed")));
-        assert!(rendered(cx, "chat-item-0-output".into()));
-        click(cx, "chat-item-0-tool".into());
-        assert!(!rendered(cx, "chat-item-0-output".into()));
-        // output が無ければ開かない
-        click(cx, "chat-item-2-tool".into());
-        assert!(!rendered(cx, "chat-item-2-output".into()));
     }
 
     #[gpui::test]
@@ -1528,6 +1574,7 @@ mod tests {
         let output = (1..=201).map(|i| format!("{i}\n")).collect::<String>();
         append(&view, cx, 0, tool(Some(&output)));
         click(cx, "chat-item-0-tool".into());
+        assert!(rendered(cx, "chat-item-0-output:200".into()));
         assert!(rendered(cx, "chat-item-0-more:1".into()));
     }
 
@@ -1565,9 +1612,17 @@ mod tests {
         apply(&view, cx, ask_change(1, &[("Allow", false)]));
         assert!(rendered(cx, "chat-ask-0".into()));
         assert!(rendered(cx, "chat-composer-disabled".into()));
-        view.read_with(cx, |view, _| {
-            assert_eq!(view.ask_tint(), view.colors.agent_blocked)
-        });
+        // カードはテーマの agent_blocked で色付けする
+        let dark = Config::default().theme.ui.agent_blocked;
+        assert!(rendered(cx, format!("chat-ask-0-tint:#{dark:06x}")));
+        let light = Config {
+            theme: crate::theme::builtin("kugutsu-light").unwrap().clone(),
+            ..Config::default()
+        };
+        let blocked = light.theme.ui.agent_blocked;
+        assert_ne!(blocked, dark);
+        view.update_in(cx, |view, window, cx| view.apply_config(&light, window, cx));
+        assert!(rendered(cx, format!("chat-ask-0-tint:#{blocked:06x}")));
         // 入力欄は使えない。範囲外・0・修飾キー付きの数字は無視する
         type_text(cx, "a 3 0 alt-1");
         view.read_with(cx, |view, _| assert_eq!(view.composer(), ""));
@@ -1633,19 +1688,44 @@ mod tests {
         apply(&view, cx, ask_change(0, &[("Deny", true)]));
         apply(&view, cx, ask_change(1, &[("Allow", false)]));
         type_text(cx, "1 a b");
-        // 表示中の ask を取り消すと、書きかけを捨てて次の ask が出る
+        // 表示中の ask を取り消すと、書きかけを捨ててメッセージ入力をやめ、次の ask が出る
         apply(&view, cx, ChatChange::CancelAsk(0));
         assert!(rendered(cx, "chat-ask-1".into()));
+        assert!(rendered(cx, "chat-composer-disabled".into()));
+        assert!(!rendered(cx, "chat-ask-1-message:1".into()));
         view.read_with(cx, |view, _| assert_eq!(view.composer(), ""));
-        apply(&view, cx, ChatChange::CancelAsk(1));
-        assert!(!rendered(cx, "chat-composer-disabled".into()));
+        type_text(cx, "1");
+        assert_eq!(*events.borrow(), [answer(1, 1, None)]);
+        // メッセージ入力の途中で最後の ask を取り消すと、入力欄が使えるようになる
+        apply(&view, cx, ask_change(2, &[("Deny", true)]));
+        type_text(cx, "1 a");
+        apply(&view, cx, ChatChange::CancelAsk(2));
+        assert!(rendered(cx, "chat-composer-enabled".into()));
         type_text(cx, "o k");
         view.read_with(cx, |view, _| assert_eq!(view.composer(), "ok"));
         // clear は ask を消さない
-        apply(&view, cx, ask_change(2, &[("Allow", false)]));
+        apply(&view, cx, ask_change(3, &[("Allow", false)]));
         apply(&view, cx, ChatChange::Clear);
-        assert!(rendered(cx, "chat-ask-2".into()));
-        assert!(events.borrow().is_empty());
+        assert!(rendered(cx, "chat-ask-3".into()));
+        assert_eq!(events.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_draft_survives_a_message_answer(cx: &mut TestAppContext) {
+        let (view, events, cx) = open_chat(cx);
+        type_text(cx, "d r");
+        apply(&view, cx, ask_change(0, &[("Deny", true)]));
+        // メッセージを書いてやめても、下書きは戻る
+        type_text(cx, "1 x escape");
+        view.read_with(cx, |view, _| assert_eq!(view.composer(), "dr"));
+        type_text(cx, "1 y enter");
+        assert_eq!(*events.borrow(), [answer(0, 1, Some("y"))]);
+        view.read_with(cx, |view, _| assert_eq!(view.composer(), "dr"));
+        // 取り消されても戻る
+        apply(&view, cx, ask_change(1, &[("Deny", true)]));
+        type_text(cx, "1 z");
+        apply(&view, cx, ChatChange::CancelAsk(1));
+        view.read_with(cx, |view, _| assert_eq!(view.composer(), "dr"));
     }
 
     #[gpui::test]

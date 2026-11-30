@@ -192,8 +192,10 @@ impl ChatView {
             return;
         };
         if picked.message {
-            self.message_option = Some(option);
-            self.draft = std::mem::take(&mut self.composer);
+            // 既にメッセージを書いているなら option を切り替えるだけ（下書きを書きかけで上書きしない）
+            if self.message_option.replace(option).is_none() {
+                self.draft = std::mem::take(&mut self.composer);
+            }
             cx.notify();
         } else {
             self.answer(option, None, cx);
@@ -511,7 +513,10 @@ impl ChatView {
                 .text_color(rgb(ui.inactive_foreground))
                 .child(placeholder)
         } else {
-            div().child(self.composer.clone())
+            tagged(
+                div().child(self.composer.clone()),
+                format!("chat-composer-text:{}", self.composer),
+            )
         };
         div()
             .flex_none()
@@ -1168,6 +1173,19 @@ mod tests {
         type_text(cx, "1 z");
         apply(&view, cx, ChatChange::CancelAsk(1));
         view.read_with(cx, |view, _| assert_eq!(view.composer(), "dr"));
+        // メッセージを書いている途中に別の option を押しても、下書きは書きかけで上書きされない
+        apply(&view, cx, ask_change(2, &[("Deny", true), ("Ask", true)]));
+        // 答えを待つ間は、下書きの代わりに案内を出す
+        assert!(rendered(cx, "chat-composer-disabled".into()));
+        assert!(!rendered(cx, "chat-composer-text:dr".into()));
+        type_text(cx, "1 x");
+        click(cx, "chat-ask-2-option-2".into());
+        assert!(rendered(cx, "chat-ask-2-message:2".into()));
+        type_text(cx, "y enter");
+        // 書きかけのメッセージは option を切り替えても残る
+        assert_eq!(events.borrow().last(), Some(&answer(2, 2, Some("xy"))));
+        view.read_with(cx, |view, _| assert_eq!(view.composer(), "dr"));
+        assert!(rendered(cx, "chat-composer-text:dr".into()));
     }
 
     #[gpui::test]
@@ -1232,7 +1250,7 @@ mod tests {
                 label: "Open".into(),
             })
         );
-        assert!(!rendered(cx, "chat-item-8-output".into()));
+        assert!(!rendered(cx, "chat-item-8-output:1".into()));
     }
 
     #[gpui::test]

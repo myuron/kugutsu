@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use mlua::{Lua, Table, Value};
 
+use super::fields::{Fields, field, key_text, list, value_text};
 use super::lua::lua_type_name;
 use crate::sidebar::{Bar, Body, Item, Section, Sidebar};
 
@@ -125,11 +126,11 @@ fn parse_item(value: &Value, path: &str, in_card: bool) -> Result<Item, String> 
     let kind = fields.string("type")?;
     let keys: &[&str] = match kind.as_str() {
         "card" if in_card => return Err(format!("{path}: a card cannot contain a card")),
-        "card" => &["items"],
-        "stat" => &["label", "value", "note"],
-        "heading" => &["text", "value"],
-        "bars" => &["bars", "highlight"],
-        "text" => &["text"],
+        "card" => &["type", "items"],
+        "stat" => &["type", "label", "value", "note"],
+        "heading" => &["type", "text", "value"],
+        "bars" => &["type", "bars", "highlight"],
+        "text" => &["type", "text"],
         other => return Err(format!("{path}.type: unknown type '{other}'")),
     };
     fields.only(keys)?;
@@ -175,7 +176,8 @@ fn parse_item(value: &Value, path: &str, in_card: bool) -> Result<Item, String> 
 /// 横棒グラフの 1 本。
 fn parse_bar(value: &Value, path: &str) -> Result<Bar, String> {
     let fields = Fields::of(value, path)?;
-    fields.only(&["label", "value", "text"])?;
+    // 以前から bar の `type` は黙って許している
+    fields.only(&["type", "label", "value", "text"])?;
     let label = fields.string("label")?;
     let number = match fields.required("value")? {
         Value::Integer(i) => Some(i as f64),
@@ -198,98 +200,6 @@ fn parse_bar(value: &Value, path: &str) -> Result<Bar, String> {
     })
 }
 
-/// エラーメッセージの位置 `path` と組にした、項目の table。
-struct Fields<'a> {
-    table: &'a Table,
-    path: &'a str,
-}
-
-impl<'a> Fields<'a> {
-    fn of(value: &'a Value, path: &'a str) -> Result<Self, String> {
-        match value {
-            Value::Table(table) => Ok(Self { table, path }),
-            other => Err(format!(
-                "{path}: expected a table, got {}",
-                lua_type_name(other)
-            )),
-        }
-    }
-
-    /// `type` と `keys` のほかにキーが無いこと。
-    fn only(&self, keys: &[&str]) -> Result<(), String> {
-        for pair in self.table.pairs::<Value, Value>() {
-            let (key, _) = pair.map_err(|err| err.to_string())?;
-            let known = matches!(&key, Value::String(name)
-                if name.to_str().is_ok_and(|name| name == "type" || keys.contains(&&*name)));
-            if !known {
-                return Err(format!("{}: unknown key '{}'", self.path, key_text(&key)));
-            }
-        }
-        Ok(())
-    }
-
-    fn get(&self, name: &str) -> Result<Value, String> {
-        self.table.raw_get(name).map_err(|err| err.to_string())
-    }
-
-    fn required(&self, name: &str) -> Result<Value, String> {
-        field(self.table, name).map_err(|reason| format!("{}.{reason}", self.path))
-    }
-
-    fn string(&self, name: &str) -> Result<String, String> {
-        let value = self.required(name)?;
-        self.as_string(name, &value)
-    }
-
-    fn optional_string(&self, name: &str) -> Result<Option<String>, String> {
-        match self.get(name)? {
-            Value::Nil => Ok(None),
-            value => self.as_string(name, &value).map(Some),
-        }
-    }
-
-    fn as_string(&self, name: &str, value: &Value) -> Result<String, String> {
-        match value {
-            Value::String(text) => Ok(text.to_string_lossy()),
-            other => Err(format!(
-                "{}.{name}: expected string, got {}",
-                self.path,
-                lua_type_name(other)
-            )),
-        }
-    }
-}
-
-/// 必須のフィールド。
-fn field(opts: &Table, name: &str) -> Result<Value, String> {
-    match opts.raw_get::<Value>(name).map_err(|err| err.to_string())? {
-        Value::Nil => Err(format!("{name}: missing")),
-        value => Ok(value),
-    }
-}
-
-/// list（キーが `1..=#list` だけの table）の要素。`what` はエラーメッセージに出す要素の種類。
-fn list(value: &Value, path: &str, what: &str) -> Result<Vec<Value>, String> {
-    let expected = format!("{path}: expected a list of {what}");
-    let Value::Table(list) = value else {
-        return Err(format!("{expected}, got {}", lua_type_name(value)));
-    };
-    let len = list.raw_len();
-    for pair in list.pairs::<Value, Value>() {
-        let (key, _) = pair.map_err(|err| err.to_string())?;
-        let in_range = matches!(key, Value::Integer(i) if i >= 1 && i as usize <= len);
-        if !in_range {
-            return Err(format!(
-                "{expected}, got a table with key '{}'",
-                key_text(&key)
-            ));
-        }
-    }
-    (1..=len)
-        .map(|index| list.raw_get::<Value>(index).map_err(|err| err.to_string()))
-        .collect()
-}
-
 /// 文字列の list。
 fn lines(value: &Value) -> Result<Vec<String>, String> {
     list(value, "lines", "strings")?
@@ -304,24 +214,6 @@ fn lines(value: &Value) -> Result<Vec<String>, String> {
             )),
         })
         .collect()
-}
-
-/// エラーメッセージに出す値。数はそのまま、ほかは型名。
-fn value_text(value: &Value) -> String {
-    match value {
-        Value::Integer(_) | Value::Number(_) => key_text(value),
-        other => lua_type_name(other).to_string(),
-    }
-}
-
-/// エラーメッセージに出す table のキー。
-fn key_text(key: &Value) -> String {
-    match key {
-        Value::String(text) => text.to_string_lossy(),
-        Value::Integer(i) => i.to_string(),
-        Value::Number(n) => n.to_string(),
-        other => lua_type_name(other).to_string(),
-    }
 }
 
 #[cfg(test)]

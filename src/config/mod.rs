@@ -4,6 +4,7 @@
 //! 読み込む。評価した Lua state は [`Runtime`] としてビューが持ち、次の読み込み直しまで生かす。
 
 mod json;
+mod fields;
 mod lua;
 mod process;
 mod sidebar;

@@ -214,7 +214,7 @@ fn register(lua: &Lua, mut start: ProcessStart, handle: Handle) -> ProcessId {
 }
 
 /// 先頭の `~` を `home` に置き換える。`home` が分からなければそのまま。
-fn expand_home(dir: PathBuf, home: Option<&Path>) -> PathBuf {
+pub(super) fn expand_home(dir: PathBuf, home: Option<&Path>) -> PathBuf {
     match (dir.strip_prefix("~"), home) {
         (Ok(rest), Some(home)) => home.join(rest),
         _ => dir,

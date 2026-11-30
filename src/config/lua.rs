@@ -13,6 +13,7 @@ use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
 use super::process::{self, ProcessStart};
 use super::sidebar::{self, SharedSidebar};
 use super::system::{self, SystemRequest};
+use super::view::{self, ViewRequest};
 use super::{Config, Loaded, json};
 use crate::plugins::loader::{self, LuaPath};
 use crate::plugins::paths::Paths;
@@ -27,8 +28,8 @@ const PRELUDE: &str = r#"
 local set, get, ui_set, ui_get, keymap_set, keymap_del, action, action_names, plugins_setup,
     theme_register, json_decode, json_encode, json_array, json_null, sidebar_functions,
     async_functions = ...
-local timer_functions, system, process_functions =
-    async_functions.timer, async_functions.system, async_functions.process
+local timer_functions, system, process_functions, view_functions =
+    async_functions.timer, async_functions.system, async_functions.process, async_functions.view
 local function check(err)
     if err then error(err, 3) end
 end
@@ -126,6 +127,21 @@ local process = {
         }
     end,
 }
+-- 開いたビューを書き換えたり閉じたりするハンドル（`view:set_title(text)` のように呼ぶ）
+local view = {
+    open = function(opts)
+        local id, err = view_functions.open(opts)
+        check(err)
+        return {
+            set_title = function(_, title)
+                check(view_functions.set_title(id, title))
+            end,
+            close = function()
+                view_functions.close(id)
+            end,
+        }
+    end,
+}
 kugutsu = {
     opt = opt,
     ui = ui,
@@ -143,6 +159,7 @@ kugutsu = {
         check(system(cmd, callback))
     end,
     process = process,
+    view = view,
 }
 -- Lua 5.4 の require はローダーのデータ（ファイルのパス）も返すので、
 -- `setup({ "a/b", require("plugins.ui") })` のように table の最後に書いても値が 1 つになるようにする
@@ -336,6 +353,11 @@ impl Runtime {
     /// `kugutsu.system` で頼まれたコマンドを取り出す。起動するのは呼んだ側。
     pub fn take_system_requests(&self) -> Vec<SystemRequest> {
         std::mem::take(&mut self.system_requests.borrow_mut())
+    }
+
+    /// `kugutsu.view` で頼まれたビューへの操作を取り出す。行うのは呼んだ側。
+    pub fn take_view_requests(&self) -> Vec<ViewRequest> {
+        view::take_requests(&self.lua)
     }
 
     /// `kugutsu.process.spawn` で頼まれたプロセスを取り出す。起動するのは呼んだ側。
@@ -554,7 +576,8 @@ fn prepare(
     async_functions.set("timer", timer_functions)?;
     async_functions.set("system", system)?;
     let home = paths.and_then(|paths| paths.home.clone());
-    async_functions.set("process", process::functions(lua, home)?)?;
+    async_functions.set("process", process::functions(lua, home.clone())?)?;
+    async_functions.set("view", view::functions(lua, home)?)?;
     lua.load(PRELUDE).set_name("=prelude").call::<()>((
         set,
         get,
@@ -895,6 +918,8 @@ mod tests {
     use crate::config::UiConfig;
     use crate::config::process::{ProcessEvent, StdinCommand, dispatch as dispatch_process};
     use crate::config::system::SystemOutput;
+    use crate::config::view::{ViewKind, ViewRequest, ViewSpec, dispatch_close as dispatch_view_close};
+    use crate::icons::Icon;
     use crate::tabs::prefix::{Action, Binding, Keymap, Trigger};
     use crate::theme::Theme;
     use gpui::Keystroke;
@@ -2193,6 +2218,220 @@ mod tests {
         }
     }
 
+
+    fn view_requests(source: &str) -> (Runtime, Vec<ViewRequest>) {
+        let loaded = eval(source);
+        assert_eq!(loaded.errors, Vec::<String>::new(), "{source}");
+        let runtime = loaded.runtime.expect("runtime");
+        let requests = runtime.take_view_requests();
+        (runtime, requests)
+    }
+
+    #[test]
+    fn view_open_queues_requests_without_opening() {
+        let source = r#"
+            local chat = kugutsu.view.open({ kind = "chat", title = "Claude Code", icon = "chat" })
+            chat:set_title("Refactor")
+            chat:close()
+            kugutsu.view.open({ kind = "terminal", cmd = { "claude", "--resume", "x" }, cwd = "~/src" })
+            kugutsu.view.open({ kind = "terminal" })"#;
+        let paths = Paths::new("/cfg/init.lua".into(), None, Some("/home/me".into()));
+        let loaded = evaluate_with(source, "init.lua", Some(&paths));
+        assert_eq!(loaded.errors, Vec::<String>::new());
+        let runtime = loaded.runtime.expect("runtime");
+        let requests = runtime.take_view_requests();
+        let chat = 0;
+        assert_eq!(
+            requests,
+            [
+                ViewRequest::Open {
+                    id: chat,
+                    spec: ViewSpec {
+                        kind: ViewKind::Chat,
+                        title: Some("Claude Code".into()),
+                        icon: Some(Icon::Chat),
+                    },
+                },
+                ViewRequest::SetTitle {
+                    id: chat,
+                    title: "Refactor".into(),
+                },
+                ViewRequest::Close { id: chat },
+                ViewRequest::Open {
+                    id: 1,
+                    spec: ViewSpec {
+                        kind: ViewKind::Terminal {
+                            program: Some((
+                                "claude".into(),
+                                vec!["--resume".into(), "x".into()]
+                            )),
+                            cwd: Some("/home/me/src".into()),
+                        },
+                        title: None,
+                        icon: None,
+                    },
+                },
+                ViewRequest::Open {
+                    id: 2,
+                    spec: ViewSpec {
+                        kind: ViewKind::Terminal {
+                            program: None,
+                            cwd: None,
+                        },
+                        title: None,
+                        icon: None,
+                    },
+                },
+            ]
+        );
+        // 取り出した分はキューから消える
+        assert!(runtime.take_view_requests().is_empty());
+    }
+
+    #[test]
+    fn view_open_rejects_invalid_arguments() {
+        let open = "init.lua:1: kugutsu.view.open";
+        let cases = [
+            ("kugutsu.view.open()", format!("{open}: opts: expected table, got nil")),
+            (r#"kugutsu.view.open("chat")"#, format!("{open}: opts: expected table, got string")),
+            ("kugutsu.view.open({})", format!("{open}: opts.kind: expected \"chat\" or \"terminal\", got nil")),
+            (
+                r#"kugutsu.view.open({ kind = "web" })"#,
+                format!("{open}: opts.kind: expected \"chat\" or \"terminal\", got \"web\""),
+            ),
+            (
+                r#"kugutsu.view.open({ kind = "chat", title = 1 })"#,
+                format!("{open}: opts.title: expected string, got number"),
+            ),
+            (
+                r#"kugutsu.view.open({ kind = "chat", icon = 1 })"#,
+                format!("{open}: opts.icon: expected string, got number"),
+            ),
+            (
+                r#"kugutsu.view.open({ kind = "chat", icon = "claude" })"#,
+                format!("{open}: opts.icon: unknown icon 'claude' (expected one of: chat, terminal)"),
+            ),
+            (
+                r#"kugutsu.view.open({ kind = "chat", on_close = "x" })"#,
+                format!("{open}: opts.on_close: expected function, got string"),
+            ),
+            (
+                r#"kugutsu.view.open({ kind = "chat", foo = 1 })"#,
+                format!("{open}: opts: unknown key 'foo'"),
+            ),
+            (
+                r#"kugutsu.view.open({ kind = "chat", [1] = 1 })"#,
+                format!("{open}: opts: unknown key of type number"),
+            ),
+            (
+                r#"kugutsu.view.open({ kind = "chat", cmd = { "ls" } })"#,
+                format!("{open}: opts.cmd: only allowed with kind = \"terminal\""),
+            ),
+            (
+                r#"kugutsu.view.open({ kind = "chat", cwd = "/" })"#,
+                format!("{open}: opts.cwd: only allowed with kind = \"terminal\""),
+            ),
+            (
+                r#"kugutsu.view.open({ kind = "terminal", cmd = {} })"#,
+                format!("{open}: opts.cmd: expected a non-empty list of strings, got an empty table"),
+            ),
+            (
+                r#"kugutsu.view.open({ kind = "terminal", cmd = { "ls", "caf\xe9" } })"#,
+                format!("{open}: opts.cmd[2]: expected UTF-8 text"),
+            ),
+            (
+                r#"kugutsu.view.open({ kind = "terminal", cwd = 1 })"#,
+                format!("{open}: opts.cwd: expected string, got number"),
+            ),
+            (
+                r#"local view = kugutsu.view.open({ kind = "chat" })
+                view:set_title()"#,
+                "init.lua:2: kugutsu.view: set_title: expected string, got nil".to_string(),
+            ),
+            (
+                r#"local view = kugutsu.view.open({ kind = "chat" })
+                view:set_title(1)"#,
+                "init.lua:2: kugutsu.view: set_title: expected string, got number".to_string(),
+            ),
+        ];
+        for (source, expected) in cases {
+            eval_err(source, &expected);
+        }
+    }
+
+    #[test]
+    fn view_errors_can_be_caught() {
+        let (_, requests) = view_requests(
+            r#"local ok, err = pcall(kugutsu.view.open, { kind = 1 })
+            assert(not ok)
+            assert(err:find("kugutsu.view.open", 1, true))"#,
+        );
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn view_close_callback_is_called_once() {
+        let (runtime, requests) = view_requests(
+            r#"closed = 0
+            view = kugutsu.view.open({ kind = "chat", on_close = function() closed = closed + 1 end })
+            kugutsu.view.open({ kind = "chat" })"#,
+        );
+        assert_eq!(requests.len(), 2);
+        runtime.call(|lua| dispatch_view_close(lua, 0)).unwrap();
+        assert_eq!(global(&runtime, "closed"), 1);
+        // 閉じた後は何もしない
+        runtime.call(|lua| dispatch_view_close(lua, 0)).unwrap();
+        assert_eq!(global(&runtime, "closed"), 1);
+        runtime
+            .call(|lua| lua.load(r#"view:set_title("x"); view:close()"#).exec())
+            .unwrap();
+        assert!(runtime.take_view_requests().is_empty());
+        // on_close の無いビュー・知らないビュー
+        runtime.call(|lua| dispatch_view_close(lua, 1)).unwrap();
+        runtime.call(|lua| dispatch_view_close(lua, 99)).unwrap();
+    }
+
+    #[test]
+    fn on_close_can_use_the_view_api() {
+        let (runtime, _) = view_requests(
+            r#"other = kugutsu.view.open({ kind = "chat" })
+            kugutsu.view.open({ kind = "chat", on_close = function()
+                other:set_title("moved")
+                other:close()
+                kugutsu.view.open({ kind = "chat", title = "again" })
+            end })"#,
+        );
+        runtime.call(|lua| dispatch_view_close(lua, 1)).unwrap();
+        let requests = runtime.take_view_requests();
+        assert_eq!(
+            requests,
+            [
+                ViewRequest::SetTitle {
+                    id: 0,
+                    title: "moved".into()
+                },
+                ViewRequest::Close { id: 0 },
+                ViewRequest::Open {
+                    id: 2,
+                    spec: ViewSpec {
+                        kind: ViewKind::Chat,
+                        title: Some("again".into()),
+                        icon: None,
+                    },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn view_open_is_callable_from_callbacks() {
+        let (runtime, scheduled) = timers(
+            r#"kugutsu.timer.after(1, function() kugutsu.view.open({ kind = "chat" }) end)"#,
+        );
+        assert!(runtime.take_view_requests().is_empty());
+        fire(&runtime, scheduled[0].0).unwrap();
+        assert_eq!(runtime.take_view_requests().len(), 1);
+    }
     #[test]
     fn runtime_call_errors_have_no_traceback() {
         let runtime = eval("").runtime.expect("runtime");

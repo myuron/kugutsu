@@ -8,6 +8,7 @@ mod lua;
 mod process;
 mod sidebar;
 mod system;
+mod view;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,7 @@ pub use lua::{LuaCallback, Runtime, evaluate_spec, evaluate_with, fire_timer};
 pub(crate) use lua::{error_message, lua_type_name};
 pub use process::dispatch as dispatch_process;
 pub use system::run as run_command;
+pub use view::{ViewId, ViewKind, ViewRequest, ViewSpec, dispatch_close as dispatch_view_close};
 
 /// 設定ファイルの名前（エラー表示にも使う）。
 pub const FILE_NAME: &str = "init.lua";

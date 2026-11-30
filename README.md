@@ -615,9 +615,9 @@ proc:kill()
 
 - `cmd` is a list of the program and its arguments, as in `kugutsu.system`.
 - `opts` and all of its fields are optional. `cwd` sets the working directory; a leading `~` means the home directory.
-- `on_stdout` and `on_stderr` are called once per line, without the newline. A long line is passed whole. Output that does not end with a newline is passed as a last line when the program exits.
+- `on_stdout` and `on_stderr` are called once per line, without the newline. A long line is passed whole, so a program that writes a lot without newlines (binary data, progress bars drawn with `\r`) keeps it all in memory until the newline comes. Output that does not end with a newline is passed as a last line when the program exits.
 - `on_exit(code)` is called once, after the last line. `code` is `nil` when the program was killed by a signal or could not be started (the reason is passed to `on_stderr`).
-- `proc:write(text)` writes `text` to the program's stdin as is (add `"\n"` yourself). `proc:close_stdin()` closes stdin. `proc:kill()` kills the program together with the processes it started; `on_exit` is still called. These do nothing once the program has exited.
+- `proc:write(text)` writes `text` to the program's stdin as is (add `"\n"` yourself). `proc:close_stdin()` closes stdin after the earlier writes have been taken by the program. `proc:kill()` kills the program together with the processes it started; `on_exit` is still called. These do nothing once the program has exited.
 - Invalid arguments raise an error. Errors raised by the callbacks are shown in the status line, and later lines are still passed.
 - It can be called while `init.lua` and plugins are loading, from mapped functions and from callbacks.
 - `reload_config` kills the programs still running, together with the processes they started, and `on_exit` is not called. Start them again from the reloaded `init.lua` (e.g. with `claude --resume <session-id>`).

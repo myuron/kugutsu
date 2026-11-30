@@ -5,7 +5,7 @@
 //! [`take_starts`] で取り出して [`ProcessStart::run`] をバックグラウンドで動かし、
 //! 届いた [`ProcessEvent`] ごとにメインスレッドで [`dispatch`] を呼ぶ。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
@@ -293,7 +293,14 @@ impl ProcessStart {
         let mut child = match spawned {
             Ok(child) => child,
             Err(err) => {
-                let reason = format!("{}: {err}", program.to_string_lossy());
+                let program = program.to_string_lossy();
+                // cwd が無くても同じ ENOENT になるので、どちらが原因か分かるようにする
+                let reason = match &self.cwd {
+                    Some(cwd) if !cwd.is_dir() => {
+                        format!("{program}: cwd {}: {err}", cwd.display())
+                    }
+                    _ => format!("{program}: {err}"),
+                };
                 let _ = events.send(ProcessEvent::Stderr(reason.into_bytes())).await;
                 let _ = events.send(ProcessEvent::Exit(None)).await;
                 return;
@@ -366,6 +373,8 @@ struct Lines {
     kind: fn(Vec<u8>) -> ProcessEvent,
     /// まだ改行が来ていない行。
     pending: Vec<u8>,
+    /// できたが、まだ送っていない行。
+    ready: VecDeque<Vec<u8>>,
 }
 
 impl Lines {
@@ -373,37 +382,49 @@ impl Lines {
         Self {
             kind,
             pending: Vec::new(),
+            ready: VecDeque::new(),
         }
     }
 
     /// `pipe` を EOF まで読み、行ができるたびに送る。読むたびに制御を返し、
     /// データが途切れない出力でもほかのタスク（終了の確認や取り消し）を止めない。
+    /// プロセスが終わると途中で落とされるが、読んだ分は `self` に残り、[`Self::finish`] で送る。
     async fn read(&mut self, pipe: &mut (impl AsyncRead + Unpin), events: &Sender<ProcessEvent>) {
         let mut chunk = vec![0; 64 * 1024];
         while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
-            if !self.push(&chunk[..n], events).await {
+            self.push(&chunk[..n]);
+            if !self.flush(events).await {
                 break;
             }
             future::yield_now().await;
         }
     }
 
-    /// `bytes` を足し、できた行を送る。受け手がいなくなったら `false`。
-    async fn push(&mut self, bytes: &[u8], events: &Sender<ProcessEvent>) -> bool {
+    /// `bytes` を足して行に分ける。
+    fn push(&mut self, bytes: &[u8]) {
         let mut rest = bytes;
         while let Some(newline) = rest.iter().position(|&byte| byte == b'\n') {
             self.pending.extend_from_slice(&rest[..newline]);
             rest = &rest[newline + 1..];
-            let line = std::mem::take(&mut self.pending);
-            if events.send((self.kind)(line)).await.is_err() {
-                return false;
-            }
+            self.ready.push_back(std::mem::take(&mut self.pending));
         }
         self.pending.extend_from_slice(rest);
+    }
+
+    /// できた行を順に送る。受け手がいなくなったら `false`。
+    async fn flush(&mut self, events: &Sender<ProcessEvent>) -> bool {
+        while let Some(line) = self.ready.front() {
+            // 送るのを待っている間に落とされても行が残るよう、送り終えてから取り除く
+            if events.send((self.kind)(line.clone())).await.is_err() {
+                return false;
+            }
+            self.ready.pop_front();
+        }
         true
     }
 
-    /// プロセスが終わった時点で残っていた `limit` バイトを読み、改行の無い残りも 1 行として送る。
+    /// プロセスが終わった時点で残っていた `limit` バイトを読み、送っていない行と、
+    /// 改行の無い残りも 1 行として送る。
     async fn finish(
         &mut self,
         pipe: &mut (impl AsyncRead + Unpin),
@@ -412,11 +433,11 @@ impl Lines {
     ) {
         let mut rest = Vec::new();
         drain(pipe, &mut rest, limit).await;
-        self.push(&rest, events).await;
+        self.push(&rest);
         if !self.pending.is_empty() {
-            let line = std::mem::take(&mut self.pending);
-            let _ = events.send((self.kind)(line)).await;
+            self.ready.push_back(std::mem::take(&mut self.pending));
         }
+        self.flush(events).await;
     }
 }
 
@@ -515,6 +536,41 @@ mod tests {
     }
 
     #[test]
+    fn lines_are_not_lost_when_the_receiver_is_slow() {
+        // 受け手が遅れて送るのを待っている間にプロセスが終わっても、読んだ行を落とさない
+        let (start, _control) = start(args(&["seq", "1", "2000"]), None);
+        let events = finishes_within(Duration::from_secs(10), async move {
+            let (tx, rx) = smol::channel::bounded(1);
+            let collect = async {
+                smol::Timer::after(Duration::from_millis(300)).await;
+                let mut events = Vec::new();
+                while let Ok(event) = rx.recv().await {
+                    events.push(event);
+                }
+                events
+            };
+            smol::future::zip(start.run(tx), collect).await.1
+        })
+        .expect("the process did not finish");
+        let (out, _, _) = split(&events);
+        let expected: Vec<_> = (1..=2000).map(|n| stdout(&n.to_string())).collect();
+        assert_eq!(out, expected);
+        assert_eq!(events.last(), Some(&ProcessEvent::Exit(Some(0))));
+    }
+
+    /// `future` を別のスレッドで動かし、`timeout` までに終われば結果を返す。
+    fn finishes_within<T: Send + 'static>(
+        timeout: Duration,
+        future: impl Future<Output = T> + Send + 'static,
+    ) -> Option<T> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(smol::block_on(future));
+        });
+        receiver.recv_timeout(timeout).ok()
+    }
+
+    #[test]
     fn long_lines_are_not_split() {
         let events = run_events(&["sh", "-c", "head -c 3000000 /dev/zero | tr '\\0' x; echo"]);
         let (out, _, _) = split(&events);
@@ -596,7 +652,15 @@ mod tests {
     fn missing_cwd_is_reported_on_stderr() {
         let (start, _control) = start(args(&["true"]), Some("/kugutsu-no-such-directory".into()));
         let events = events_of(start);
-        assert!(matches!(events[0], ProcessEvent::Stderr(_)), "{events:?}");
+        let ProcessEvent::Stderr(line) = &events[0] else {
+            panic!("{events:?}");
+        };
+        // プログラムが無いのではなく、ディレクトリが無いことが分かるようにする
+        let line = String::from_utf8_lossy(line);
+        assert!(
+            line.starts_with("true: cwd /kugutsu-no-such-directory: "),
+            "{line}"
+        );
         assert_eq!(events[1], ProcessEvent::Exit(None));
     }
 

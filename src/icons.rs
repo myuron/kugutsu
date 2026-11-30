@@ -21,6 +21,13 @@ macro_rules! icons {
             #[cfg(test)]
             pub const ALL: &[Icon] = &[$(Icon::$variant,)*];
 
+            /// アイコンの名前（`assets/icons/<name>.svg` の `<name>`）。
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Icon::$variant => $name,)*
+                }
+            }
+
             /// アセットのパス（`svg().path(...)` に渡す）。
             pub fn path(self) -> &'static str {
                 match self {
@@ -46,6 +53,7 @@ icons! {
     Circle => "circle",
     Workspace => "workspace",
     Terminal => "terminal",
+    Chat => "chat",
     Plus => "plus",
     ChevronLeft => "chevron-left",
     ChevronRight => "chevron-right",
@@ -96,6 +104,13 @@ mod tests {
             let text = std::str::from_utf8(&data).unwrap();
             assert!(text.trim_start().starts_with("<svg"), "{}", icon.path());
         }
+    }
+
+    #[test]
+    fn icons_have_names() {
+        assert_eq!(Icon::Terminal.name(), "terminal");
+        assert_eq!(Icon::Chat.name(), "chat");
+        assert_eq!(Icon::ChevronLeft.name(), "chevron-left");
     }
 
     #[test]

@@ -917,6 +917,7 @@ mod tests {
         fn uses_configured_font_size_and_line_height(cx: &mut TestAppContext) {
             let options = SpawnOptions {
                 program: Some(("sleep".into(), vec!["30".into()])),
+                cwd: None,
             };
             let (terminal, events) = Terminal::spawn(options, INITIAL_SIZE).unwrap();
             let config = Config {
@@ -937,6 +938,7 @@ mod tests {
         fn uses_terminal_colors_of_the_theme(cx: &mut TestAppContext) {
             let options = SpawnOptions {
                 program: Some(("sleep".into(), vec!["30".into()])),
+                cwd: None,
             };
             let (terminal, events) = Terminal::spawn(options, INITIAL_SIZE).unwrap();
             let light = crate::theme::builtin("kugutsu-light").unwrap().clone();
@@ -954,6 +956,7 @@ mod tests {
         fn apply_config_replaces_metrics_and_colors(cx: &mut TestAppContext) {
             let options = SpawnOptions {
                 program: Some(("sleep".into(), vec!["30".into()])),
+                cwd: None,
             };
             let (terminal, events) = Terminal::spawn(options, INITIAL_SIZE).unwrap();
             let (view, cx) = cx.add_window_view(|window, cx| {
@@ -1347,6 +1350,7 @@ mod tests {
         ) -> (Entity<TerminalView>, &'a mut VisualTestContext) {
             let options = SpawnOptions {
                 program: Some(("sh".into(), vec!["-c".into(), script.into()])),
+                cwd: None,
             };
             let (terminal, events) = Terminal::spawn(options, INITIAL_SIZE).unwrap();
             let (view, cx) = cx.add_window_view(|window, cx| {

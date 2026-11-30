@@ -10,8 +10,10 @@ pub mod scroll_mode;
 pub mod size;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 
@@ -38,6 +40,8 @@ use crate::theme::TerminalColors;
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOptions {
     pub program: Option<(String, Vec<String>)>,
+    /// 作業ディレクトリ。`None` なら kugutsu の作業ディレクトリ。
+    pub cwd: Option<PathBuf>,
 }
 
 /// ビューが反応すべきターミナルのイベント。
@@ -67,12 +71,20 @@ impl Terminal {
         options: SpawnOptions,
         size: GridSize,
     ) -> io::Result<(Self, UnboundedReceiver<Event>)> {
+        let cwd = options.cwd.map(working_directory).transpose()?;
+        // `$PWD` を信じるシェルやツールがずれないよう、作業ディレクトリに合わせる
+        let env = cwd
+            .as_deref()
+            .and_then(|cwd| cwd.to_str())
+            .map(|cwd| HashMap::from([("PWD".to_string(), cwd.to_string())]))
+            .unwrap_or_default();
         let pty_options = Options {
             shell: options
                 .program
                 .map(|(program, args)| Shell::new(program, args)),
+            working_directory: cwd,
             drain_on_exit: true,
-            ..Options::default()
+            env,
         };
         let pty = tty::new(&pty_options, size.window_size(), 0)?;
         let master = pty.file().try_clone()?;
@@ -278,6 +290,21 @@ impl Drop for Terminal {
     }
 }
 
+/// 起動するプログラムの作業ディレクトリ（絶対パス）。相対パスは kugutsu の作業ディレクトリから
+/// たどる。alacritty は起動したプロセスの中でディレクトリを変え、失敗しても無視する
+/// （kugutsu のディレクトリのまま動く）ので、ディレクトリでなければ先にエラーにする。
+fn working_directory(cwd: PathBuf) -> io::Result<PathBuf> {
+    let cwd = std::env::current_dir()?.join(cwd);
+    if cwd.is_dir() {
+        Ok(cwd)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{}: no such directory", cwd.display()),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +322,7 @@ mod tests {
     fn sh(script: &str) -> SpawnOptions {
         SpawnOptions {
             program: Some(("sh".into(), vec!["-c".into(), script.into()])),
+            ..SpawnOptions::default()
         }
     }
 
@@ -342,6 +370,59 @@ mod tests {
         }
     }
 
+    /// テスト用の空のディレクトリ（実パス。macOS の `/var` → `/private/var` を解決しておく）。
+    fn fresh_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kugutsu-term-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(dir).unwrap()
+    }
+
+    #[test]
+    fn cwd_sets_the_working_directory() {
+        let dir = fresh_dir("cwd");
+        let options = SpawnOptions {
+            cwd: Some(dir.clone()),
+            ..sh("pwd -P; printf \"pwd=$PWD\"")
+        };
+        let (terminal, mut events) = Terminal::spawn(options, SIZE).unwrap();
+        run_until_exit(&terminal, &mut events);
+        // 長いパスは折り返すが、行をつなげれば一続きになる
+        let text = screen_text(&terminal);
+        let dir = dir.to_string_lossy();
+        assert!(text.contains(&format!("{dir} ")), "{text}");
+        assert!(text.contains(&format!("pwd={dir}")), "{text}");
+    }
+
+
+    #[test]
+    fn relative_cwd_starts_from_the_current_directory() {
+        let options = SpawnOptions {
+            cwd: Some(PathBuf::from("src")),
+            ..sh("printf \"pwd=$PWD\"")
+        };
+        let (terminal, mut events) = Terminal::spawn(options, SIZE).unwrap();
+        run_until_exit(&terminal, &mut events);
+        let expected = std::env::current_dir().unwrap().join("src");
+        let text = screen_text(&terminal);
+        assert!(
+            text.contains(&format!("pwd={}", expected.display())),
+            "{text}"
+        );
+    }
+    #[test]
+    fn missing_cwd_is_an_error() {
+        let dir = fresh_dir("missing-cwd");
+        let file = dir.join("file");
+        std::fs::write(&file, "").unwrap();
+        for cwd in [dir.join("nope"), file] {
+            let options = SpawnOptions {
+                cwd: Some(cwd.clone()),
+                ..sh("true")
+            };
+            let err = Terminal::spawn(options, SIZE).err().expect("spawn fails");
+            assert_eq!(err.kind(), io::ErrorKind::NotFound, "{}", cwd.display());
+        }
+    }
     fn screen_text(terminal: &Terminal) -> String {
         terminal
             .snapshot(&dark())

@@ -1985,6 +1985,7 @@ mod tests {
     fn sleep_options() -> SpawnOptions {
         SpawnOptions {
             program: Some(("sleep".into(), vec!["30".into()])),
+            cwd: None,
         }
     }
 
@@ -2409,6 +2410,7 @@ mod tests {
         let args = write_fake_claude(&program);
         SpawnOptions {
             program: Some((program.to_string_lossy().into_owned(), args)),
+            cwd: None,
         }
     }
 
@@ -3138,6 +3140,7 @@ mod tests {
                 "sh".into(),
                 vec!["-c".into(), "seq 1 200; printf ready; sleep 30".into()],
             )),
+            cwd: None,
         };
         let (workspace, cx) = open_workspace_with_config(cx, first, config);
         poll_until(&workspace, cx, |w, cx| {

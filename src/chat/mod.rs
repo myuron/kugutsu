@@ -2,3 +2,4 @@
 //! gpui には依存しない。
 
 pub mod diff;
+pub mod markdown;

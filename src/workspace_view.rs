@@ -4,7 +4,7 @@
 use alacritty_terminal::event::Event;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, BoxShadow, Context, ElementId, Entity, Focusable,
+    Animation, AnimationExt, AnyElement, App, BoxShadow, Context, ElementId, Entity, FocusHandle, Focusable,
     FontWeight, KeyDownEvent, MouseButton, Render, Rgba, ScrollHandle, SharedString, Stateful,
     Subscription, Svg, Task, Transformation, Window, div, percentage, point, prelude::*,
     pulsating_between, px, rgb, rgba, svg,
@@ -19,7 +19,7 @@ use std::time::Duration;
 use mlua::Lua;
 
 use crate::agents::{AgentKind, AgentState};
-use crate::config::{Config, Loaded, Runtime, dispatch_process, fire_timer, run_command};
+use crate::config::{Config, Loaded, Runtime, ViewId, dispatch_process, fire_timer, run_command};
 use crate::icons::{Icon, state_icon};
 use crate::panes::{Axis, Node, PaneId, Panes};
 use crate::sidebar_view::render_section;
@@ -74,9 +74,76 @@ const WHICH_KEY_KEY_WIDTH: f32 = 64.0;
 /// 浮いたパネルと画面の端・ステータスラインとの間隔。
 const OVERLAY_MARGIN: f32 = 8.0;
 
+/// ペインの中身。
+enum PaneContent {
+    Terminal(Entity<TerminalView>),
+}
+
 struct Pane {
-    view: Entity<TerminalView>,
+    content: PaneContent,
+    /// プラグインが決めたタイトル。`None` なら中身から決める。
+    title: Option<String>,
+    /// プラグインが決めたアイコン。`None` なら中身の既定。
+    icon: Option<Icon>,
+    /// `kugutsu.view.open` で開いたなら、その view id。`reload_config` で `None` にして
+    /// Lua から切り離す（新しい Lua state は番号を 0 から振り直す）。
+    owner: Option<ViewId>,
     _subscription: Subscription,
+}
+
+impl Pane {
+    fn terminal(&self) -> Option<&Entity<TerminalView>> {
+        match &self.content {
+            PaneContent::Terminal(view) => Some(view),
+        }
+    }
+
+    /// タブ・ウィンドウ・ステータスラインに出す名前。プラグインが決めた名前を、プログラムが
+    /// OSC で決めた名前より優先する。
+    fn title<'a>(&'a self, cx: &'a App) -> Option<&'a str> {
+        self.title.as_deref().or_else(|| match &self.content {
+            PaneContent::Terminal(view) => view.read(cx).title(),
+        })
+    }
+
+    /// 名前が無いときにタブに出す名前。
+    fn untitled(&self) -> &'static str {
+        match &self.content {
+            PaneContent::Terminal(_) => UNTITLED_TAB,
+        }
+    }
+
+    /// タブバーに出す名前（番号付き）。
+    fn tab_label(&self, index: usize, cx: &App) -> String {
+        tab_label(index, Some(self.title(cx).unwrap_or(self.untitled())))
+    }
+
+    fn icon(&self) -> Icon {
+        self.icon.unwrap_or(match &self.content {
+            PaneContent::Terminal(_) => Icon::Terminal,
+        })
+    }
+
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.content {
+            PaneContent::Terminal(view) => view.focus_handle(cx),
+        }
+    }
+
+    fn apply_config(&self, config: &Config, window: &mut Window, cx: &mut App) {
+        match &self.content {
+            PaneContent::Terminal(view) => {
+                view.update(cx, |view, cx| view.apply_config(config, window, cx))
+            }
+        }
+    }
+
+    /// ペインの中身を描く要素。
+    fn element(&self) -> AnyElement {
+        match &self.content {
+            PaneContent::Terminal(view) => view.clone().into_any_element(),
+        }
+    }
 }
 
 struct Tab {
@@ -84,8 +151,12 @@ struct Tab {
 }
 
 impl Tab {
-    fn active_view(&self) -> Option<&Entity<TerminalView>> {
-        self.panes.active().map(|pane| &pane.view)
+    fn active_pane(&self) -> Option<&Pane> {
+        self.panes.active()
+    }
+
+    fn active_terminal(&self) -> Option<&Entity<TerminalView>> {
+        self.active_pane().and_then(Pane::terminal)
     }
 }
 
@@ -186,7 +257,7 @@ impl WorkspaceView {
             _agent_poll: Self::poll_agents(window, cx),
         };
         // `init.lua` とプラグインが予定したタイマーと、頼んだコマンド
-        this.start_lua_tasks(cx);
+        this.start_lua_tasks(window, cx);
         this.activate(window, cx);
         this
     }
@@ -204,11 +275,16 @@ impl WorkspaceView {
     }
 
     /// 今の Lua state で `f` を呼ぶ。エラーはステータスラインに出し、呼んだ後は描き直す。
-    fn run_lua(&mut self, f: impl FnOnce(&Lua) -> mlua::Result<()>, cx: &mut Context<Self>) {
+    fn run_lua(
+        &mut self,
+        f: impl FnOnce(&Lua) -> mlua::Result<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(Err(err)) = self.lua.as_ref().map(|runtime| runtime.call(f)) {
             self.push_lua_error(err);
         }
-        self.start_lua_tasks(cx);
+        self.start_lua_tasks(window, cx);
         cx.notify();
     }
 
@@ -220,16 +296,16 @@ impl WorkspaceView {
         }
     }
 
-    /// Lua が `kugutsu.timer` で予定したタイマーと `kugutsu.system` で頼んだコマンドを始める。
-    /// Lua を呼んだ後に毎回呼ぶ。
-    fn start_lua_tasks(&mut self, cx: &mut Context<Self>) {
-        self.start_timers(cx);
-        self.start_system_commands(cx);
-        self.start_processes(cx);
+    /// Lua が `kugutsu.timer` で予定したタイマー・`kugutsu.system` で頼んだコマンド・
+    /// `kugutsu.process` で頼んだプロセスを始める。Lua を呼んだ後に毎回呼ぶ。
+    fn start_lua_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_timers(window, cx);
+        self.start_system_commands(window, cx);
+        self.start_processes(window, cx);
     }
 
     /// Lua から `kugutsu.process.spawn` で頼まれたプロセスを起動し、届いた行と終了を Lua に渡す。
-    fn start_processes(&mut self, cx: &mut Context<Self>) {
+    fn start_processes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let starts = self
             .lua
             .as_ref()
@@ -245,6 +321,7 @@ impl WorkspaceView {
                 process,
                 received,
                 move |lua, event| dispatch_process(lua, id, event),
+                window,
                 cx,
             );
         }
@@ -257,18 +334,19 @@ impl WorkspaceView {
         keep: Task<()>,
         received: smol::channel::Receiver<T>,
         mut then: impl FnMut(&Lua, T) -> mlua::Result<()> + 'static,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let generation = self.lua_generation;
         let id = self.next_lua_task;
         self.next_lua_task += 1;
-        let task = cx.spawn(async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             let _keep = keep;
             while let Ok(value) = received.recv().await {
-                let current = this.update(cx, |this, cx| {
+                let current = this.update_in(cx, |this, window, cx| {
                     let current = this.lua_generation == generation;
                     if current {
-                        this.run_lua(|lua| then(lua, value), cx);
+                        this.run_lua(|lua| then(lua, value), window, cx);
                     }
                     current
                 });
@@ -287,18 +365,18 @@ impl WorkspaceView {
     }
 
     /// Lua で予定した `kugutsu.timer` のタイマーを待ち始める。
-    fn start_timers(&mut self, cx: &mut Context<Self>) {
+    fn start_timers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(runtime) = &self.lua else {
             return;
         };
         for (id, delay) in runtime.take_scheduled_timers() {
             let timer = cx.background_executor().timer(delay);
-            self.spawn_lua(timer, move |lua, ()| fire_timer(lua, id), cx);
+            self.spawn_lua(timer, move |lua, ()| fire_timer(lua, id), window, cx);
         }
     }
 
     /// Lua から `kugutsu.system` で頼まれたコマンドを起動する。
-    fn start_system_commands(&mut self, cx: &mut Context<Self>) {
+    fn start_system_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let requests = self
             .lua
             .as_ref()
@@ -307,7 +385,12 @@ impl WorkspaceView {
         for request in requests {
             // 出力を読むのはメインスレッドの外で行う。タスクを落とすと（reload）コマンドも kill される
             let command = cx.background_spawn(run_command(request.argv.clone()));
-            self.spawn_lua(command, move |lua, output| request.respond(lua, output), cx);
+            self.spawn_lua(
+                command,
+                move |lua, output| request.respond(lua, output),
+                window,
+                cx,
+            );
         }
     }
 
@@ -317,19 +400,20 @@ impl WorkspaceView {
         &mut self,
         work: impl Future<Output = T> + 'static,
         then: impl FnOnce(&Lua, T) -> mlua::Result<()> + 'static,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let generation = self.lua_generation;
         let id = self.next_lua_task;
         self.next_lua_task += 1;
-        let task = cx.spawn(async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             let value = work.await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 if this.lua_generation != generation {
                     return;
                 }
                 this.lua_tasks.remove(&id);
-                this.run_lua(|lua| then(lua, value), cx);
+                this.run_lua(|lua| then(lua, value), window, cx);
             })
             .ok();
         });
@@ -366,7 +450,7 @@ impl WorkspaceView {
                     let focused = workspace_index == active_workspace
                         && tab_index == active_tab
                         && pane_id == active_pane;
-                    changed |= pane.view.update(cx, |view, _| view.refresh_agent(focused));
+                    changed |= pane.terminal().is_some_and(|view| view.update(cx, |view, _| view.refresh_agent(focused)));
                 }
             }
         }
@@ -385,7 +469,10 @@ impl WorkspaceView {
         let view = cx.new(|cx| TerminalView::new(terminal, events, config, window, cx));
         let subscription = cx.subscribe_in(&view, window, Self::on_terminal_event);
         Pane {
-            view,
+            content: PaneContent::Terminal(view),
+            title: None,
+            icon: None,
+            owner: None,
             _subscription: subscription,
         }
     }
@@ -395,7 +482,7 @@ impl WorkspaceView {
     fn spawn_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Pane> {
         let size = self
             .active_tab()
-            .and_then(Tab::active_view)
+            .and_then(Tab::active_terminal)
             .map_or(INITIAL_SIZE, |view| view.read(cx).grid_size());
         match Terminal::spawn(self.spawn_options.clone(), size) {
             Ok((terminal, events)) => Some(Self::create_pane(
@@ -435,7 +522,7 @@ impl WorkspaceView {
                                 .iter()
                                 .enumerate()
                                 .find_map(|(tab_index, tab)| {
-                                    let id = tab.panes.find(|pane| &pane.view == view)?;
+                                    let id = tab.panes.find(|pane| pane.terminal() == Some(view))?;
                                     Some((workspace_index, tab_index, id))
                                 })
                         });
@@ -461,7 +548,7 @@ impl WorkspaceView {
         // スクロールモード中は、スクロールのキーを prefix や Direct の割り当てより先に処理する。
         // フォーカスに依らずアクティブなペインを動かす。prefix が押された後のキーは prefix のものにする
         if !self.keymap.is_armed()
-            && let Some(view) = self.active_tab().and_then(Tab::active_view)
+            && let Some(view) = self.active_tab().and_then(Tab::active_terminal)
             && view.update(cx, |view, cx| {
                 view.handle_scroll_mode_key(&event.keystroke, cx)
             })
@@ -494,7 +581,7 @@ impl WorkspaceView {
                 cx.notify();
                 let result = callback.call();
                 // エラーで止まっても、それまでに予定したタイマーや頼んだコマンドは始める
-                self.start_lua_tasks(cx);
+                self.start_lua_tasks(window, cx);
                 match result {
                     Ok(commands) => commands,
                     Err(err) => {
@@ -536,7 +623,7 @@ impl WorkspaceView {
             Command::ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
             Command::ShowKeymap => self.keymap_help_visible = true,
             Command::ScrollMode => {
-                if let Some(view) = self.active_tab().and_then(Tab::active_view) {
+                if let Some(view) = self.active_tab().and_then(Tab::active_terminal) {
                     view.update(cx, |view, cx| view.enter_scroll_mode(cx));
                 }
             }
@@ -580,15 +667,14 @@ impl WorkspaceView {
         for workspace in self.workspaces.iter() {
             for tab in workspace.tabs.iter() {
                 for (_, pane) in tab.panes.iter() {
-                    pane.view
-                        .update(cx, |view, cx| view.apply_config(&config, window, cx));
+                    pane.apply_config(&config, window, cx);
                 }
             }
         }
         self.config = config;
         self.config_errors = errors;
         self.missing_plugins = missing_plugins;
-        self.start_lua_tasks(cx);
+        self.start_lua_tasks(window, cx);
         cx.notify();
     }
 
@@ -731,18 +817,19 @@ impl WorkspaceView {
         if let Some(tabs) = self.active_tabs() {
             self.tab_scroll.scroll_to_item(tabs.active_index());
         }
-        if let Some(view) = self.active_tab().and_then(Tab::active_view) {
-            window.focus(&view.focus_handle(cx));
+        if let Some(pane) = self.active_tab().and_then(Tab::active_pane) {
+            window.focus(&pane.focus_handle(cx));
         }
         self.sync_window_title(window, cx);
     }
 
     fn sync_window_title(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self
-            .active_tab()
-            .and_then(Tab::active_view)
-            .and_then(|view| view.read(cx).title());
-        window.set_window_title(window_title(title));
+        window.set_window_title(self.window_title_text(cx));
+    }
+
+    /// ウィンドウタイトル（アクティブなペインの名前）。
+    fn window_title_text<'a>(&'a self, cx: &'a App) -> &'a str {
+        window_title(self.active_tab().and_then(Tab::active_pane).and_then(|pane| pane.title(cx)))
     }
 
     /// タブバーの上に置く workspace の一覧。クリックでその workspace へ切り替える。
@@ -790,14 +877,14 @@ impl WorkspaceView {
         if let Some(tabs) = self.active_tabs() {
             let active_index = tabs.active_index();
             for (index, tab) in tabs.iter().enumerate() {
-                let title = tab.active_view().and_then(|view| view.read(cx).title());
+                let Some(pane) = tab.active_pane() else { continue };
                 let dots = agent_dots(agents.iter().filter(|agent| agent.tab_index == index));
                 items.push(
                     bar_item(
                         &format!("tab-{index}"),
                         index == active_index,
-                        Icon::Terminal,
-                        tab_label(index, title),
+                        pane.icon(),
+                        pane.tab_label(index, cx),
                         &dots,
                         &self.config,
                     )
@@ -841,15 +928,17 @@ impl WorkspaceView {
                 let mut agents = Vec::new();
                 for (tab_index, tab) in workspace.tabs.iter().enumerate() {
                     for (pane_number, (pane_id, pane)) in tab.panes.iter().enumerate() {
-                        let view = pane.view.read(cx);
-                        let Some(agent) = view.agent() else { continue };
+                        let Some(agent) = pane.terminal().and_then(|view| view.read(cx).agent())
+                        else {
+                            continue;
+                        };
                         agents.push(AgentRow {
                             workspace_index,
                             tab_index,
                             pane_id,
                             kind: agent.kind,
                             state: agent.state,
-                            location: agent_location(tab_index, view.title(), pane_number + 1),
+                            location: agent_location(&pane.tab_label(tab_index, cx), pane_number + 1),
                             active: active
                                 && tab_index == active_tab
                                 && pane_id == tab.panes.active_id(),
@@ -1140,13 +1229,13 @@ impl WorkspaceView {
     /// ステータスラインに出す、今いる workspace・タブ・ペインの場所。
     fn status_location(&self, cx: &App) -> Option<String> {
         let tab = self.active_tab()?;
-        let title = tab.active_view().and_then(|view| view.read(cx).title());
         let tab_index = self.active_tabs()?.active_index();
+        let tab_label = tab.active_pane()?.tab_label(tab_index, cx);
         let active = tab.panes.active_id();
         let pane_number = tab.panes.iter().position(|(id, _)| id == active)? + 1;
         Some(status_location(
             &self.workspace_label_at(self.workspaces.active_index()),
-            &tab_label(tab_index, title),
+            &tab_label,
             pane_number,
             tab.panes.iter().count(),
         ))
@@ -1204,7 +1293,7 @@ impl WorkspaceView {
         // アクティブなペインがスクロールモードなら、その表示位置
         let scroll = self
             .active_tab()
-            .and_then(Tab::active_view)
+            .and_then(Tab::active_terminal)
             .and_then(|view| view.read(cx).scroll_position())
             .map(|(offset, history)| {
                 div()
@@ -1504,7 +1593,7 @@ fn render_node(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| this.focus_pane(id, window, cx)),
                 )
-                .child(item.view.clone())
+                .child(item.element())
                 .into_any_element()
         }
         Node::Split { axis, children } => {
@@ -1895,8 +1984,8 @@ fn workspace_name(dir: Option<&Path>) -> Option<String> {
 
 /// サイドバーで Agent が workspace の中のどのタブ・ペインにいるかを表す。
 /// `pane_number` はタブの中で左上から数えた 1 始まりの番号。
-fn agent_location(tab_index: usize, title: Option<&str>, pane_number: usize) -> String {
-    format!("{} · pane {pane_number}", tab_label(tab_index, title))
+fn agent_location(tab_label: &str, pane_number: usize) -> String {
+    format!("{tab_label} · pane {pane_number}")
 }
 
 /// ステータスラインに出す場所（`1: kugutsu › 1: claude › pane 1/3`）。
@@ -2169,7 +2258,7 @@ mod tests {
                 .workspaces
                 .iter()
                 .flat_map(|workspace| workspace.tabs.iter())
-                .flat_map(|tab| tab.panes.iter().map(|(_, pane)| pane.view.clone()))
+                .flat_map(|tab| tab.panes.iter().filter_map(|(_, pane)| pane.terminal().cloned()))
                 .collect()
         });
         assert_eq!(views.len(), 3);
@@ -2358,7 +2447,7 @@ mod tests {
         workspace.read_with(cx, |workspace, cx| {
             let view = workspace
                 .active_tab()
-                .and_then(Tab::active_view)
+                .and_then(Tab::active_terminal)
                 .unwrap()
                 .read(cx);
             assert_eq!(view.colors(), &theme.terminal);
@@ -2381,7 +2470,7 @@ mod tests {
         workspace.read_with(cx, |workspace, cx| {
             let view = workspace
                 .active_tab()
-                .and_then(Tab::active_view)
+                .and_then(Tab::active_terminal)
                 .unwrap()
                 .read(cx);
             assert_eq!(view.colors().background, 0x010203);
@@ -2481,7 +2570,7 @@ mod tests {
         poll_until(&workspace, cx, |workspace, cx| {
             let first_tab = workspace.active_tabs().unwrap().iter().next().unwrap();
             first_tab
-                .active_view()
+                .active_terminal()
                 .is_some_and(|view| view.read(cx).agent().is_some())
         });
 
@@ -2502,7 +2591,7 @@ mod tests {
             first
                 .tabs
                 .active()
-                .and_then(Tab::active_view)
+                .and_then(Tab::active_terminal)
                 .is_some_and(|view| view.read(cx).agent().is_some())
         });
 
@@ -2779,8 +2868,8 @@ mod tests {
 
     #[test]
     fn agent_location_includes_tab_and_pane() {
-        assert_eq!(agent_location(1, Some("kugutsu"), 2), "2: kugutsu · pane 2");
-        assert_eq!(agent_location(0, None, 1), "1: shell · pane 1");
+        assert_eq!(agent_location(&tab_label(1, Some("kugutsu")), 2), "2: kugutsu · pane 2");
+        assert_eq!(agent_location(&tab_label(0, None), 1), "1: shell · pane 1");
     }
 
     /// `workspace_index` 番目の workspace・`tab_index` 番目のタブの `pane_nth` 番目のペインに
@@ -2799,7 +2888,7 @@ mod tests {
                 .nth(workspace_index)
                 .and_then(|ws| ws.tabs.iter().nth(tab_index))
                 .unwrap();
-            tab.panes.iter().nth(pane_nth).unwrap().1.view.clone()
+            tab.panes.iter().nth(pane_nth).unwrap().1.terminal().unwrap().clone()
         });
         view.update(cx, |view, _| {
             view.set_agent(Some(AgentTracker { kind, state }))
@@ -3112,12 +3201,12 @@ mod tests {
         })
     }
 
-    fn active_view(
+    fn active_terminal_view(
         workspace: &Entity<WorkspaceView>,
         cx: &mut VisualTestContext,
     ) -> Entity<TerminalView> {
         workspace.read_with(cx, |w, _| {
-            w.active_tab().unwrap().active_view().unwrap().clone()
+            w.active_tab().unwrap().active_terminal().unwrap().clone()
         })
     }
 
@@ -3125,7 +3214,7 @@ mod tests {
         workspace: &Entity<WorkspaceView>,
         cx: &mut VisualTestContext,
     ) -> Option<(usize, usize)> {
-        let view = active_view(workspace, cx);
+        let view = active_terminal_view(workspace, cx);
         view.read_with(cx, |view, _| view.scroll_position())
     }
 
@@ -3144,7 +3233,7 @@ mod tests {
         };
         let (workspace, cx) = open_workspace_with_config(cx, first, config);
         poll_until(&workspace, cx, |w, cx| {
-            let view = w.active_tab().and_then(Tab::active_view).unwrap();
+            let view = w.active_tab().and_then(Tab::active_terminal).unwrap();
             view.read(cx).screen_text().contains("ready")
         });
         (workspace, cx)
@@ -3182,7 +3271,7 @@ mod tests {
     fn scroll_keys_win_over_the_prefix_in_scroll_mode(cx: &mut TestAppContext) {
         let (workspace, cx) = open_workspace_with_scrollback(cx, "");
         let rows = {
-            let view = active_view(&workspace, cx);
+            let view = active_terminal_view(&workspace, cx);
             view.read_with(cx, |view, _| view.grid_size().rows as usize)
         };
         cx.simulate_keystrokes("ctrl-b [ ctrl-b");
@@ -3349,11 +3438,12 @@ mod tests {
         delay: Duration,
         source: &'static str,
     ) {
-        workspace.update(cx, |workspace, cx| {
+        workspace.update_in(cx, |workspace, window, cx| {
             let timer = cx.background_executor().timer(delay);
             workspace.spawn_lua(
                 timer,
                 move |lua, ()| lua.load(source).set_name("=callback").exec(),
+                window,
                 cx,
             );
         });
@@ -3422,7 +3512,7 @@ mod tests {
     fn reload_discards_callbacks_of_the_old_runtime(cx: &mut TestAppContext) {
         let (workspace, cx, _source) = open_reloadable_workspace(cx, "");
         let called = Rc::new(Cell::new(false));
-        workspace.update(cx, |workspace, cx| {
+        workspace.update_in(cx, |workspace, window, cx| {
             let timer = cx.background_executor().timer(Duration::from_millis(100));
             let called = called.clone();
             workspace.spawn_lua(
@@ -3431,6 +3521,7 @@ mod tests {
                     called.set(true);
                     Ok(())
                 },
+                window,
                 cx,
             );
         });

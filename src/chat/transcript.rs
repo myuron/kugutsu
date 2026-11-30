@@ -84,7 +84,7 @@ impl Transcript {
                 })
             }
             ChatChange::Set { item_id, item } => {
-                let index = self.entries.iter().position(|entry| entry.id == item_id)?;
+                let index = self.index_of(item_id)?;
                 let entry = &mut self.entries[index];
                 entry.rendered = render(&item);
                 entry.expanded &= has_output(&item);
@@ -128,6 +128,11 @@ impl Transcript {
         }
     }
 
+    /// 項目 `item` の位置。
+    fn index_of(&self, item: ItemId) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.id == item)
+    }
+
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
@@ -143,12 +148,6 @@ impl Transcript {
             .map(|(working, clock)| (working, *clock))
     }
 
-    /// 作業中の表示の経過時間。表示していなければ `None`。
-    #[cfg(test)]
-    pub fn elapsed(&self, now: Instant) -> Option<Duration> {
-        self.working().map(|(_, clock)| clock.elapsed(now))
-    }
-
     /// 表示する許可のリクエスト（待ち行列の先頭）。
     pub fn front_ask(&self) -> Option<(AskId, &Ask)> {
         self.asks.front().map(|(id, ask)| (*id, ask))
@@ -159,9 +158,11 @@ impl Transcript {
         self.asks.pop_front().map(|(id, _)| id)
     }
 
-    /// `index` 番目の tool の output を開閉する。開閉できなければ `None`。
-    pub fn toggle(&mut self, index: usize) -> Option<ListSplice> {
-        let entry = self.entries.get_mut(index)?;
+    /// 項目 `item` の tool の output を開閉する。開閉できなければ `None`。描いた後に clear や
+    /// append があっても、位置ではなく番号で引くので別の項目は開かない。
+    pub fn toggle(&mut self, item: ItemId) -> Option<ListSplice> {
+        let index = self.index_of(item)?;
+        let entry = &mut self.entries[index];
         if !has_output(&entry.item) {
             return None;
         }
@@ -240,6 +241,11 @@ mod tests {
             detail: None,
             elapsed: elapsed.map(Duration::from_secs),
         }))
+    }
+
+    /// 作業中の表示の経過時間。表示していなければ `None`。
+    fn elapsed(transcript: &Transcript, now: Instant) -> Option<Duration> {
+        transcript.working().map(|(_, clock)| clock.elapsed(now))
     }
 
     fn splice(range: Range<usize>, count: usize) -> Option<ListSplice> {
@@ -334,24 +340,27 @@ mod tests {
     #[test]
     fn tools_with_output_can_be_toggled() {
         let mut transcript = Transcript::default();
-        append(&mut transcript, 0, assistant("a"));
-        append(&mut transcript, 1, tool(None));
-        append(&mut transcript, 2, tool(Some("out")));
-        assert_eq!(transcript.toggle(0), None);
-        assert_eq!(transcript.toggle(1), None);
-        assert_eq!(transcript.toggle(5), None);
-        assert_eq!(transcript.toggle(2), splice(2..3, 1));
+        // clear の後に足して、項目の番号と並びの位置をずらす
+        append(&mut transcript, 0, assistant("cleared"));
+        transcript.apply(ChatChange::Clear, Instant::now());
+        append(&mut transcript, 10, assistant("a"));
+        append(&mut transcript, 11, tool(None));
+        append(&mut transcript, 12, tool(Some("out")));
+        assert_eq!(transcript.toggle(10), None);
+        assert_eq!(transcript.toggle(11), None);
+        assert_eq!(transcript.toggle(2), None);
+        assert_eq!(transcript.toggle(12), splice(2..3, 1));
         assert!(transcript.entries()[2].expanded);
         // 開いたまま中身を変えても開いたまま
-        set(&mut transcript, 2, tool(Some("more")));
+        set(&mut transcript, 12, tool(Some("more")));
         assert!(transcript.entries()[2].expanded);
         // output が無くなったら閉じる
-        set(&mut transcript, 2, tool(None));
+        set(&mut transcript, 12, tool(None));
         assert!(!transcript.entries()[2].expanded);
-        set(&mut transcript, 2, tool(Some("again")));
+        set(&mut transcript, 12, tool(Some("again")));
         assert!(!transcript.entries()[2].expanded);
-        transcript.toggle(2);
-        transcript.toggle(2);
+        transcript.toggle(12);
+        transcript.toggle(12);
         assert!(!transcript.entries()[2].expanded);
     }
 
@@ -441,14 +450,14 @@ mod tests {
     fn working_counts_from_when_it_is_shown() {
         let mut transcript = Transcript::default();
         let start = Instant::now();
-        assert_eq!(transcript.elapsed(start), None);
+        assert_eq!(elapsed(&transcript, start), None);
         transcript.apply(working("Bash", None), start);
         assert_eq!(
             transcript.working().map(|(w, _)| w.label.as_str()),
             Some("Bash")
         );
         let later = start + Duration::from_secs(5);
-        assert_eq!(transcript.elapsed(later), Some(Duration::from_secs(5)));
+        assert_eq!(elapsed(&transcript, later), Some(Duration::from_secs(5)));
         // 表示中に変えても数え続ける
         transcript.apply(working("Read", None), later);
         assert_eq!(
@@ -456,21 +465,21 @@ mod tests {
             Some("Read")
         );
         assert_eq!(
-            transcript.elapsed(later + Duration::from_secs(1)),
+            elapsed(&transcript, later + Duration::from_secs(1)),
             Some(Duration::from_secs(6))
         );
         // elapsed を渡すとそこから数え直す
         transcript.apply(working("Read", Some(100)), later);
         assert_eq!(
-            transcript.elapsed(later + Duration::from_secs(1)),
+            elapsed(&transcript, later + Duration::from_secs(1)),
             Some(Duration::from_secs(101))
         );
         transcript.apply(ChatChange::Working(None), later);
         assert!(transcript.working().is_none());
-        assert_eq!(transcript.elapsed(later), None);
+        assert_eq!(elapsed(&transcript, later), None);
         // 消した後に出し直すと 0 から
         transcript.apply(working("Bash", None), later);
-        assert_eq!(transcript.elapsed(later), Some(Duration::ZERO));
+        assert_eq!(elapsed(&transcript, later), Some(Duration::ZERO));
     }
 
     #[test]
@@ -478,7 +487,10 @@ mod tests {
         let mut transcript = Transcript::default();
         let now = Instant::now();
         transcript.apply(working("x", Some(604_800)), now);
-        assert_eq!(transcript.elapsed(now), Some(Duration::from_secs(604_800)));
+        assert_eq!(
+            elapsed(&transcript, now),
+            Some(Duration::from_secs(604_800))
+        );
     }
 
     #[test]

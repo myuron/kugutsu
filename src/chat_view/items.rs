@@ -100,14 +100,9 @@ impl ChatView {
         let base = window.text_style();
         let mut code_blocks = 0;
         let children = blocks.iter().map(|block| match block {
-            Block::Paragraph(spans) => prose.paragraph(spans, &base).into_any_element(),
-            Block::Heading { spans, .. } => {
-                let style = TextStyle {
-                    font_weight: FontWeight::BOLD,
-                    ..base.clone()
-                };
-                prose.paragraph(spans, &style).into_any_element()
-            }
+            Block::Paragraph(spans) | Block::Heading { spans, .. } => prose
+                .paragraph(spans, &block_style(block, &base, &self.colors))
+                .into_any_element(),
             Block::Code { text, .. } => {
                 code_blocks += 1;
                 tagged(
@@ -143,16 +138,10 @@ impl ChatView {
                     )
                     .into_any_element()
             }
-            Block::Quote(spans) => {
-                let style = TextStyle {
-                    color: rgb(self.colors.inactive_foreground).into(),
-                    ..base.clone()
-                };
-                div()
-                    .pl(px(12.0))
-                    .child(prose.paragraph(spans, &style))
-                    .into_any_element()
-            }
+            Block::Quote(spans) => div()
+                .pl(px(12.0))
+                .child(prose.paragraph(spans, &block_style(block, &base, &self.colors)))
+                .into_any_element(),
             Block::Rule => div()
                 .h(px(1.0))
                 .bg(rgb(self.colors.bar_border))
@@ -446,6 +435,22 @@ impl Prose<'_> {
     }
 }
 
+/// ブロックの文字の土台の見た目。見出しは太く、引用は薄い色にする。run は親の要素の文字の
+/// 見た目を上書きするので、親の div ではなくここで決めて run に渡す。
+fn block_style(block: &Block, base: &TextStyle, colors: &UiColors) -> TextStyle {
+    match block {
+        Block::Heading { .. } => TextStyle {
+            font_weight: FontWeight::BOLD,
+            ..base.clone()
+        },
+        Block::Quote(_) => TextStyle {
+            color: rgb(colors.inactive_foreground).into(),
+            ..base.clone()
+        },
+        _ => base.clone(),
+    }
+}
+
 /// `spans` の文字と、その見た目の run。`base` の見た目（太さ・色）に、span の見た目を重ねる。
 /// run を渡すと親の要素の文字の見た目は効かないので、見出しや引用の見た目も `base` で渡す。
 fn text_runs(
@@ -486,6 +491,26 @@ mod tests {
             strong,
             emphasis,
         }
+    }
+
+    #[test]
+    fn headings_are_bold_and_quotes_are_muted() {
+        let colors = crate::theme::Theme::default().ui;
+        let base = TextStyle::default();
+        let heading = Block::Heading {
+            level: 1,
+            spans: vec![],
+        };
+        assert_eq!(
+            block_style(&heading, &base, &colors).font_weight,
+            FontWeight::BOLD
+        );
+        let quote = block_style(&Block::Quote(vec![]), &base, &colors);
+        assert_eq!(quote.color, Hsla::from(rgb(colors.inactive_foreground)));
+        assert_eq!(quote.font_weight, base.font_weight);
+        let paragraph = block_style(&Block::Paragraph(vec![]), &base, &colors);
+        assert_eq!(paragraph.font_weight, base.font_weight);
+        assert_eq!(paragraph.color, base.color);
     }
 
     #[test]

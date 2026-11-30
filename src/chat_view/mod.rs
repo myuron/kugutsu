@@ -166,15 +166,9 @@ impl ChatView {
         }
     }
 
-    /// 項目 `item` の tool の output を開閉する。描いた後に clear や append があっても、
-    /// 位置ではなく番号で引くので別の項目は開かない。
+    /// 項目 `item` の tool の output を開閉する。
     fn toggle(&mut self, item: ItemId, cx: &mut Context<Self>) {
-        let index = self
-            .transcript
-            .entries()
-            .iter()
-            .position(|entry| entry.id == item);
-        if let Some(splice) = index.and_then(|index| self.transcript.toggle(index)) {
+        if let Some(splice) = self.transcript.toggle(item) {
             self.apply_splice(splice);
             cx.notify();
         }
@@ -401,9 +395,10 @@ impl ChatView {
             })
             .collect()
     }
+
     fn render_ask(&self, ask_id: AskId, ask: &Ask, cx: &mut Context<Self>) -> AnyElement {
         let ui = &self.colors;
-        let tint = self.colors.agent_blocked;
+        let tint = ui.agent_blocked;
         let prefix = format!("chat-ask-{ask_id}");
         let small = px(self.font_size * SMALL);
         let options = ask.options.iter().enumerate().map(|(index, option)| {
@@ -602,6 +597,7 @@ impl Render for ChatView {
             .child(self.render_composer())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -706,7 +702,7 @@ mod tests {
     }
 
     /// 最後に描いたフレームに `text` の要素があるか。消えた要素が残ることがあるので、
-    /// 出たことを確かめるときだけ使う（消えたことは [`rendered`] で確かめる）。
+    /// 出たこと（と、一度も描いていないこと）を確かめるときに使う。消えたことは [`rendered`] で確かめる。
     fn drawn(cx: &mut VisualTestContext, text: String) -> bool {
         cx.debug_bounds(selector(text)).is_some()
     }
@@ -996,10 +992,7 @@ mod tests {
         assert!(rendered(cx, "chat-item-5-output:1".into()));
         click(cx, "chat-item-5-tool".into());
         assert!(!rendered(cx, "chat-item-5-output:1".into()));
-        // output が無ければ開かない
-        click(cx, "chat-item-7-tool".into());
-        assert!(!rendered(cx, "chat-item-7-output:0".into()));
-        assert!(!rendered(cx, "chat-item-7-output:1".into()));
+        // output が無い tool は開かない（Transcript の tools_with_output_can_be_toggled で確かめる）
     }
 
     #[gpui::test]

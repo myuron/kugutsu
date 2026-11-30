@@ -94,35 +94,40 @@ struct Callbacks {
     chat: ChatCallbacks,
 }
 
-/// チャットビューでだけ指定できるコールバック。
+/// チャットビューでだけ指定できるコールバック。[`ChatCallbacks::NAMES`] の順に持つ。
 #[derive(Default)]
-struct ChatCallbacks {
-    on_submit: Option<Function>,
-    on_interrupt: Option<Function>,
-    on_link: Option<Function>,
-}
+struct ChatCallbacks([Option<Function>; 3]);
 
 impl ChatCallbacks {
+    /// コールバックの名前（`kugutsu.view.open` のキー）。
+    const NAMES: [&'static str; 3] = ["on_submit", "on_interrupt", "on_link"];
+
     /// 名前 `name` のコールバックを入れる場所。チャットのコールバックでなければ `None`。
     fn slot(&mut self, name: &str) -> Option<&mut Option<Function>> {
-        match name {
-            "on_submit" => Some(&mut self.on_submit),
-            "on_interrupt" => Some(&mut self.on_interrupt),
-            "on_link" => Some(&mut self.on_link),
-            _ => None,
-        }
+        let index = Self::NAMES
+            .iter()
+            .position(|candidate| *candidate == name)?;
+        Some(&mut self.0[index])
     }
 
     /// 指定されたコールバックのうち、最初のものの名前。
     fn first_given(&self) -> Option<&'static str> {
-        [
-            ("on_submit", &self.on_submit),
-            ("on_interrupt", &self.on_interrupt),
-            ("on_link", &self.on_link),
-        ]
-        .into_iter()
-        .find(|(_, function)| function.is_some())
-        .map(|(name, _)| name)
+        Self::NAMES
+            .into_iter()
+            .zip(&self.0)
+            .find(|(_, function)| function.is_some())
+            .map(|(name, _)| name)
+    }
+
+    /// 操作 `event` を受け取るコールバック（ask の答えは除く）。
+    fn for_event(&self, event: &ChatEvent) -> Option<Function> {
+        let index = match event {
+            ChatEvent::Submit(_) => 0,
+            ChatEvent::Interrupt => 1,
+            ChatEvent::Link { .. } => 2,
+            ChatEvent::Answer { .. } => return None,
+        };
+        self.0[index].clone()
     }
 }
 
@@ -405,14 +410,17 @@ fn parse(opts: &Value, home: Option<&Path>) -> Result<(ViewSpec, Callbacks), Str
             }
         };
         let path = format!("opts.{name}");
+        if let Value::Function(function) = &value
+            && let Some(slot) = callbacks.chat.slot(&name)
+        {
+            *slot = Some(function.clone());
+            continue;
+        }
         match (name.as_str(), value) {
             ("kind", _) => {}
             ("title", Value::String(text)) => title = Some(text.to_string_lossy()),
             ("icon", Value::String(text)) => icon = Some(icon_named(&text.to_string_lossy())?),
             ("on_close", Value::Function(function)) => callbacks.on_close = Some(function),
-            (name, Value::Function(function)) if callbacks.chat.slot(name).is_some() => {
-                *callbacks.chat.slot(name).expect("checked by the guard") = Some(function);
-            }
             ("cmd", value) => cmd = Some(value),
             ("cwd", Value::String(dir)) => {
                 // ターミナルの `$PWD` に入れるので、UTF-8 の文字列でなければならない
@@ -427,7 +435,7 @@ fn parse(opts: &Value, home: Option<&Path>) -> Result<(ViewSpec, Callbacks), Str
                     lua_type_name(&other)
                 ));
             }
-            ("on_close" | "on_submit" | "on_interrupt" | "on_link", other) => {
+            (name, other) if name == "on_close" || ChatCallbacks::NAMES.contains(&name) => {
                 return Err(format!(
                     "{path}: expected function, got {}",
                     lua_type_name(&other)
@@ -561,13 +569,10 @@ pub fn dispatch_chat_event(lua: &Lua, id: ViewId, event: ChatEvent) -> mlua::Res
         else {
             return Ok(());
         };
-        let callbacks = &chat.callbacks;
         match &event {
-            ChatEvent::Submit(_) => callbacks.on_submit.clone(),
-            ChatEvent::Interrupt => callbacks.on_interrupt.clone(),
-            ChatEvent::Link { .. } => callbacks.on_link.clone(),
             // 取り除いてから呼ぶので、callback は 1 回だけ
             ChatEvent::Answer { ask, .. } => chat.asks.remove(ask),
+            other => chat.callbacks.for_event(other),
         }
     };
     let Some(callback) = callback else {

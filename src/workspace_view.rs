@@ -479,6 +479,8 @@ impl WorkspaceView {
                         self.close_pane(workspace_index, tab_index, pane_id, window, cx);
                     }
                 }
+                // チャットビューへの受け渡しは次のコミットで足す
+                ViewRequest::Chat { .. } => {}
             }
         }
     }

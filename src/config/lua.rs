@@ -139,6 +139,32 @@ local view = {
             close = function()
                 view_functions.close(id)
             end,
+            -- チャットビューの中身（ターミナルのビューではエラー）
+            append = function(_, item)
+                local item_id, err = view_functions.append(id, item)
+                check(err)
+                return item_id
+            end,
+            update = function(_, item_id, fields)
+                check(view_functions.update(id, item_id, fields))
+            end,
+            clear = function()
+                check(view_functions.clear(id))
+            end,
+            set_header = function(_, header)
+                check(view_functions.set_header(id, header))
+            end,
+            set_working = function(_, working)
+                check(view_functions.set_working(id, working))
+            end,
+            ask = function(_, request, callback)
+                local ask_id, err = view_functions.ask(id, request, callback)
+                check(err)
+                return ask_id
+            end,
+            cancel_ask = function(_, ask_id)
+                check(view_functions.cancel_ask(id, ask_id))
+            end,
         }
     end,
 }
@@ -2450,6 +2476,431 @@ mod tests {
         assert!(runtime.take_view_requests().is_empty());
         fire(&runtime, scheduled[0].0).unwrap();
         assert_eq!(runtime.take_view_requests().len(), 1);
+    }
+
+    /// チャットビューのハンドル（`view:append` など）。
+    mod chat {
+        use super::*;
+        use crate::chat::{
+            Ask, AskOption, ChatChange, ChatEvent, ChatItem, Header, ToolCall, ToolStatus, Working,
+        };
+        use crate::config::view::{ViewId, dispatch_chat_event};
+
+        /// `source` を評価し、チャットビュー 0 への変更だけを取り出す。
+        fn chat_changes(source: &str) -> (Runtime, Vec<ChatChange>) {
+            let (runtime, requests) = view_requests(source);
+            (runtime, changes_of(requests))
+        }
+
+        fn changes_of(requests: Vec<ViewRequest>) -> Vec<ChatChange> {
+            requests
+                .into_iter()
+                .filter_map(|request| match request {
+                    ViewRequest::Chat { id: 0, change } => Some(change),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// `source` を実行したときのエラー（`init.lua:N: ...`）。
+        fn chat_error(source: &str) -> String {
+            let loaded = eval(source);
+            assert_eq!(loaded.errors.len(), 1, "{source}: {:?}", loaded.errors);
+            loaded.errors[0].clone()
+        }
+
+        fn run(runtime: &Runtime, source: &str) {
+            runtime
+                .call(|lua| lua.load(source).set_name("=test").exec())
+                .unwrap();
+        }
+
+        fn dispatch(runtime: &Runtime, id: ViewId, event: ChatEvent) {
+            runtime
+                .call(|lua| dispatch_chat_event(lua, id, event))
+                .unwrap();
+        }
+
+        fn text(runtime: &Runtime, expression: &str) -> String {
+            let mut value = String::new();
+            runtime
+                .call(|lua| {
+                    value = lua.load(format!("return {expression}")).eval()?;
+                    Ok(())
+                })
+                .unwrap();
+            value
+        }
+
+        fn tool(status: ToolStatus, output: Option<&str>) -> ChatItem {
+            ChatItem::Tool(ToolCall {
+                name: "Read".into(),
+                summary: Some("a.rs".into()),
+                status,
+                output: output.map(Into::into),
+                links: vec![],
+            })
+        }
+
+        const OPEN: &str = r#"view = kugutsu.view.open({ kind = "chat" })"#;
+
+        #[test]
+        fn append_returns_ids_and_queues_changes() {
+            let (runtime, changes) = chat_changes(&format!(
+                r#"{OPEN}
+                a = view:append({{ type = "assistant", text = "hi" }})
+                b = view:append({{ type = "user", text = "yo" }})"#
+            ));
+            assert_eq!((global(&runtime, "a"), global(&runtime, "b")), (0, 1));
+            assert_eq!(
+                changes[0],
+                ChatChange::Append {
+                    item_id: 0,
+                    item: ChatItem::Assistant("hi".into()),
+                }
+            );
+            assert!(matches!(changes[1], ChatChange::Append { item_id: 1, .. }));
+        }
+
+        #[test]
+        fn update_merges_fields_into_the_item() {
+            let (runtime, changes) = chat_changes(&format!(
+                r#"{OPEN}
+                local item = {{ type = "tool", name = "Read", summary = "a.rs" }}
+                t = view:append(item)
+                item.name = "changed later"
+                view:update(t, {{ status = "done" }})
+                view:update(t, {{ output = "312 lines" }})"#
+            ));
+            assert_eq!(global(&runtime, "t"), 0);
+            assert_eq!(
+                changes[1..],
+                [
+                    ChatChange::Set {
+                        item_id: 0,
+                        item: tool(ToolStatus::Done, None),
+                    },
+                    ChatChange::Set {
+                        item_id: 0,
+                        item: tool(ToolStatus::Done, Some("312 lines")),
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn failed_updates_change_nothing() {
+            let (runtime, _) = chat_changes(&format!(
+                r#"{OPEN}
+                t = view:append({{ type = "tool", name = "Read", summary = "a.rs" }})"#
+            ));
+            let result = runtime.call(|lua| {
+                lua.load(r#"view:update(t, { status = "bad" })"#)
+                    .set_name("=test")
+                    .exec()
+            });
+            assert!(result.unwrap_err().contains("item.status"));
+            assert!(runtime.take_view_requests().is_empty());
+            run(&runtime, r#"view:update(t, { output = "x" })"#);
+            assert_eq!(
+                changes_of(runtime.take_view_requests()),
+                [ChatChange::Set {
+                    item_id: 0,
+                    item: tool(ToolStatus::Running, Some("x")),
+                }]
+            );
+        }
+
+        #[test]
+        fn update_rejects_types_and_unknown_items() {
+            let update = "init.lua:3: kugutsu.view: update";
+            let cases = [
+                (
+                    r#"view:update(t, { type = "user" })"#,
+                    format!("{update}: fields.type: cannot be changed"),
+                ),
+                (
+                    r#"view:update(9, { name = "x" })"#,
+                    format!("{update}: unknown item 9"),
+                ),
+                (
+                    r#"view:update("x", { name = "x" })"#,
+                    format!("{update}: item: expected an item id, got string"),
+                ),
+                (
+                    r#"view:update(t, "x")"#,
+                    format!("{update}: fields: expected a table, got string"),
+                ),
+            ];
+            for (call, expected) in cases {
+                let source =
+                    format!("{OPEN}\nt = view:append({{ type = \"tool\", name = \"x\" }})\n{call}");
+                assert_eq!(chat_error(&source), expected, "{call}");
+            }
+        }
+
+        #[test]
+        fn clear_forgets_the_items() {
+            let (_, changes) = chat_changes(&format!(
+                r#"{OPEN}
+                t = view:append({{ type = "assistant", text = "a" }})
+                view:clear()
+                assert(not pcall(view.update, view, t, {{ text = "b" }}))
+                n = view:append({{ type = "assistant", text = "c" }})
+                assert(n == 1)"#
+            ));
+            assert_eq!(changes[1], ChatChange::Clear);
+            assert_eq!(changes.len(), 3);
+        }
+
+        #[test]
+        fn header_and_working() {
+            let (_, changes) = chat_changes(&format!(
+                r#"{OPEN}
+                view:set_header({{ title = "Refactor", context = 0.5 }})
+                view:set_header(nil)
+                view:set_working({{ label = "Bash" }})
+                view:set_working(nil)"#
+            ));
+            assert_eq!(
+                changes,
+                [
+                    ChatChange::Header(Some(Header {
+                        title: "Refactor".into(),
+                        directory: None,
+                        branch: None,
+                        context: Some(0.5),
+                        links: vec![],
+                    })),
+                    ChatChange::Header(None),
+                    ChatChange::Working(Some(Working {
+                        label: "Bash".into(),
+                        detail: None,
+                        elapsed: None,
+                    })),
+                    ChatChange::Working(None),
+                ]
+            );
+        }
+
+        #[test]
+        fn invalid_arguments_are_errors() {
+            let prefix = "init.lua:2: kugutsu.view";
+            let cases = [
+                (
+                    r#"view:append({ type = "x" })"#,
+                    format!(
+                        "{prefix}: append: item.type: unknown type 'x' \
+                         (expected one of: user, assistant, tool, diff, todo)"
+                    ),
+                ),
+                (
+                    "view:set_header({})",
+                    format!("{prefix}: set_header: header.title: missing"),
+                ),
+                (
+                    "view:set_working({ label = 1 })",
+                    format!("{prefix}: set_working: working.label: expected string, got number"),
+                ),
+                (
+                    r#"view:ask({ title = "t", options = { { label = "a" } } })"#,
+                    format!("{prefix}: ask: callback: expected function, got nil"),
+                ),
+                (
+                    r#"view:ask({ title = "t", options = {} }, function() end)"#,
+                    format!("{prefix}: ask: request.options: expected 1 to 9 options, got 0"),
+                ),
+            ];
+            for (call, expected) in cases {
+                assert_eq!(chat_error(&format!("{OPEN}\n{call}")), expected, "{call}");
+            }
+        }
+
+        #[test]
+        fn asks_queue_and_can_be_cancelled() {
+            let (runtime, changes) = chat_changes(&format!(
+                r#"{OPEN}
+                a = view:ask({{ title = "t", options = {{ {{ label = "Allow" }} }} }}, function() end)
+                b = view:ask({{ title = "u", options = {{ {{ label = "Deny", message = true }} }} }},
+                    function() end)
+                view:cancel_ask(a)
+                view:cancel_ask(a)
+                view:cancel_ask(99)
+                view:cancel_ask(nil)"#
+            ));
+            assert_eq!((global(&runtime, "a"), global(&runtime, "b")), (0, 1));
+            assert_eq!(
+                changes,
+                [
+                    ChatChange::Ask {
+                        ask_id: 0,
+                        ask: Ask {
+                            title: "t".into(),
+                            tool: None,
+                            input: None,
+                            description: None,
+                            options: vec![AskOption {
+                                label: "Allow".into(),
+                                message: false,
+                            }],
+                        },
+                    },
+                    ChatChange::Ask {
+                        ask_id: 1,
+                        ask: Ask {
+                            title: "u".into(),
+                            tool: None,
+                            input: None,
+                            description: None,
+                            options: vec![AskOption {
+                                label: "Deny".into(),
+                                message: true,
+                            }],
+                        },
+                    },
+                    ChatChange::CancelAsk(0),
+                ]
+            );
+        }
+
+        #[test]
+        fn closed_views_ignore_the_chat_methods() {
+            let (runtime, _) = view_requests(OPEN);
+            runtime.call(|lua| dispatch_view_close(lua, 0)).unwrap();
+            run(
+                &runtime,
+                r#"
+                assert(view:append({ type = "assistant", text = "a" }) == nil)
+                view:update(0, { text = "b" })
+                view:clear()
+                view:set_header({ title = "t" })
+                view:set_working({ label = "x" })
+                assert(view:ask({ title = "t", options = { { label = "a" } } }, function() end) == nil)
+                view:cancel_ask(0)"#,
+            );
+            assert!(runtime.take_view_requests().is_empty());
+        }
+
+        #[test]
+        fn terminal_views_have_no_chat_methods() {
+            let source = r#"view = kugutsu.view.open({ kind = "terminal" })
+            view:append({ type = "assistant", text = "a" })"#;
+            assert_eq!(
+                chat_error(source),
+                "init.lua:2: kugutsu.view: append: not a chat view"
+            );
+        }
+
+        #[test]
+        fn chat_callbacks_are_only_for_chat_views() {
+            for name in ["on_submit", "on_interrupt", "on_link"] {
+                let source = format!(
+                    r#"kugutsu.view.open({{ kind = "terminal", {name} = function() end }})"#
+                );
+                assert_eq!(
+                    chat_error(&source),
+                    format!(
+                        "init.lua:1: kugutsu.view.open: opts.{name}: only allowed with kind = \"chat\""
+                    )
+                );
+                let source = format!(r#"kugutsu.view.open({{ kind = "chat", {name} = 1 }})"#);
+                assert_eq!(
+                    chat_error(&source),
+                    format!(
+                        "init.lua:1: kugutsu.view.open: opts.{name}: expected function, got number"
+                    )
+                );
+            }
+        }
+
+        #[test]
+        fn events_call_the_callbacks() {
+            let (runtime, _) = view_requests(
+                r#"log = ""
+                view = kugutsu.view.open({
+                  kind = "chat",
+                  on_submit = function(text) log = log .. "submit:" .. text .. ";" end,
+                  on_interrupt = function() log = log .. "interrupt;" end,
+                  on_link = function(item, label) log = log .. "link:" .. tostring(item) .. ":" .. label .. ";" end,
+                })
+                kugutsu.view.open({ kind = "chat" })"#,
+            );
+            dispatch(&runtime, 0, ChatEvent::Submit("hi".into()));
+            dispatch(&runtime, 0, ChatEvent::Interrupt);
+            let link = |item| ChatEvent::Link {
+                item,
+                label: "Open".into(),
+            };
+            dispatch(&runtime, 0, link(Some(3)));
+            dispatch(&runtime, 0, link(None));
+            // コールバックの無いビュー・知らないビューは何もしない
+            dispatch(&runtime, 1, ChatEvent::Interrupt);
+            dispatch(&runtime, 9, ChatEvent::Interrupt);
+            assert_eq!(
+                text(&runtime, "log"),
+                "submit:hi;interrupt;link:3:Open;link:nil:Open;"
+            );
+        }
+
+        #[test]
+        fn answers_call_the_ask_callback_once() {
+            let (runtime, _) = view_requests(&format!(
+                r#"{OPEN}
+                log = ""
+                local function ask(name)
+                  return view:ask({{ title = name, options = {{ {{ label = "a" }}, {{ label = "b" }} }} }},
+                    function(option, message)
+                      log = log .. name .. ":" .. option .. ":" .. tostring(message) .. ";"
+                    end)
+                end
+                first = ask("first")
+                second = ask("second")
+                third = ask("third")"#
+            ));
+            let answer = |ask, option, message: Option<&str>| ChatEvent::Answer {
+                ask,
+                option,
+                message: message.map(Into::into),
+            };
+            dispatch(&runtime, 0, answer(0, 2, None));
+            // 答えた後の cancel_ask では呼ばない
+            run(&runtime, "view:cancel_ask(first)");
+            dispatch(&runtime, 0, answer(0, 1, None));
+            dispatch(&runtime, 0, answer(1, 1, Some("why")));
+            // cancel_ask の後に届いた答えでは呼ばない
+            run(&runtime, "view:cancel_ask(third)");
+            dispatch(&runtime, 0, answer(2, 1, None));
+            assert_eq!(text(&runtime, "log"), "first:2:nil;second:1:why;");
+        }
+
+        #[test]
+        fn callbacks_can_use_the_view_api() {
+            let (runtime, _) = view_requests(
+                r#"view = kugutsu.view.open({ kind = "chat", on_submit = function(text)
+                  view:append({ type = "user", text = text })
+                  view:ask({ title = "t", options = { { label = "a" } } }, function()
+                    view:append({ type = "assistant", text = "answered" })
+                    view:ask({ title = "again", options = { { label = "a" } } }, function() end)
+                  end)
+                end })"#,
+            );
+            dispatch(&runtime, 0, ChatEvent::Submit("hi".into()));
+            let changes = changes_of(runtime.take_view_requests());
+            assert!(matches!(changes[0], ChatChange::Append { item_id: 0, .. }));
+            assert!(matches!(changes[1], ChatChange::Ask { ask_id: 0, .. }));
+            dispatch(
+                &runtime,
+                0,
+                ChatEvent::Answer {
+                    ask: 0,
+                    option: 1,
+                    message: None,
+                },
+            );
+            let changes = changes_of(runtime.take_view_requests());
+            assert!(matches!(changes[0], ChatChange::Append { item_id: 1, .. }));
+            assert!(matches!(changes[1], ChatChange::Ask { ask_id: 1, .. }));
+        }
     }
 
     #[test]

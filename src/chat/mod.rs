@@ -133,3 +133,20 @@ pub enum ChatChange {
     },
     CancelAsk(AskId),
 }
+
+/// チャットビューでのユーザーの操作。Lua のコールバックに渡す。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatEvent {
+    /// 入力欄で Enter（`on_submit`）。
+    Submit(String),
+    /// Esc（`on_interrupt`）。
+    Interrupt,
+    /// リンクのクリック（`on_link`）。`item` は項目の番号で、見出しなら `None`。
+    Link { item: Option<ItemId>, label: String },
+    /// 許可のリクエストへの答え（`view:ask` の callback）。`option` は 1 始まり。
+    Answer {
+        ask: AskId,
+        option: usize,
+        message: Option<String>,
+    },
+}

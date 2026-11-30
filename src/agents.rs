@@ -145,22 +145,25 @@ pub fn detect_state(kind: AgentKind, lines: &[String]) -> AgentState {
 }
 
 /// Agent の状態を追跡し、見ていない間の完了を [`AgentState::Done`] として残す。
+///
+/// `K` は Agent の種類。ターミナルで検出した Agent は [`AgentKind`]、プラグインが報告した
+/// Agent は名前（`"Claude Code"` など）で、どちらも同じ規則で状態を追跡する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AgentTracker {
-    pub kind: AgentKind,
+pub struct AgentTracker<K = AgentKind> {
+    pub kind: K,
     pub state: AgentState,
 }
 
-impl AgentTracker {
-    pub fn new(kind: AgentKind) -> Self {
+impl<K> AgentTracker<K> {
+    pub fn new(kind: K) -> Self {
         Self {
             kind,
             state: AgentState::Idle,
         }
     }
 
-    /// 画面から判定した状態で更新する。`focused` はユーザーがそのペインを見ているか。
-    /// 状態が変わったら true を返す。
+    /// 判定した（または報告された）状態で更新する。`focused` はユーザーがそのペインを
+    /// 見ているか。状態が変わったら true を返す。
     pub fn update(&mut self, detected: AgentState, focused: bool) -> bool {
         let state = match detected {
             // 見ていない間に処理が終わったら、ユーザーが確認するまで Done として残す
@@ -175,6 +178,35 @@ impl AgentTracker {
         self.state = state;
         changed
     }
+
+    /// フォーカスが移ったことを反映する。見ている [`AgentState::Done`] は
+    /// [`AgentState::Idle`] に戻す。状態が変わったら true を返す。
+    pub fn refocus(&mut self, focused: bool) -> bool {
+        let changed = focused && self.state == AgentState::Done;
+        if changed {
+            self.state = AgentState::Idle;
+        }
+        changed
+    }
+}
+
+/// Agent（無ければ `None`）とその状態で追跡状態を更新する。種類が変わったら新しく追跡し直す
+/// （前の Agent の working から done を作らない）。変化があれば true を返す。
+pub fn report<K: PartialEq>(
+    tracker: &mut Option<AgentTracker<K>>,
+    agent: Option<(K, AgentState)>,
+    focused: bool,
+) -> bool {
+    let Some((kind, state)) = agent else {
+        return tracker.take().is_some();
+    };
+    let replaced = tracker.as_ref().is_none_or(|current| current.kind != kind);
+    let tracker = if replaced {
+        tracker.insert(AgentTracker::new(kind))
+    } else {
+        tracker.as_mut().expect("tracker is set")
+    };
+    tracker.update(state, focused) || replaced
 }
 
 /// 検出した Agent（無ければ `None`）と画面から追跡状態を更新する。画面は Agent がいるときだけ読む。
@@ -185,15 +217,8 @@ pub fn refresh(
     lines: impl FnOnce() -> Vec<String>,
     focused: bool,
 ) -> bool {
-    let Some(kind) = kind else {
-        return tracker.take().is_some();
-    };
-    let replaced = tracker.is_none_or(|current| current.kind != kind);
-    if replaced {
-        *tracker = Some(AgentTracker::new(kind));
-    }
-    let tracker = tracker.as_mut().expect("tracker was just set");
-    tracker.update(detect_state(kind, &lines()), focused) || replaced
+    let agent = kind.map(|kind| (kind, detect_state(kind, &lines())));
+    report(tracker, agent, focused)
 }
 
 #[cfg(test)]
@@ -359,6 +384,90 @@ mod tests {
         tracker.update(AgentState::Idle, false);
         assert!(tracker.update(AgentState::Blocked, false));
         assert_eq!(tracker.state, AgentState::Blocked);
+    }
+
+    #[test]
+    fn refocus_clears_done_only_when_focused() {
+        let mut tracker = AgentTracker::new(AgentKind::ClaudeCode);
+        tracker.update(AgentState::Working, false);
+        tracker.update(AgentState::Idle, false);
+        assert!(!tracker.refocus(false));
+        assert_eq!(tracker.state, AgentState::Done);
+        assert!(tracker.refocus(true));
+        assert_eq!(tracker.state, AgentState::Idle);
+        for state in [AgentState::Working, AgentState::Blocked, AgentState::Idle] {
+            let mut tracker = AgentTracker {
+                kind: AgentKind::Codex,
+                state,
+            };
+            assert!(!tracker.refocus(true));
+            assert_eq!(tracker.state, state);
+        }
+    }
+
+    #[test]
+    fn tracker_works_with_any_kind() {
+        let mut tracker = AgentTracker::new("Claude Code".to_string());
+        assert_eq!(tracker.state, AgentState::Idle);
+        tracker.update(AgentState::Working, false);
+        assert!(tracker.update(AgentState::Idle, false));
+        assert_eq!(tracker.state, AgentState::Done);
+
+        // blocked から idle になっても done にはならない
+        let mut tracker = AgentTracker::new("Codex".to_string());
+        tracker.update(AgentState::Blocked, false);
+        assert!(tracker.update(AgentState::Idle, false));
+        assert_eq!(tracker.state, AgentState::Idle);
+    }
+
+    #[test]
+    fn report_tracks_reported_states() {
+        let mut tracker = None;
+        assert!(report(
+            &mut tracker,
+            Some(("Claude Code".to_string(), AgentState::Working)),
+            false
+        ));
+        assert!(!report(
+            &mut tracker,
+            Some(("Claude Code".to_string(), AgentState::Working)),
+            false
+        ));
+        assert!(report(
+            &mut tracker,
+            Some(("Claude Code".to_string(), AgentState::Idle)),
+            false
+        ));
+        assert_eq!(
+            tracker,
+            Some(AgentTracker {
+                kind: "Claude Code".to_string(),
+                state: AgentState::Done
+            })
+        );
+    }
+
+    #[test]
+    fn report_replaces_tracker_when_kind_changes() {
+        let mut tracker = Some(AgentTracker {
+            kind: "Claude Code".to_string(),
+            state: AgentState::Working,
+        });
+        // 前の種類の working から done を作らない
+        assert!(report(
+            &mut tracker,
+            Some(("Codex".to_string(), AgentState::Idle)),
+            false
+        ));
+        assert_eq!(tracker, Some(AgentTracker::new("Codex".to_string())));
+    }
+
+    #[test]
+    fn report_none_forgets_the_agent() {
+        let mut tracker = Some(AgentTracker::new("Claude Code".to_string()));
+        assert!(report(&mut tracker, None, false));
+        assert_eq!(tracker, None);
+        assert!(!report::<String>(&mut tracker, None, false));
     }
 
     #[test]

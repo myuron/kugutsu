@@ -140,8 +140,8 @@ impl ChatView {
     /// transcript の list の `splice` の範囲を作り直す。
     fn apply_splice(&mut self, splice: ListSplice) {
         // splice は先頭の項目を作り直すと項目の中の位置を 0 に戻すので、読み返し中なら元に戻す。
-        // 一番下で追従しているときに scroll_to を呼ぶと追従が止まるが、そのときの `item_ix` は
-        // 項目の数と等しく、作り直す範囲には入らない（上へスクロールしているときだけ戻す）。
+        // 一番下で追従しているときの `item_ix` は項目の数と等しく、作り直す範囲には入らないので、
+        // 戻すのは上へスクロールしているときだけになる。
         let top = self.list.logical_scroll_top();
         let rebuilt = splice.count == splice.range.len() && splice.range.contains(&top.item_ix);
         self.list.splice(splice.range, splice.count);

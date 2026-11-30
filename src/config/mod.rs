@@ -5,6 +5,7 @@
 
 mod json;
 mod lua;
+mod process;
 mod sidebar;
 mod system;
 
@@ -22,6 +23,7 @@ use crate::theme::Theme;
 pub use lua::evaluate;
 pub use lua::{LuaCallback, Runtime, evaluate_spec, evaluate_with, fire_timer};
 pub(crate) use lua::{error_message, lua_type_name};
+pub use process::dispatch as dispatch_process;
 pub use system::run as run_command;
 
 /// 設定ファイルの名前（エラー表示にも使う）。

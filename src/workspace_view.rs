@@ -18,7 +18,7 @@ use std::time::Duration;
 use mlua::Lua;
 
 use crate::agents::{AgentKind, AgentState};
-use crate::config::{Config, Loaded, Runtime, fire_timer, run_command};
+use crate::config::{Config, Loaded, Runtime, dispatch_process, fire_timer, run_command};
 use crate::icons::{Icon, state_icon};
 use crate::panes::{Axis, Node, PaneId, Panes};
 use crate::sidebar_view::render_section;
@@ -219,6 +219,65 @@ impl WorkspaceView {
     fn start_lua_tasks(&mut self, cx: &mut Context<Self>) {
         self.start_timers(cx);
         self.start_system_commands(cx);
+        self.start_processes(cx);
+    }
+
+    /// Lua から `kugutsu.process.spawn` で頼まれたプロセスを起動し、届いた行と終了を Lua に渡す。
+    fn start_processes(&mut self, cx: &mut Context<Self>) {
+        let starts = self
+            .lua
+            .as_ref()
+            .map(Runtime::take_process_starts)
+            .unwrap_or_default();
+        for start in starts {
+            let id = start.id;
+            // 受け取る側が遅れたら読むのを待つ（出力が止まらないプロセスでもメモリを使い切らない）
+            let (events, received) = smol::channel::bounded(256);
+            // プロセスはメインスレッドの外で動かす。タスクを落とすと（reload）プロセスも kill される
+            let process = cx.background_spawn(start.run(events));
+            self.spawn_lua_stream(
+                process,
+                received,
+                move |lua, event| dispatch_process(lua, id, event),
+                cx,
+            );
+        }
+    }
+
+    /// `received` に届くたびに、その値でメインスレッドの Lua を呼び戻す（`then`）。`keep` は
+    /// 届け終えるまで生かしておくタスク。`reload_config` したら、`keep` ごと落として `then` は呼ばない。
+    fn spawn_lua_stream<T: 'static>(
+        &mut self,
+        keep: Task<()>,
+        received: smol::channel::Receiver<T>,
+        mut then: impl FnMut(&Lua, T) -> mlua::Result<()> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.lua_generation;
+        let id = self.next_lua_task;
+        self.next_lua_task += 1;
+        let task = cx.spawn(async move |this, cx| {
+            let _keep = keep;
+            while let Ok(value) = received.recv().await {
+                let current = this.update(cx, |this, cx| {
+                    let current = this.lua_generation == generation;
+                    if current {
+                        this.run_lua(|lua| then(lua, value), cx);
+                    }
+                    current
+                });
+                if !matches!(current, Ok(true)) {
+                    return;
+                }
+            }
+            this.update(cx, |this, _| {
+                if this.lua_generation == generation {
+                    this.lua_tasks.remove(&id);
+                }
+            })
+            .ok();
+        });
+        self.lua_tasks.insert(id, task);
     }
 
     /// Lua で予定した `kugutsu.timer` のタイマーを待ち始める。
@@ -3622,6 +3681,105 @@ mod tests {
         cx.simulate_keystrokes("ctrl-b r");
         // kill されていなければ、サブシェルはやがて marker を作る（10 秒で諦める）
         wait_until(cx, |_| dir.has("marker"));
+    }
+
+    #[gpui::test]
+    fn process_lines_and_exit_reach_the_callbacks(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"local lines = ""
+            local proc = kugutsu.process.spawn({ "cat" }, {
+                on_stdout = function(line) lines = lines .. line .. ";" end,
+                on_exit = function(code) result = lines .. " exit " .. tostring(code) end,
+            })
+            proc:write("a\nb\n")
+            proc:close_stdin()"#,
+        );
+        assert_eq!(wait_for_result(&workspace, cx), "a;b; exit 0");
+    }
+
+    #[gpui::test]
+    fn process_callbacks_can_reply_through_the_handle(cx: &mut TestAppContext) {
+        // stdout を読んでから stdin に書き、その返事を受け取る（Claude Code の制御プロトコルの形）
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"local proc
+            proc = kugutsu.process.spawn({ "sh", "-c", "echo ask; read answer; echo got $answer" }, {
+                on_stdout = function(line)
+                    if line == "ask" then proc:write("yes\n") else result = line end
+                end,
+            })"#,
+        );
+        assert_eq!(wait_for_result(&workspace, cx), "got yes");
+    }
+
+    #[gpui::test]
+    fn process_callback_errors_are_shown_and_later_lines_still_arrive(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"kugutsu.process.spawn({ "sh", "-c", "echo a; echo b" }, {
+                on_stdout = function(line) error("boom " .. line) end,
+                on_exit = function(code) result = code end,
+            })"#,
+        );
+        assert_eq!(wait_for_result(&workspace, cx), "0");
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.config_errors.clone()),
+            vec![
+                "init.lua:2: boom a".to_string(),
+                "init.lua:2: boom b".to_string()
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn process_can_be_spawned_from_mapped_functions_and_callbacks(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"kugutsu.keymap.set("ctrl-shift-w", function()
+                kugutsu.process.spawn({ "true" }, { on_exit = function()
+                    kugutsu.process.spawn({ "sh", "-c", "exit 4" }, {
+                        on_exit = function(code) result = code end,
+                    })
+                end })
+            end)"#,
+        );
+        cx.simulate_keystrokes("ctrl-shift-w");
+        assert_eq!(wait_for_result(&workspace, cx), "4");
+    }
+
+    #[gpui::test]
+    fn process_kill_stops_the_process(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"local proc = kugutsu.process.spawn({ "sleep", "30" }, {
+                on_exit = function(code) result = "exit " .. tostring(code) end,
+            })
+            proc:kill()"#,
+        );
+        assert_eq!(wait_for_result(&workspace, cx), "exit nil");
+    }
+
+    #[gpui::test]
+    fn processes_of_the_old_runtime_are_killed_on_reload(cx: &mut TestAppContext) {
+        let dir = SystemTestDir::new("process-reload");
+        let script = "(touch '{dir}/started'; sleep 1; touch '{dir}/marker') & wait"
+            .replace("{dir}", &dir.0.display().to_string());
+        let init_lua = format!(
+            r#"kugutsu.process.spawn({{ "sh", "-c", "{script}" }}, {{
+                on_exit = function() error("called") end,
+            }})"#
+        );
+        let (workspace, cx, source) = open_reloadable_workspace(cx, &init_lua);
+        wait_until(cx, |_| dir.has("started"));
+        *source.borrow_mut() = String::new();
+        cx.simulate_keystrokes("ctrl-b r");
+        dir.wait_for_marker(cx);
+        assert!(!dir.has("marker"));
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.config_error_message()),
+            None
+        );
     }
 
     /// `kugutsu.system` のテストで、コマンドに印のファイルを作らせる一時ディレクトリ。

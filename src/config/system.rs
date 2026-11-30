@@ -59,7 +59,7 @@ pub fn parse(cmd: &Value, callback: Value) -> Result<SystemRequest, String> {
 }
 
 /// `{ "ccusage", "daily", "--json" }` のような、文字列だけの空でない list。
-fn argv(cmd: &Value) -> Result<Vec<OsString>, String> {
+pub(super) fn argv(cmd: &Value) -> Result<Vec<OsString>, String> {
     let expected = "cmd: expected a non-empty list of strings";
     let Value::Table(table) = cmd else {
         return Err(format!("{expected}, got {}", lua_type_name(cmd)));
@@ -173,7 +173,11 @@ async fn read_into(pipe: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) {
 
 /// コマンドが終わる前に書き、まだ読んでいない出力（`limit` バイトまで）を読む。
 /// EOF は待たず、パイプを開いたままのプロセスが書き足した分も追いかけない。
-async fn drain(pipe: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>, mut limit: usize) {
+pub(super) async fn drain(
+    pipe: &mut (impl AsyncRead + Unpin),
+    buf: &mut Vec<u8>,
+    mut limit: usize,
+) {
     let mut chunk = [0; 8192];
     while limit > 0 {
         let len = chunk.len().min(limit);
@@ -188,7 +192,7 @@ async fn drain(pipe: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>, mut limit
 }
 
 /// パイプにたまっていて、まだ読んでいないバイト数。
-fn unread_bytes(pipe: &impl AsRawFd) -> usize {
+pub(super) fn unread_bytes(pipe: &impl AsRawFd) -> usize {
     let mut unread: libc::c_int = 0;
     // FIONREAD は読めるバイト数を書き込むだけで、パイプの状態は変えない
     let result = unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut unread) };
@@ -200,7 +204,7 @@ fn unread_bytes(pipe: &impl AsRawFd) -> usize {
 }
 
 /// 落とされたら、プロセスグループ全体に SIGKILL を送る。
-struct KillGroup(Option<libc::pid_t>);
+pub(super) struct KillGroup(pub(super) Option<libc::pid_t>);
 
 impl Drop for KillGroup {
     fn drop(&mut self) {

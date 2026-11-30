@@ -10,6 +10,7 @@ use std::time::Duration;
 use gpui::Keystroke;
 use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
 
+use super::process::{self, ProcessStart};
 use super::sidebar::{self, SharedSidebar};
 use super::system::{self, SystemRequest};
 use super::{Config, Loaded, json};
@@ -26,7 +27,8 @@ const PRELUDE: &str = r#"
 local set, get, ui_set, ui_get, keymap_set, keymap_del, action, action_names, plugins_setup,
     theme_register, json_decode, json_encode, json_array, json_null, sidebar_functions,
     async_functions = ...
-local timer_functions, system = async_functions.timer, async_functions.system
+local timer_functions, system, process_functions =
+    async_functions.timer, async_functions.system, async_functions.process
 local function check(err)
     if err then error(err, 3) end
 end
@@ -106,6 +108,24 @@ local function timer(name, repeating)
         }
     end
 end
+-- 起動したプロセスに書いたり、止めたりするハンドル（`proc:write(text)` のように呼ぶ）
+local process = {
+    spawn = function(cmd, opts)
+        local id, err = process_functions.spawn(cmd, opts)
+        check(err)
+        return {
+            write = function(_, text)
+                check(process_functions.write(id, text))
+            end,
+            close_stdin = function()
+                process_functions.close_stdin(id)
+            end,
+            kill = function()
+                process_functions.kill(id)
+            end,
+        }
+    end,
+}
 kugutsu = {
     opt = opt,
     ui = ui,
@@ -122,6 +142,7 @@ kugutsu = {
     system = function(cmd, callback)
         check(system(cmd, callback))
     end,
+    process = process,
 }
 -- Lua 5.4 の require はローダーのデータ（ファイルのパス）も返すので、
 -- `setup({ "a/b", require("plugins.ui") })` のように table の最後に書いても値が 1 つになるようにする
@@ -315,6 +336,11 @@ impl Runtime {
     /// `kugutsu.system` で頼まれたコマンドを取り出す。起動するのは呼んだ側。
     pub fn take_system_requests(&self) -> Vec<SystemRequest> {
         std::mem::take(&mut self.system_requests.borrow_mut())
+    }
+
+    /// `kugutsu.process.spawn` で頼まれたプロセスを取り出す。起動するのは呼んだ側。
+    pub fn take_process_starts(&self) -> Vec<ProcessStart> {
+        process::take_starts(&self.lua)
     }
 }
 
@@ -527,6 +553,8 @@ fn prepare(
     let async_functions = lua.create_table()?;
     async_functions.set("timer", timer_functions)?;
     async_functions.set("system", system)?;
+    let home = paths.and_then(|paths| paths.home.clone());
+    async_functions.set("process", process::functions(lua, home)?)?;
     lua.load(PRELUDE).set_name("=prelude").call::<()>((
         set,
         get,
@@ -865,6 +893,7 @@ pub(crate) fn error_message(err: &mlua::Error) -> String {
 mod tests {
     use super::*;
     use crate::config::UiConfig;
+    use crate::config::process::{ProcessEvent, StdinCommand, dispatch as dispatch_process};
     use crate::config::system::SystemOutput;
     use crate::tabs::prefix::{Action, Binding, Keymap, Trigger};
     use crate::theme::Theme;
@@ -1987,6 +2016,181 @@ mod tests {
                 Ok(())
             },
         );
+    }
+
+    #[test]
+    fn process_spawn_queues_processes_without_starting_them() {
+        let loaded = eval(
+            r#"kugutsu.process.spawn({ "claude", "-p" }, { cwd = "/tmp" })
+            kugutsu.process.spawn({ "cat" })"#,
+        );
+        assert_eq!(loaded.errors, Vec::<String>::new());
+        let runtime = loaded.runtime.expect("runtime");
+        let starts = runtime.take_process_starts();
+        let started: Vec<_> = starts
+            .iter()
+            .map(|start| (start.argv.clone(), start.cwd.clone()))
+            .collect();
+        assert_eq!(
+            started,
+            [
+                (
+                    vec![OsString::from("claude"), OsString::from("-p")],
+                    Some("/tmp".into())
+                ),
+                (vec![OsString::from("cat")], None),
+            ]
+        );
+        assert_ne!(starts[0].id, starts[1].id);
+        // 取り出した分はキューから消える
+        assert!(runtime.take_process_starts().is_empty());
+    }
+
+    #[test]
+    fn process_spawn_rejects_invalid_arguments() {
+        let cases = [
+            (
+                r#"kugutsu.process.spawn("ls")"#,
+                "init.lua:1: kugutsu.process.spawn: cmd: expected a non-empty list of strings, got string",
+            ),
+            (
+                r#"kugutsu.process.spawn({ "ls" }, "x")"#,
+                "init.lua:1: kugutsu.process.spawn: opts: expected table, got string",
+            ),
+            (
+                r#"kugutsu.process.spawn({ "ls" }, { on_out = print })"#,
+                "init.lua:1: kugutsu.process.spawn: opts: unknown key 'on_out'",
+            ),
+            (
+                r#"kugutsu.process.spawn({ "ls" }, { cwd = 1 })"#,
+                "init.lua:1: kugutsu.process.spawn: opts.cwd: expected string, got number",
+            ),
+            (
+                r#"kugutsu.process.spawn({ "ls" }, { on_stdout = "x" })"#,
+                "init.lua:1: kugutsu.process.spawn: opts.on_stdout: expected function, got string",
+            ),
+            (
+                r#"kugutsu.process.spawn({ "ls" }, { on_exit = true })"#,
+                "init.lua:1: kugutsu.process.spawn: opts.on_exit: expected function, got boolean",
+            ),
+            (
+                r#"local proc = kugutsu.process.spawn({ "cat" })
+                proc:write(1)"#,
+                "init.lua:2: kugutsu.process: write: expected string, got number",
+            ),
+        ];
+        for (source, expected) in cases {
+            eval_err(source, expected);
+        }
+    }
+
+    #[test]
+    fn process_errors_can_be_caught() {
+        let loaded = eval(
+            r#"local ok, err = pcall(kugutsu.process.spawn, 1)
+            assert(not ok)
+            assert(err:find("kugutsu.process.spawn", 1, true))"#,
+        );
+        assert_eq!(loaded.errors, Vec::<String>::new());
+        assert!(loaded.runtime.unwrap().take_process_starts().is_empty());
+    }
+
+    #[test]
+    fn process_handles_send_input_and_kill() {
+        let runtime = eval(
+            r#"local proc = kugutsu.process.spawn({ "cat" })
+            proc:write("a\n")
+            proc:write("caf\xe9")
+            proc:close_stdin()
+            proc:kill()"#,
+        )
+        .runtime
+        .expect("runtime");
+        let start = runtime.take_process_starts().pop().unwrap();
+        assert_eq!(
+            start.pending_input(),
+            (
+                vec![
+                    StdinCommand::Write(b"a\n".to_vec()),
+                    StdinCommand::Write(b"caf\xe9".to_vec()),
+                    StdinCommand::Close,
+                ],
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn process_callbacks_receive_lines_and_the_exit_code() {
+        let runtime = eval(
+            r#"events = {}
+            proc = kugutsu.process.spawn({ "x" }, {
+                on_stdout = function(line) table.insert(events, "out " .. line) end,
+                on_stderr = function(line) table.insert(events, "err " .. line) end,
+                on_exit = function(code) table.insert(events, "exit " .. tostring(code)) end,
+            })"#,
+        )
+        .runtime
+        .expect("runtime");
+        let start = runtime.take_process_starts().pop().unwrap();
+        let events = [
+            ProcessEvent::Stdout(b"a".to_vec()),
+            ProcessEvent::Stderr(b"b\xff".to_vec()),
+            ProcessEvent::Exit(Some(2)),
+            // 終わった後に届いても呼ばない
+            ProcessEvent::Stdout(b"late".to_vec()),
+        ];
+        for event in events {
+            runtime
+                .call(|lua| dispatch_process(lua, start.id, event))
+                .unwrap();
+        }
+        runtime
+            .call(|lua| {
+                let events: Vec<mlua::LuaString> = lua.globals().get("events")?;
+                let events: Vec<_> = events.iter().map(|e| e.as_bytes().to_vec()).collect();
+                assert_eq!(
+                    events,
+                    [b"out a".to_vec(), b"err b\xff".to_vec(), b"exit 2".to_vec()]
+                );
+                // 終わった後の write は何もしない
+                lua.load(r#"proc:write("x")"#).exec()
+            })
+            .unwrap();
+        assert_eq!(start.pending_input(), (vec![], false));
+    }
+
+    #[test]
+    fn process_exit_code_is_nil_when_there_is_none() {
+        let runtime = eval(
+            r#"kugutsu.process.spawn({ "x" }, { on_exit = function(code) has_code = code ~= nil end })"#,
+        )
+        .runtime
+        .expect("runtime");
+        let start = runtime.take_process_starts().pop().unwrap();
+        runtime
+            .call(|lua| {
+                dispatch_process(lua, start.id, ProcessEvent::Exit(None))?;
+                assert!(!lua.globals().get::<bool>("has_code")?);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn process_callbacks_are_optional() {
+        let runtime = eval(r#"kugutsu.process.spawn({ "x" })"#)
+            .runtime
+            .expect("runtime");
+        let start = runtime.take_process_starts().pop().unwrap();
+        for event in [
+            ProcessEvent::Stdout(b"a".to_vec()),
+            ProcessEvent::Exit(Some(0)),
+        ] {
+            runtime
+                .call(|lua| dispatch_process(lua, start.id, event))
+                .unwrap();
+        }
     }
 
     #[test]

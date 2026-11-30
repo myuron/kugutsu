@@ -31,6 +31,8 @@ pub enum Command {
     Focus(Direction),
     /// アクティブなペインを閉じる（最後のペインならタブごと閉じる）。
     ClosePane,
+    /// アクティブなペインをスクロールモードにする。
+    ScrollMode,
     /// Agent 一覧のサイドバーの表示を切り替える。
     ToggleSidebar,
     /// 新しい workspace（タブのグループ）を開く。
@@ -56,6 +58,7 @@ impl Command {
         ("focus_up", Command::Focus(Direction::Up)),
         ("focus_right", Command::Focus(Direction::Right)),
         ("close_pane", Command::ClosePane),
+        ("scroll_mode", Command::ScrollMode),
         ("toggle_sidebar", Command::ToggleSidebar),
         ("new_workspace", Command::NewWorkspace),
         ("next_workspace", Command::NextWorkspace),
@@ -95,6 +98,7 @@ impl Command {
             Command::Focus(Direction::Up) => "Focus pane above",
             Command::Focus(Direction::Right) => "Focus right pane",
             Command::ClosePane => "Close pane",
+            Command::ScrollMode => "Enter scroll mode",
             Command::ToggleSidebar => "Toggle agent sidebar",
             Command::NewWorkspace => "New workspace",
             Command::NextWorkspace => "Next workspace",
@@ -136,7 +140,9 @@ impl Command {
             Command::NewTab | Command::NextTab | Command::PrevTab | Command::SelectTab(_) => {
                 Group::Tabs
             }
-            Command::Split(_) | Command::Focus(_) | Command::ClosePane => Group::Panes,
+            Command::Split(_) | Command::Focus(_) | Command::ClosePane | Command::ScrollMode => {
+                Group::Panes
+            }
             Command::NewWorkspace | Command::NextWorkspace | Command::PrevWorkspace => {
                 Group::Workspaces
             }
@@ -242,6 +248,7 @@ const DEFAULT_KEYS: &[(&str, Command)] = &[
     ("k", Command::Focus(Direction::Up)),
     ("l", Command::Focus(Direction::Right)),
     ("x", Command::ClosePane),
+    ("[", Command::ScrollMode),
     ("b", Command::ToggleSidebar),
     ("shift-c", Command::NewWorkspace),
     ("shift-n", Command::NextWorkspace),
@@ -558,6 +565,7 @@ mod tests {
             ("k", Command::Focus(Direction::Up)),
             ("l", Command::Focus(Direction::Right)),
             ("x", Command::ClosePane),
+            ("[", Command::ScrollMode),
             ("b", Command::ToggleSidebar),
             ("shift-c", Command::NewWorkspace),
             ("shift-n", Command::NextWorkspace),
@@ -645,6 +653,7 @@ mod tests {
             ("focus_up", Command::Focus(Direction::Up)),
             ("focus_right", Command::Focus(Direction::Right)),
             ("close_pane", Command::ClosePane),
+            ("scroll_mode", Command::ScrollMode),
             ("toggle_sidebar", Command::ToggleSidebar),
             ("new_workspace", Command::NewWorkspace),
             ("next_workspace", Command::NextWorkspace),
@@ -782,7 +791,8 @@ mod tests {
         assert!(entries.contains(&pair("?", "Show key bindings")));
         assert!(entries.contains(&pair("r", "Reload init.lua")));
         assert!(entries.contains(&pair("shift-c", "New workspace")));
-        assert_eq!(entries.len(), 17);
+        assert!(entries.contains(&pair("[", "Enter scroll mode")));
+        assert_eq!(entries.len(), 18);
     }
 
     #[test]
@@ -817,6 +827,7 @@ mod tests {
         assert_eq!(Command::Split(Axis::Vertical).group(), Group::Panes);
         assert_eq!(Command::Focus(Direction::Left).group(), Group::Panes);
         assert_eq!(Command::ClosePane.group(), Group::Panes);
+        assert_eq!(Command::ScrollMode.group(), Group::Panes);
         assert_eq!(Command::NewWorkspace.group(), Group::Workspaces);
         assert_eq!(Command::PrevWorkspace.group(), Group::Workspaces);
         assert_eq!(Command::ToggleSidebar.group(), Group::General);

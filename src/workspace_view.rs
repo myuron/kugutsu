@@ -393,8 +393,21 @@ impl WorkspaceView {
             }
             return;
         }
+        // スクロールモード中は、スクロールのキーを prefix や Direct の割り当てより先に処理する。
+        // フォーカスに依らずアクティブなペインを動かす。prefix が押された後のキーは prefix のものにする
+        if !self.keymap.is_armed()
+            && let Some(view) = self.active_tab().and_then(Tab::active_view)
+            && view.update(cx, |view, cx| {
+                view.handle_scroll_mode_key(&event.keystroke, cx)
+            })
+        {
+            cx.stop_propagation();
+            return;
+        }
         let was_armed = self.keymap.is_armed();
         match self.keymap.handle(&event.keystroke) {
+            // スクロールモード中は、TerminalView が受け取ったキーを PTY へ送らずに捨てる
+            // （prefix を 2 回押したときの prefix も含む）
             KeyOutcome::Forward => {}
             KeyOutcome::Consumed => cx.stop_propagation(),
             KeyOutcome::Action(action) => {
@@ -457,6 +470,11 @@ impl WorkspaceView {
             Command::PrevWorkspace => self.workspaces.prev(),
             Command::ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
             Command::ShowKeymap => self.keymap_help_visible = true,
+            Command::ScrollMode => {
+                if let Some(view) = self.active_tab().and_then(Tab::active_view) {
+                    view.update(cx, |view, cx| view.enter_scroll_mode(cx));
+                }
+            }
             Command::ReloadConfig => return self.reload_config(window, cx),
             Command::Focus(direction) => {
                 if let Some(tab) = self.active_tab_mut() {
@@ -1100,6 +1118,26 @@ impl WorkspaceView {
                 ui.inactive_foreground
             })))
             .child(self.prefix_label());
+        // アクティブなペインがスクロールモードなら、その表示位置
+        let scroll = self
+            .active_tab()
+            .and_then(Tab::active_view)
+            .and_then(|view| view.read(cx).scroll_position())
+            .map(|(offset, history)| {
+                div()
+                    .debug_selector(|| "status-scroll".into())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(STATUS_LINE_HEIGHT - 6.0))
+                    .ml(px(8.0))
+                    .px(px(7.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(ui.raised_background))
+                    .text_color(rgb(ui.prefix_indicator))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(scroll_status(offset, history))
+            });
         div()
             .debug_selector(|| "status-line".into())
             .flex()
@@ -1112,6 +1150,7 @@ impl WorkspaceView {
             .border_t_1()
             .border_color(rgb(ui.bar_border))
             .child(prefix)
+            .children(scroll)
             // 場所の表示が残りの幅を取り、Agent の数とエラーを右端に寄せる
             .child(
                 div()
@@ -1744,6 +1783,11 @@ fn config_error_message(errors: &[String]) -> Option<String> {
     } else {
         format!("{first} (+{})", rest.len())
     })
+}
+
+/// スクロールモードのステータスの表示（最下部から何行さかのぼっているか / スクロールバックの行数）。
+fn scroll_status(offset: usize, history: usize) -> String {
+    format!("SCROLL [{offset}/{history}]")
 }
 
 /// タブバーに表示する名前（番号は prefix + 数字キーで選ぶときの番号）。
@@ -2928,6 +2972,148 @@ mod tests {
                 .iter()
                 .count()
         })
+    }
+
+    fn active_view(
+        workspace: &Entity<WorkspaceView>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<TerminalView> {
+        workspace.read_with(cx, |w, _| {
+            w.active_tab().unwrap().active_view().unwrap().clone()
+        })
+    }
+
+    fn scroll_position(
+        workspace: &Entity<WorkspaceView>,
+        cx: &mut VisualTestContext,
+    ) -> Option<(usize, usize)> {
+        let view = active_view(workspace, cx);
+        view.read_with(cx, |view, _| view.scroll_position())
+    }
+
+    /// 最初のペインで画面からあふれる出力をするワークスペースを開き、出力が終わるまで待つ。
+    fn open_workspace_with_scrollback<'a>(
+        cx: &'a mut TestAppContext,
+        init_lua: &str,
+    ) -> (Entity<WorkspaceView>, &'a mut VisualTestContext) {
+        let config = crate::config::evaluate(init_lua, crate::config::FILE_NAME);
+        let first = SpawnOptions {
+            program: Some((
+                "sh".into(),
+                vec!["-c".into(), "seq 1 200; printf ready; sleep 30".into()],
+            )),
+        };
+        let (workspace, cx) = open_workspace_with_config(cx, first, config);
+        poll_until(&workspace, cx, |w, cx| {
+            let view = w.active_tab().and_then(Tab::active_view).unwrap();
+            view.read(cx).screen_text().contains("ready")
+        });
+        (workspace, cx)
+    }
+
+    #[gpui::test]
+    fn prefix_bracket_enters_scroll_mode_and_shows_it_in_status_line(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_scrollback(cx, "");
+        cx.run_until_parked();
+        assert!(!is_rendered(cx, "status-scroll"));
+
+        cx.simulate_keystrokes("ctrl-b [");
+        let (offset, history) = scroll_position(&workspace, cx).unwrap();
+        assert_eq!(offset, 0);
+        assert!(history > 0);
+        cx.run_until_parked();
+        let line = bounds(cx, "status-line");
+        let chip = bounds(cx, "status-scroll");
+        assert!(line.contains(&chip.center()));
+        // prefix の後、場所の前に置く
+        assert!(bounds(cx, "status-prefix").right() <= chip.left());
+        assert!(chip.right() <= bounds(cx, "status-location").left());
+
+        cx.simulate_keystrokes("q");
+        assert_eq!(scroll_position(&workspace, cx), None);
+        assert!(!is_rendered(cx, "status-scroll"));
+    }
+
+    #[test]
+    fn scroll_status_shows_position_and_history() {
+        assert_eq!(scroll_status(12, 340), "SCROLL [12/340]");
+    }
+
+    #[gpui::test]
+    fn scroll_keys_win_over_the_prefix_in_scroll_mode(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_scrollback(cx, "");
+        let rows = {
+            let view = active_view(&workspace, cx);
+            view.read_with(cx, |view, _| view.grid_size().rows as usize)
+        };
+        cx.simulate_keystrokes("ctrl-b [ ctrl-b");
+        assert!(!workspace.read_with(cx, |w, _| w.keymap.is_armed()));
+        assert_eq!(
+            scroll_position(&workspace, cx).map(|(offset, _)| offset),
+            Some(rows)
+        );
+        // 割り当ての無いキーは捨て、prefix の後のキーとしても扱わない
+        cx.simulate_keystrokes("c");
+        assert_eq!(active_tab_count(&workspace, cx), 1);
+    }
+
+    #[gpui::test]
+    fn another_prefix_still_works_in_scroll_mode(cx: &mut TestAppContext) {
+        let (workspace, cx) =
+            open_workspace_with_scrollback(cx, r#"kugutsu.opt.prefix = "ctrl-a""#);
+        cx.simulate_keystrokes("ctrl-a [ k");
+        assert_eq!(
+            scroll_position(&workspace, cx).map(|(offset, _)| offset),
+            Some(1)
+        );
+        // prefix を 2 回押すと prefix をターミナルへ送る操作になるが、モード中は送らずに捨てる
+        cx.simulate_keystrokes("ctrl-a ctrl-a");
+        assert_eq!(
+            scroll_position(&workspace, cx).map(|(offset, _)| offset),
+            Some(1)
+        );
+        cx.simulate_keystrokes("ctrl-a c");
+        assert_eq!(active_tab_count(&workspace, cx), 2);
+    }
+
+    #[gpui::test]
+    fn direct_mappings_other_than_scroll_keys_work_in_scroll_mode(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_scrollback(
+            cx,
+            r#"kugutsu.keymap.set("ctrl-shift-t", "new_tab")
+            kugutsu.keymap.set("ctrl-u", "new_tab")"#,
+        );
+        cx.simulate_keystrokes("ctrl-b [");
+        // スクロールのキーは Direct の割り当てより優先する
+        cx.simulate_keystrokes("ctrl-u");
+        assert_eq!(active_tab_count(&workspace, cx), 1);
+        assert!(scroll_position(&workspace, cx).is_some_and(|(offset, _)| offset > 0));
+        cx.simulate_keystrokes("ctrl-shift-t");
+        assert_eq!(active_tab_count(&workspace, cx), 2);
+    }
+
+    #[gpui::test]
+    fn status_line_follows_the_active_pane(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_scrollback(cx, "");
+        cx.simulate_keystrokes("ctrl-b [ q");
+        cx.simulate_keystrokes("ctrl-b [");
+        // スクロールモードのペインから抜けずに、別のペインを開いてフォーカスを移す
+        workspace.update_in(cx, |w, window, cx| {
+            w.run(Command::Split(Axis::Horizontal), window, cx)
+        });
+        assert_eq!(scroll_position(&workspace, cx), None);
+        assert!(!is_rendered(cx, "status-scroll"));
+
+        cx.simulate_keystrokes("ctrl-b h");
+        assert!(scroll_position(&workspace, cx).is_some());
+        assert!(is_rendered(cx, "status-scroll"));
+    }
+
+    #[gpui::test]
+    fn which_key_lists_scroll_mode(cx: &mut TestAppContext) {
+        let (_workspace, cx) = open_workspace(cx);
+        cx.simulate_keystrokes("ctrl-b");
+        assert!(is_rendered(cx, "which-key:[:Enter scroll mode"));
     }
 
     #[gpui::test]

@@ -20,6 +20,7 @@ use crate::config::Config;
 use crate::font;
 use crate::terminal::content::{Cursor, Snapshot, Style};
 use crate::terminal::scroll::{self, Wheel, WheelAccumulator, WheelMode};
+use crate::terminal::scroll_mode::{Anchor, ScrollModeAction, scroll_mode_action};
 use crate::terminal::size::GridSize;
 use crate::terminal::{Scroll, Terminal, TerminalEvent, keys};
 use crate::theme::TerminalColors;
@@ -53,6 +54,8 @@ pub struct TerminalView {
     wheel: WheelAccumulator,
     /// 前回描画したセル格子の左上（ホイール位置をセルに換算するため）。
     grid_origin: Rc<Cell<Point<Pixels>>>,
+    /// スクロールモード中なら、新しい出力で表示位置を保つための前回の状態。
+    scroll_mode: Option<Anchor>,
     _events: Task<()>,
     _blur: Subscription,
 }
@@ -130,6 +133,7 @@ impl TerminalView {
             agent: None,
             wheel: WheelAccumulator::default(),
             grid_origin: Rc::default(),
+            scroll_mode: None,
             _events: Self::handle_events(events, window, cx),
             _blur: blur,
         }
@@ -156,6 +160,12 @@ impl TerminalView {
 
     pub fn grid_size(&self) -> GridSize {
         self.terminal.size()
+    }
+
+    /// 最下部の画面の文字列（テスト用）。
+    #[cfg(test)]
+    pub fn screen_text(&self) -> String {
+        self.terminal.screen_lines().concat()
     }
 
     /// フォアグラウンドで動いている Agent とその状態。
@@ -195,7 +205,10 @@ impl TerminalView {
                 let Some(event) = event else { continue };
                 let exited = event == TerminalEvent::Exit;
                 let updated = this.update(cx, |view, cx| match event {
-                    TerminalEvent::Wakeup => cx.notify(),
+                    TerminalEvent::Wakeup => {
+                        view.keep_scroll_position();
+                        cx.notify()
+                    }
                     TerminalEvent::Title(title) => view.set_title(Some(title), cx),
                     TerminalEvent::ResetTitle => view.set_title(None, cx),
                     TerminalEvent::Exit => cx.emit(TerminalViewEvent::Exited),
@@ -214,10 +227,67 @@ impl TerminalView {
         }
     }
 
+    /// スクロールモードに入る。alternate screen（less や vim）にはスクロールバックが無いので入らない。
+    /// IME の変換中文字列は捨てる（モード中は PTY へ送らないため）。
+    pub fn enter_scroll_mode(&mut self, cx: &mut Context<Self>) {
+        if self.scroll_mode.is_some() || self.terminal.alt_screen() {
+            return;
+        }
+        self.marked_text = None;
+        self.scroll_mode = Some(self.terminal.anchor());
+        cx.notify();
+    }
+
+    /// スクロールモード中なら、表示位置（最下部から何行さかのぼっているか）とスクロールバックの行数。
+    pub fn scroll_position(&self) -> Option<(usize, usize)> {
+        self.scroll_mode.map(|_| self.terminal.position())
+    }
+
+    /// スクロールモード中、新しい出力があっても表示位置を保つ。
+    fn keep_scroll_position(&mut self) {
+        if let Some(anchor) = self.scroll_mode {
+            self.scroll_mode = Some(self.terminal.keep_position(anchor));
+        }
+    }
+
+    /// スクロールモードでスクロールバックを動かす。まだ反映していない出力の分を先に補ってから動かす。
+    fn scroll_in_mode(&mut self, scroll: Scroll) {
+        if let Some(anchor) = self.scroll_mode {
+            self.scroll_mode = Some(self.terminal.scroll_keeping(anchor, scroll));
+        }
+    }
+
+    /// スクロールモード中にスクロールモードのキーを処理する。処理したら true（モード外や
+    /// 割り当ての無いキーは false）。
+    pub fn handle_scroll_mode_key(
+        &mut self,
+        keystroke: &Keystroke,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.scroll_mode.is_none() {
+            return false;
+        }
+        let Some(action) = scroll_mode_action(keystroke, self.terminal.size().rows) else {
+            return false;
+        };
+        self.scroll_in_mode(action.scroll());
+        if action == ScrollModeAction::Exit {
+            self.scroll_mode = None;
+        }
+        cx.notify();
+        true
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         // 変換中のキーは IME のものなので PTY に送らない。伝播させると未処理キーとして
         // input handler に文字が渡ってしまうので、ここで止める
         if self.marked_text.is_some() {
+            cx.stop_propagation();
+            return;
+        }
+        // スクロールモード中のキーは PTY へ送らない（割り当ての無いキーも捨てる）
+        if self.scroll_mode.is_some() {
+            self.handle_scroll_mode_key(&event.keystroke, cx);
             cx.stop_propagation();
             return;
         }
@@ -261,6 +331,12 @@ impl TerminalView {
         cx.stop_propagation();
         let lines = self.wheel.lines(event.delta, self.metrics.cell_height);
         if lines == 0 {
+            return;
+        }
+        // スクロールモード中はプログラムへ送らず、スクロールバックを動かす
+        if self.scroll_mode.is_some() {
+            self.scroll_in_mode(Scroll::Delta(lines));
+            cx.notify();
             return;
         }
         match self.terminal.wheel_mode() {
@@ -336,6 +412,11 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.marked_text = None;
+        // スクロールモード中は PTY へ送らない
+        if self.scroll_mode.is_some() {
+            cx.notify();
+            return;
+        }
         if !text.is_empty() {
             self.terminal.write(text.as_bytes().to_vec());
         }
@@ -350,7 +431,8 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.marked_text = (!new_text.is_empty()).then(|| new_text.to_string());
+        self.marked_text =
+            (!new_text.is_empty() && self.scroll_mode.is_none()).then(|| new_text.to_string());
         cx.notify();
     }
 
@@ -407,6 +489,8 @@ impl Focusable for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Wakeup が届く前に描くと 1 フレームだけ出力に追従してしまうので、ここでも補う
+        self.keep_scroll_position();
         let snapshot = self.terminal.snapshot(&self.colors);
         let colors = self.colors.clone();
         let current_size = self.terminal.size();
@@ -977,6 +1061,252 @@ mod tests {
         }
     }
 
+    mod scroll_mode {
+        use super::ime::{open_script, set_preedit, wait_for_screen};
+        use super::*;
+        use gpui::{Entity, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext};
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        /// 画面からあふれる出力をした後に `ready` を表示し、1 行読んで `got:<行>|` と表示する。
+        const LONG_OUTPUT: &str =
+            "seq 1 200; printf ready; read line; printf \"got:$line|\"; sleep 30";
+
+        fn display_offset(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> usize {
+            view.read_with(cx, |view, _| view.terminal.display_offset())
+        }
+
+        fn enter(view: &Entity<TerminalView>, cx: &mut VisualTestContext) {
+            view.update(cx, |view, cx| view.enter_scroll_mode(cx));
+        }
+
+        fn in_scroll_mode(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> bool {
+            view.read_with(cx, |view, _| view.scroll_position().is_some())
+        }
+
+        fn top_row(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> String {
+            view.read_with(cx, |view, _| {
+                view.terminal.snapshot(&view.colors).rows[0].text()
+            })
+        }
+
+        /// `condition` が成り立つまで待つ（PTY の出力と Wakeup の到着は実時間で起きるため）。
+        fn wait_until(
+            view: &Entity<TerminalView>,
+            cx: &mut VisualTestContext,
+            what: &str,
+            condition: impl Fn(&TerminalView) -> bool,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.run_until_parked();
+                if view.read_with(cx, |view, _| condition(view)) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// テストごとに異なる一時ファイルのパス（スクリプトに出力のきっかけを伝える）。
+        fn signal_path() -> PathBuf {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            std::env::temp_dir().join(format!(
+                "kugutsu-scroll-mode-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ))
+        }
+
+        /// `path` ができるまで待つシェルの断片。
+        fn wait_for_file(path: &std::path::Path) -> String {
+            format!("while [ ! -e '{}' ]; do sleep 0.05; done", path.display())
+        }
+
+        #[gpui::test]
+        fn keys_scroll_by_lines_half_pages_and_pages(cx: &mut TestAppContext) {
+            let (view, cx) = open_script(cx, LONG_OUTPUT);
+            let rows = view.read_with(cx, |view, _| view.grid_size().rows as usize);
+            let half = (rows / 2).max(1);
+            enter(&view, cx);
+            let steps = [
+                ("k k", 2),
+                ("j", 1),
+                ("up", 2),
+                ("down", 1),
+                ("ctrl-u", 1 + half),
+                ("ctrl-d", 1),
+                ("ctrl-b", 1 + rows),
+                ("pageup", 1 + rows * 2),
+                ("ctrl-f", 1 + rows),
+                ("pagedown", 1),
+                ("shift-g", 0),
+            ];
+            for (keys, expected) in steps {
+                cx.simulate_keystrokes(keys);
+                assert_eq!(display_offset(&view, cx), expected, "{keys}");
+            }
+            cx.simulate_keystrokes("g");
+            let history = view.read_with(cx, |view, _| view.terminal.history_size());
+            assert_eq!(display_offset(&view, cx), history);
+            assert_eq!(
+                view.read_with(cx, |view, _| view.scroll_position()),
+                Some((history, history))
+            );
+        }
+
+        #[gpui::test]
+        fn q_and_escape_leave_scroll_mode_at_the_bottom(cx: &mut TestAppContext) {
+            let (view, cx) = open_script(cx, LONG_OUTPUT);
+            for key in ["q", "escape"] {
+                enter(&view, cx);
+                assert!(in_scroll_mode(&view, cx), "{key}");
+                cx.simulate_keystrokes("k k k");
+                cx.simulate_keystrokes(key);
+                assert!(!in_scroll_mode(&view, cx), "{key}");
+                assert_eq!(display_offset(&view, cx), 0, "{key}");
+            }
+        }
+
+        #[gpui::test]
+        fn keys_in_scroll_mode_do_not_reach_the_program(cx: &mut TestAppContext) {
+            let (view, cx) = open_script(cx, LONG_OUTPUT);
+            enter(&view, cx);
+            cx.simulate_keystrokes("a x enter");
+            assert!(in_scroll_mode(&view, cx));
+            cx.simulate_keystrokes("q b enter");
+            wait_for_screen(&view, cx, "got:b|");
+        }
+
+        #[gpui::test]
+        fn scroll_mode_is_not_entered_on_alternate_screen(cx: &mut TestAppContext) {
+            let (view, cx) = open_script(cx, "printf '\\033[?1049hready'; sleep 30");
+            enter(&view, cx);
+            assert!(!in_scroll_mode(&view, cx));
+        }
+
+        /// モードに入ってから一時ファイルを作ると、10 行出力して `done` を表示する。
+        fn open_with_delayed_output(
+            cx: &mut TestAppContext,
+        ) -> (Entity<TerminalView>, &mut VisualTestContext, PathBuf) {
+            let signal = signal_path();
+            let script = format!(
+                "seq 1 200; printf ready; {}; seq 1 10; printf done; sleep 30",
+                wait_for_file(&signal)
+            );
+            let (view, cx) = open_script(cx, &script);
+            (view, cx, signal)
+        }
+
+        #[gpui::test]
+        fn new_output_keeps_the_position_at_the_bottom(cx: &mut TestAppContext) {
+            let (view, cx, signal) = open_with_delayed_output(cx);
+            enter(&view, cx);
+            let top = top_row(&view, cx);
+            std::fs::write(&signal, "").unwrap();
+            wait_for_screen(&view, cx, "done");
+            wait_until(&view, cx, "position kept", |view| {
+                view.terminal.display_offset() > 0
+            });
+            assert_eq!(top_row(&view, cx), top);
+            let _ = std::fs::remove_file(signal);
+        }
+
+        #[gpui::test]
+        fn new_output_keeps_the_position_when_scrolled_back(cx: &mut TestAppContext) {
+            let (view, cx, signal) = open_with_delayed_output(cx);
+            enter(&view, cx);
+            cx.simulate_keystrokes("k k k");
+            let top = top_row(&view, cx);
+            std::fs::write(&signal, "").unwrap();
+            wait_for_screen(&view, cx, "done");
+            wait_until(&view, cx, "position kept", |view| {
+                view.terminal.display_offset() > 3
+            });
+            assert_eq!(top_row(&view, cx), top);
+            let _ = std::fs::remove_file(signal);
+        }
+
+        #[gpui::test]
+        fn alternate_screen_in_between_does_not_move_the_view(cx: &mut TestAppContext) {
+            let enter_alt = signal_path();
+            let leave_alt = signal_path();
+            let script = format!(
+                "seq 1 200; printf ready; {}; printf '\\033[?1049h'; {}; \
+                 printf '\\033[?1049ldone'; sleep 30",
+                wait_for_file(&enter_alt),
+                wait_for_file(&leave_alt)
+            );
+            let (view, cx) = open_script(cx, &script);
+            enter(&view, cx);
+            std::fs::write(&enter_alt, "").unwrap();
+            // alternate screen 中の状態（スクロールバック 0）を基準として見るまで待つ
+            wait_until(&view, cx, "alternate screen seen", |view| {
+                view.scroll_mode.is_some_and(|anchor| anchor.alt_screen)
+            });
+            std::fs::write(&leave_alt, "").unwrap();
+            wait_until(&view, cx, "primary screen seen", |view| {
+                view.scroll_mode.is_some_and(|anchor| !anchor.alt_screen)
+            });
+            assert_eq!(display_offset(&view, cx), 0);
+            let _ = std::fs::remove_file(enter_alt);
+            let _ = std::fs::remove_file(leave_alt);
+        }
+
+        #[gpui::test]
+        fn narrowing_the_window_does_not_move_the_view(cx: &mut TestAppContext) {
+            // 狭めると折り返しがやり直され、スクロールバックが増える長い行
+            let script = "for i in $(seq 1 50); do printf '%0150d\\n' 0; done; \
+                printf ready; sleep 30";
+            let (view, cx) = open_script(cx, script);
+            cx.run_until_parked();
+            enter(&view, cx);
+            let before = view.read_with(cx, |view, _| view.terminal.anchor());
+            // 高さはそのままで幅だけ狭める（行数も変わると、列数を見なくても基準を取り直してしまう）
+            let viewport = cx.update(|window, _| window.viewport_size());
+            cx.simulate_resize(size(px(300.0), viewport.height));
+            wait_until(&view, cx, "resize", |view| {
+                view.terminal.size().cols as usize != before.cols
+            });
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let after = view.read_with(cx, |view, _| view.terminal.anchor());
+            assert_eq!(after.rows, before.rows);
+            assert!(after.history > before.history, "{before:?} {after:?}");
+            assert_eq!(display_offset(&view, cx), 0);
+        }
+
+        #[gpui::test]
+        fn wheel_scrolls_back_even_when_the_program_uses_the_mouse(cx: &mut TestAppContext) {
+            let script = "seq 1 200; printf '\\033[?1000h\\033[?1006hready'; sleep 30";
+            let (view, cx) = open_script(cx, script);
+            enter(&view, cx);
+            cx.simulate_event(ScrollWheelEvent {
+                position: point(px(20.0), px(20.0)),
+                delta: ScrollDelta::Lines(point(0.0, 3.0)),
+                ..ScrollWheelEvent::default()
+            });
+            assert_eq!(display_offset(&view, cx), 3);
+        }
+
+        #[gpui::test]
+        fn ime_text_is_discarded_in_scroll_mode(cx: &mut TestAppContext) {
+            let (view, cx) = open_script(cx, LONG_OUTPUT);
+            set_preedit(&view, cx, "にほん");
+            // 変換中にモードに入ると変換中文字列は捨てる
+            enter(&view, cx);
+            assert_eq!(view.read_with(cx, |view, _| view.marked_text.clone()), None);
+            set_preedit(&view, cx, "にほん");
+            assert_eq!(view.read_with(cx, |view, _| view.marked_text.clone()), None);
+            view.update_in(cx, |view, window, cx| {
+                view.replace_text_in_range(None, "日本", window, cx)
+            });
+            cx.simulate_keystrokes("q b enter");
+            wait_for_screen(&view, cx, "got:b|");
+        }
+    }
+
     mod keyboard {
         use super::ime::{open_script, wait_for_screen};
         use gpui::TestAppContext;
@@ -1048,7 +1378,11 @@ mod tests {
             }
         }
 
-        fn set_preedit(view: &Entity<TerminalView>, cx: &mut VisualTestContext, text: &str) {
+        pub(super) fn set_preedit(
+            view: &Entity<TerminalView>,
+            cx: &mut VisualTestContext,
+            text: &str,
+        ) {
             view.update_in(cx, |view, window, cx| {
                 view.replace_and_mark_text_in_range(None, text, None, window, cx)
             });

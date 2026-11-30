@@ -64,6 +64,7 @@ Kugutsu uses a tmux-style prefix key. Press the prefix `Ctrl-b`, then press one 
 | `Ctrl-b` `k`      | Focus pane above          |
 | `Ctrl-b` `l`      | Focus right pane          |
 | `Ctrl-b` `x`      | Close pane                |
+| `Ctrl-b` `[`      | Enter scroll mode         |
 | `Ctrl-b` `b`      | Toggle agent sidebar      |
 | `Ctrl-b` `C`      | New workspace             |
 | `Ctrl-b` `N`      | Next workspace            |
@@ -84,6 +85,33 @@ Keys without a binding are discarded after the prefix. The prefix can be changed
 | `Shift-PageDown`         | Scroll down one page            |
 
 Typing returns to the bottom. New output keeps the current scroll position. Programs that enable mouse reporting receive wheel events, and full-screen programs such as `less` or `vim` receive them as arrow keys.
+
+#### Scroll mode
+
+Press `Ctrl-b` `[` to browse the scrollback of the focused pane with the keyboard, like tmux copy mode. The status line shows `SCROLL [offset/history]`: how many lines above the bottom you are, and how many lines the scrollback holds.
+
+| Key                         | Action                                |
+| --------------------------- | ------------------------------------- |
+| `j` / `↓`                   | Scroll down one line                  |
+| `k` / `↑`                   | Scroll up one line                    |
+| `Ctrl-d` / `Ctrl-u`         | Scroll down / up half a page          |
+| `Ctrl-f` / `PageDown`       | Scroll down one page                  |
+| `Ctrl-b` / `PageUp`         | Scroll up one page                    |
+| `g` / `G`                   | Jump to the top / bottom of the scrollback |
+| `q` / `Esc`                 | Leave scroll mode and return to the bottom |
+
+- Keys pressed in scroll mode are not sent to the terminal; keys without a binding are discarded. The mouse wheel scrolls the scrollback too, even in programs that use the mouse.
+- The keys above take priority over the prefix and over mappings without `<prefix>`. Other mappings without `<prefix>` keep working in scroll mode.
+- With the default prefix, `Ctrl-b` scrolls up a page, so leave scroll mode before using the prefix. With another prefix (`kugutsu.opt.prefix`), the prefix also keeps working in scroll mode.
+- New output keeps the current position.
+- Each pane keeps its own scroll mode; the status line shows the active pane.
+- Full-screen programs such as `less` or `vim` have no scrollback, so `Ctrl-b` `[` does nothing while they run.
+
+Known limitations:
+
+- With an input method turned on, keys such as `j` and `k` may go to the input method instead. Turn it off while in scroll mode.
+- When the scrollback is full (10000 lines) and you are at the bottom, new output scrolls the view.
+- If a program switches to the full screen while in scroll mode, the status line shows `[0/0]` and nothing scrolls until it exits.
 
 ## Configuration
 
@@ -186,6 +214,7 @@ Mapping a key that is already mapped replaces it in place; a new key is added to
 | `focus_up`         | Focus pane above          |
 | `focus_right`      | Focus right pane          |
 | `close_pane`       | Close pane                |
+| `scroll_mode`      | Enter scroll mode         |
 | `toggle_sidebar`   | Toggle agent sidebar      |
 | `new_workspace`    | New workspace             |
 | `next_workspace`   | Next workspace            |

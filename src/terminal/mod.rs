@@ -6,6 +6,7 @@ pub mod keys;
 mod listener;
 pub mod process;
 pub mod scroll;
+pub mod scroll_mode;
 pub mod size;
 
 use std::borrow::Cow;
@@ -17,6 +18,7 @@ use std::thread;
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener, Notify, OnResize};
 use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
+use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::tty::{self, Options, Shell};
@@ -27,6 +29,7 @@ use content::{Cursor, Snapshot};
 use listener::Listener;
 use process::ProcessInfo;
 use scroll::WheelMode;
+use scroll_mode::Anchor;
 use size::GridSize;
 
 use crate::theme::TerminalColors;
@@ -168,6 +171,39 @@ impl Terminal {
         self.term.lock().grid().display_offset()
     }
 
+    /// スクロールバックの行数（alternate screen では 0）。
+    #[cfg(test)]
+    pub fn history_size(&self) -> usize {
+        self.term.lock().grid().history_size()
+    }
+
+    /// 表示位置を保つための今の状態。
+    pub fn anchor(&self) -> Anchor {
+        anchor_of(&self.term.lock())
+    }
+
+    /// 前回の状態 `base` から出力でスクロールバックが増えていれば、その分さかのぼって
+    /// 表示位置を保つ（[`scroll_mode::lines_to_keep`]）。今の状態を返す。
+    pub fn keep_position(&self, base: Anchor) -> Anchor {
+        keep_position(&mut self.term.lock(), base)
+    }
+
+    /// [`Terminal::keep_position`] で表示位置を保ってから `scroll` で動かし、動かした後の状態を返す。
+    /// 間に出力が割り込んで補正を取りこぼさないよう、1 回のロックの中で行う。
+    pub fn scroll_keeping(&self, base: Anchor, scroll: Scroll) -> Anchor {
+        let mut term = self.term.lock();
+        keep_position(&mut term, base);
+        term.scroll_display(scroll);
+        anchor_of(&term)
+    }
+
+    /// 表示位置（最下部から何行さかのぼっているか）とスクロールバックの行数。
+    pub fn position(&self) -> (usize, usize) {
+        let term = self.term.lock();
+        let grid = term.grid();
+        (grid.display_offset(), grid.history_size())
+    }
+
     /// ホイールを今どう扱うか。
     pub fn wheel_mode(&self) -> WheelMode {
         scroll::wheel_mode(*self.term.lock().mode())
@@ -214,6 +250,25 @@ impl Terminal {
     /// PTY のフォアグラウンドで動いているプロセス。
     pub fn foreground_process(&self) -> Option<ProcessInfo> {
         process::foreground_process(&self.master)
+    }
+}
+
+fn keep_position(term: &mut Term<Listener>, base: Anchor) -> Anchor {
+    let now = anchor_of(term);
+    let lines = scroll_mode::lines_to_keep(base, now, term.grid().display_offset());
+    if lines > 0 {
+        term.scroll_display(Scroll::Delta(lines.try_into().unwrap_or(i32::MAX)));
+    }
+    now
+}
+
+fn anchor_of(term: &Term<Listener>) -> Anchor {
+    let grid = term.grid();
+    Anchor {
+        history: grid.history_size(),
+        alt_screen: term.mode().contains(TermMode::ALT_SCREEN),
+        rows: grid.screen_lines(),
+        cols: grid.columns(),
     }
 }
 
@@ -416,6 +471,45 @@ mod tests {
         assert!(!screen_text(&terminal).contains("20"));
         terminal.scroll(Scroll::Bottom);
         assert_eq!(terminal.display_offset(), 0);
+    }
+
+    #[test]
+    fn anchor_describes_scrollback_and_screen() {
+        let terminal = terminal_with_scrollback();
+        // 1〜20 と最後の空行の 21 行のうち、画面の 5 行を除いた分
+        assert_eq!(
+            terminal.anchor(),
+            Anchor {
+                history: 16,
+                alt_screen: false,
+                rows: 5,
+                cols: 40,
+            }
+        );
+        assert_eq!(terminal.history_size(), 16);
+    }
+
+    #[test]
+    fn keep_position_scrolls_back_by_new_history_at_the_bottom() {
+        let terminal = terminal_with_scrollback();
+        let now = terminal.anchor();
+        let base = Anchor { history: 10, ..now };
+        assert_eq!(terminal.keep_position(base), now);
+        assert_eq!(terminal.display_offset(), 6);
+        // 基準が今と同じなら動かさない
+        assert_eq!(terminal.keep_position(now), now);
+        assert_eq!(terminal.display_offset(), 6);
+    }
+
+    #[test]
+    fn scroll_keeping_corrects_before_scrolling() {
+        let terminal = terminal_with_scrollback();
+        let now = terminal.anchor();
+        let base = Anchor { history: 10, ..now };
+        // まだ補っていない 6 行の分をさかのぼってから、さらに 2 行上へ
+        assert_eq!(terminal.scroll_keeping(base, Scroll::Delta(2)), now);
+        assert_eq!(terminal.display_offset(), 8);
+        assert_eq!(terminal.position(), (8, 16));
     }
 
     #[test]

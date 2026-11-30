@@ -918,7 +918,9 @@ mod tests {
     use crate::config::UiConfig;
     use crate::config::process::{ProcessEvent, StdinCommand, dispatch as dispatch_process};
     use crate::config::system::SystemOutput;
-    use crate::config::view::{ViewKind, ViewRequest, ViewSpec, dispatch_close as dispatch_view_close};
+    use crate::config::view::{
+        ViewKind, ViewRequest, ViewSpec, dispatch_close as dispatch_view_close,
+    };
     use crate::icons::Icon;
     use crate::tabs::prefix::{Action, Binding, Keymap, Trigger};
     use crate::theme::Theme;
@@ -2218,7 +2220,6 @@ mod tests {
         }
     }
 
-
     fn view_requests(source: &str) -> (Runtime, Vec<ViewRequest>) {
         let loaded = eval(source);
         assert_eq!(loaded.errors, Vec::<String>::new(), "{source}");
@@ -2261,10 +2262,7 @@ mod tests {
                     id: 1,
                     spec: ViewSpec {
                         kind: ViewKind::Terminal {
-                            program: Some((
-                                "claude".into(),
-                                vec!["--resume".into(), "x".into()]
-                            )),
+                            program: Some(("claude".into(), vec!["--resume".into(), "x".into()])),
                             cwd: Some("/home/me/src".into()),
                         },
                         title: None,
@@ -2292,9 +2290,18 @@ mod tests {
     fn view_open_rejects_invalid_arguments() {
         let open = "init.lua:1: kugutsu.view.open";
         let cases = [
-            ("kugutsu.view.open()", format!("{open}: opts: expected table, got nil")),
-            (r#"kugutsu.view.open("chat")"#, format!("{open}: opts: expected table, got string")),
-            ("kugutsu.view.open({})", format!("{open}: opts.kind: expected \"chat\" or \"terminal\", got nil")),
+            (
+                "kugutsu.view.open()",
+                format!("{open}: opts: expected table, got nil"),
+            ),
+            (
+                r#"kugutsu.view.open("chat")"#,
+                format!("{open}: opts: expected table, got string"),
+            ),
+            (
+                "kugutsu.view.open({})",
+                format!("{open}: opts.kind: expected \"chat\" or \"terminal\", got nil"),
+            ),
             (
                 r#"kugutsu.view.open({ kind = "web" })"#,
                 format!("{open}: opts.kind: expected \"chat\" or \"terminal\", got \"web\""),
@@ -2309,7 +2316,9 @@ mod tests {
             ),
             (
                 r#"kugutsu.view.open({ kind = "chat", icon = "claude" })"#,
-                format!("{open}: opts.icon: unknown icon 'claude' (expected one of: chat, terminal)"),
+                format!(
+                    "{open}: opts.icon: unknown icon 'claude' (expected one of: chat, terminal)"
+                ),
             ),
             (
                 r#"kugutsu.view.open({ kind = "chat", on_close = "x" })"#,
@@ -2333,7 +2342,9 @@ mod tests {
             ),
             (
                 r#"kugutsu.view.open({ kind = "terminal", cmd = {} })"#,
-                format!("{open}: opts.cmd: expected a non-empty list of strings, got an empty table"),
+                format!(
+                    "{open}: opts.cmd: expected a non-empty list of strings, got an empty table"
+                ),
             ),
             (
                 r#"kugutsu.view.open({ kind = "terminal", cmd = { "ls", "caf\xe9" } })"#,

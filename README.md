@@ -622,6 +622,35 @@ proc:kill()
 - It can be called while `init.lua` and plugins are loading, from mapped functions and from callbacks.
 - `reload_config` kills the programs still running, together with the processes they started, and `on_exit` is not called. Start them again from the reloaded `init.lua` (e.g. with `claude --resume <session-id>`).
 
+### Views
+
+`kugutsu.view.open(opts)` opens a view as a new tab in the active workspace and selects it. It returns a handle to update the view.
+
+```lua
+local view = kugutsu.view.open({
+  kind = "chat",
+  title = "Claude Code",
+  icon = "chat",
+  on_close = function() proc:kill() end,
+})
+view:set_title("Refactor sidebar")
+view:close()
+
+-- A terminal running a given command, e.g. an "open in TUI" button
+kugutsu.view.open({ kind = "terminal", cmd = { "claude", "--resume", id }, cwd = "~/src/project" })
+```
+
+- `kind` is required: `"chat"` opens a chat view for agents (its content is filled by later APIs), and `"terminal"` opens a terminal.
+- `title` is shown in the tab bar, the window title and the status line. It takes precedence over the title a program sets. Without it, a chat tab is called `chat` and a terminal tab shows the program's title.
+- `icon` is the tab's icon, `"chat"` or `"terminal"`. It defaults to the icon of the kind.
+- `cmd` and `cwd` are only allowed with `kind = "terminal"`. `cmd` is a list of the program and its arguments, as in `kugutsu.system`; without it the terminal runs your shell. The program is started directly, with Kugutsu's environment (`PATH`) and without a login shell, so on macOS a Kugutsu started from Finder or the Dock may not find programs installed by your shell profile; use an absolute path or `{ "sh", "-lc", "..." }`. `cwd` sets the working directory; a leading `~` means the home directory, and a relative path starts from Kugutsu's working directory.
+- `on_close()` is called once when the tab goes away, whatever the reason: the tab was closed (`close_pane`), `view:close()` was called, the terminal's program exited, or the view could not be opened (e.g. `cwd` does not exist; the reason is shown in the status line). It is called right after, not while the tab is being closed, and can open or close other views.
+- `view:set_title(text)` changes the title. `view:close()` closes the tab. Both do nothing once the view is closed.
+- The prefix key and its bindings, and bindings without the prefix, keep working in a chat view; other keys go to the view. A chat view cannot be split yet: splitting does nothing in it.
+- Invalid arguments raise an error. It can be called while `init.lua` and plugins are loading, from mapped functions and from callbacks. Opened from a callback, the new tab still takes the focus.
+- In a mapped function, `kugutsu.action.*` runs first and the views open after it, so `kugutsu.action.new_workspace()` followed by `kugutsu.view.open(...)` opens the view in the new workspace. A view opened in the same function as `kugutsu.action.reload_config()` does not open.
+- `reload_config` keeps the views open but detaches them from Lua: the old handles stop working and `on_close` is not called for them. Views opened while `init.lua` is evaluated open again on every reload. When the last tab closes and the window closes with it, `on_close` is not called.
+
 ### External plugins (Nix)
 
 A symlink or a directory without `.git` under `$XDG_DATA_HOME/kugutsu/plugins/` is **external**: `kugutsu install` never clones, checks out or removes it, and Kugutsu loads it like any other plugin when its name is in the spec. This way plugins can be provided from the Nix store, and the same `init.lua` works on machines with and without Nix.

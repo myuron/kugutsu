@@ -393,7 +393,6 @@ mod tests {
         assert!(text.contains(&format!("pwd={dir}")), "{text}");
     }
 
-
     #[test]
     fn relative_cwd_starts_from_the_current_directory() {
         let options = SpawnOptions {

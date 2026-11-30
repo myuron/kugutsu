@@ -1,0 +1,644 @@
+//! チャットビューのハンドル（`view:append` など）に渡す table の検証。
+
+use std::time::Duration;
+
+use mlua::Value;
+
+use super::fields::{Fields, list, value_text};
+use crate::chat::{
+    Ask, AskOption, ChatItem, DiffItem, Header, TodoItem, TodoStatus, ToolCall, ToolStatus,
+    UserMessage, Working,
+};
+
+/// 項目の種類（`type`）。
+const ITEM_TYPES: &[&str] = &["user", "assistant", "tool", "diff", "todo"];
+/// `set_working` の `elapsed` の上限（1 週間）。
+const MAX_ELAPSED_SECS: f64 = 604_800.0;
+/// `ask` の options の数の上限（数字キーの 1–9 で選べる数）。
+const MAX_OPTIONS: usize = 9;
+
+/// `view:append(item)` の項目。
+pub(super) fn parse_item(value: &Value) -> Result<ChatItem, String> {
+    let path = "item";
+    let fields = Fields::of(value, path)?;
+    let kind = fields.string("type")?;
+    let keys: &[&str] = match kind.as_str() {
+        "user" => &["type", "text", "attachments"],
+        "assistant" => &["type", "text"],
+        "tool" => &["type", "name", "summary", "status", "output", "links"],
+        "diff" => &["type", "path", "old", "new", "line", "links"],
+        "todo" => &["type", "items"],
+        other => {
+            return Err(format!(
+                "{path}.type: unknown type '{other}' (expected one of: {})",
+                ITEM_TYPES.join(", ")
+            ));
+        }
+    };
+    fields.only(keys)?;
+    Ok(match kind.as_str() {
+        "user" => ChatItem::User(UserMessage {
+            text: fields.string("text")?,
+            attachments: fields.optional_strings("attachments")?.unwrap_or_default(),
+        }),
+        "assistant" => ChatItem::Assistant(fields.string("text")?),
+        "tool" => ChatItem::Tool(ToolCall {
+            name: fields.string("name")?,
+            summary: fields.optional_string("summary")?,
+            status: choice(
+                &fields,
+                path,
+                "status",
+                &[
+                    ("running", ToolStatus::Running),
+                    ("done", ToolStatus::Done),
+                    ("error", ToolStatus::Error),
+                ],
+            )?
+            .unwrap_or(ToolStatus::Running),
+            output: fields.optional_string("output")?,
+            links: links(&fields, path)?,
+        }),
+        "diff" => ChatItem::Diff(DiffItem {
+            path: fields.string("path")?,
+            old: fields.string("old")?,
+            new: fields.string("new")?,
+            line: line(&fields, path)?,
+            links: links(&fields, path)?,
+        }),
+        _ => ChatItem::Todo(todo_items(&fields.required("items")?)?),
+    })
+}
+
+/// todo の項目の list。
+fn todo_items(value: &Value) -> Result<Vec<TodoItem>, String> {
+    list(value, "item.items", "tables")?
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let path = format!("item.items[{}]", index + 1);
+            let fields = Fields::of(entry, &path)?;
+            fields.only(&["text", "status"])?;
+            Ok(TodoItem {
+                text: fields.string("text")?,
+                status: choice(
+                    &fields,
+                    &path,
+                    "status",
+                    &[
+                        ("pending", TodoStatus::Pending),
+                        ("in_progress", TodoStatus::InProgress),
+                        ("done", TodoStatus::Done),
+                    ],
+                )?
+                .unwrap_or(TodoStatus::Pending),
+            })
+        })
+        .collect()
+}
+
+/// `choices` の名前のどれかの文字列。無ければ `None`。
+fn choice<T: Copy>(
+    fields: &Fields,
+    path: &str,
+    name: &str,
+    choices: &[(&str, T)],
+) -> Result<Option<T>, String> {
+    let Some(given) = fields.optional_string(name)? else {
+        return Ok(None);
+    };
+    choices
+        .iter()
+        .find(|(candidate, _)| *candidate == given)
+        .map(|&(_, value)| Some(value))
+        .ok_or_else(|| {
+            let names: Vec<_> = choices
+                .iter()
+                .map(|(name, _)| format!("{name:?}"))
+                .collect();
+            let (last, rest) = names.split_last().expect("choices are not empty");
+            format!(
+                "{path}.{name}: expected {} or {last}, got {given:?}",
+                rest.join(", ")
+            )
+        })
+}
+
+/// リンクのラベル。空の文字列と重複はエラー（`on_link` はラベルで見分ける）。
+fn links(fields: &Fields, path: &str) -> Result<Vec<String>, String> {
+    let links = fields.optional_strings("links")?.unwrap_or_default();
+    for (index, link) in links.iter().enumerate() {
+        if link.is_empty() {
+            return Err(format!("{path}.links[{}]: must not be empty", index + 1));
+        }
+        if links[..index].contains(link) {
+            return Err(format!("{path}.links: duplicate link '{link}'"));
+        }
+    }
+    Ok(links)
+}
+
+/// diff の `line`。既定は 1。
+fn line(fields: &Fields, path: &str) -> Result<u32, String> {
+    let invalid = || {
+        Ok::<_, String>(format!(
+            "{path}.line: expected an integer from 1 to {}, got {}",
+            u32::MAX,
+            value_text(&fields.get("line")?)
+        ))
+    };
+    match fields.get("line")? {
+        Value::Nil => Ok(1),
+        Value::Integer(i) => match u32::try_from(i) {
+            Ok(line) if line >= 1 => Ok(line),
+            _ => Err(invalid()?),
+        },
+        _ => Err(invalid()?),
+    }
+}
+
+/// `view:set_header(header)` の見出し。`nil` なら消す。
+pub(super) fn parse_header(value: &Value) -> Result<Option<Header>, String> {
+    if value.is_nil() {
+        return Ok(None);
+    }
+    let path = "header";
+    let fields = Fields::of(value, path)?;
+    fields.only(&["title", "directory", "branch", "context", "links"])?;
+    let context = match fields.optional_number("context")? {
+        Some(context) if !(0.0..=1.0).contains(&context) => {
+            return Err(format!(
+                "{path}.context: expected a number from 0 to 1, got {}",
+                value_text(&fields.get("context")?)
+            ));
+        }
+        context => context,
+    };
+    Ok(Some(Header {
+        title: fields.string("title")?,
+        directory: fields.optional_string("directory")?,
+        branch: fields.optional_string("branch")?,
+        context,
+        links: links(&fields, path)?,
+    }))
+}
+
+/// `view:set_working(working)`。`nil` なら消す。
+pub(super) fn parse_working(value: &Value) -> Result<Option<Working>, String> {
+    if value.is_nil() {
+        return Ok(None);
+    }
+    let path = "working";
+    let fields = Fields::of(value, path)?;
+    fields.only(&["label", "detail", "elapsed"])?;
+    let elapsed = match fields.optional_number("elapsed")? {
+        // NaN は範囲の比較で外れる
+        Some(seconds) if (0.0..=MAX_ELAPSED_SECS).contains(&seconds) => {
+            Some(Duration::from_secs_f64(seconds))
+        }
+        Some(_) => {
+            return Err(format!(
+                "{path}.elapsed: expected seconds from 0 to {MAX_ELAPSED_SECS}, got {}",
+                value_text(&fields.get("elapsed")?)
+            ));
+        }
+        None => None,
+    };
+    Ok(Some(Working {
+        label: fields.string("label")?,
+        detail: fields.optional_string("detail")?,
+        elapsed,
+    }))
+}
+
+/// `view:ask(request, callback)` のリクエスト。
+pub(super) fn parse_ask(value: &Value) -> Result<Ask, String> {
+    let path = "request";
+    let fields = Fields::of(value, path)?;
+    fields.only(&["title", "tool", "input", "description", "options"])?;
+    let title = fields.string("title")?;
+    let options_path = format!("{path}.options");
+    let options = list(&fields.required("options")?, &options_path, "tables")?;
+    if !(1..=MAX_OPTIONS).contains(&options.len()) {
+        return Err(format!(
+            "{options_path}: expected 1 to {MAX_OPTIONS} options, got {}",
+            options.len()
+        ));
+    }
+    let options = options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            let path = format!("{options_path}[{}]", index + 1);
+            let fields = Fields::of(option, &path)?;
+            fields.only(&["label", "message"])?;
+            Ok(AskOption {
+                label: fields.string("label")?,
+                message: fields.optional_bool("message")?.unwrap_or(false),
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Ask {
+        title,
+        tool: fields.optional_string("tool")?,
+        input: fields.optional_string("input")?,
+        description: fields.optional_string("description")?,
+        options,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use mlua::Lua;
+
+    use super::*;
+    use crate::chat::{
+        AskOption, DiffItem, TodoItem, TodoStatus, ToolCall, ToolStatus, UserMessage,
+    };
+
+    /// `source` を評価した値で `parse` を呼ぶ。
+    fn with<T>(source: &str, parse: fn(&Value) -> Result<T, String>) -> Result<T, String> {
+        let lua = Lua::new();
+        let value: Value = lua.load(format!("return {source}")).eval().unwrap();
+        parse(&value)
+    }
+
+    fn item(source: &str) -> Result<ChatItem, String> {
+        with(source, parse_item)
+    }
+
+    fn assert_err<T: std::fmt::Debug>(result: Result<T, String>, expected: &str) {
+        assert_eq!(result.unwrap_err(), expected);
+    }
+
+    #[test]
+    fn user_messages() {
+        assert_eq!(
+            item(r#"{ type = "user", text = "hi" }"#).unwrap(),
+            ChatItem::User(UserMessage {
+                text: "hi".into(),
+                attachments: vec![],
+            })
+        );
+        assert_eq!(
+            item(r#"{ type = "user", text = "hi", attachments = { "a.rs", "b.rs" } }"#).unwrap(),
+            ChatItem::User(UserMessage {
+                text: "hi".into(),
+                attachments: vec!["a.rs".into(), "b.rs".into()],
+            })
+        );
+        assert_err(item(r#"{ type = "user" }"#), "item.text: missing");
+        assert_err(
+            item(r#"{ type = "user", text = 1 }"#),
+            "item.text: expected string, got number",
+        );
+        assert_err(
+            item(r#"{ type = "user", text = "", attachments = { 1 } }"#),
+            "item.attachments[1]: expected string, got number",
+        );
+    }
+
+    #[test]
+    fn assistant_messages() {
+        assert_eq!(
+            item(r#"{ type = "assistant", text = "**hi**" }"#).unwrap(),
+            ChatItem::Assistant("**hi**".into())
+        );
+        assert_err(
+            item(r#"{ type = "assistant", text = "x", attachments = {} }"#),
+            "item: unknown key 'attachments'",
+        );
+    }
+
+    #[test]
+    fn tool_calls() {
+        assert_eq!(
+            item(r#"{ type = "tool", name = "Read" }"#).unwrap(),
+            ChatItem::Tool(ToolCall {
+                name: "Read".into(),
+                summary: None,
+                status: ToolStatus::Running,
+                output: None,
+                links: vec![],
+            })
+        );
+        assert_eq!(
+            item(
+                r#"{ type = "tool", name = "Bash", summary = "ls", status = "error",
+                     output = "no such file", links = { "Open in editor" } }"#
+            )
+            .unwrap(),
+            ChatItem::Tool(ToolCall {
+                name: "Bash".into(),
+                summary: Some("ls".into()),
+                status: ToolStatus::Error,
+                output: Some("no such file".into()),
+                links: vec!["Open in editor".into()],
+            })
+        );
+        assert_eq!(
+            item(r#"{ type = "tool", name = "x", status = "done" }"#).unwrap(),
+            ChatItem::Tool(ToolCall {
+                name: "x".into(),
+                summary: None,
+                status: ToolStatus::Done,
+                output: None,
+                links: vec![],
+            })
+        );
+        assert_err(
+            item(r#"{ type = "tool", name = "x", status = "ok" }"#),
+            r#"item.status: expected "running", "done" or "error", got "ok""#,
+        );
+        assert_err(
+            item(r#"{ type = "tool", name = "x", status = 1 }"#),
+            "item.status: expected string, got number",
+        );
+    }
+
+    #[test]
+    fn links_must_be_unique_and_not_empty() {
+        assert_err(
+            item(r#"{ type = "tool", name = "x", links = { "a", "a" } }"#),
+            "item.links: duplicate link 'a'",
+        );
+        assert_err(
+            item(r#"{ type = "tool", name = "x", links = { "" } }"#),
+            "item.links[1]: must not be empty",
+        );
+        assert_err(
+            item(r#"{ type = "tool", name = "x", links = "a" }"#),
+            "item.links: expected a list of strings, got string",
+        );
+    }
+
+    #[test]
+    fn diffs() {
+        assert_eq!(
+            item(r#"{ type = "diff", path = "a.rs", old = "a", new = "b" }"#).unwrap(),
+            ChatItem::Diff(DiffItem {
+                path: "a.rs".into(),
+                old: "a".into(),
+                new: "b".into(),
+                line: 1,
+                links: vec![],
+            })
+        );
+        let with_line = item(r#"{ type = "diff", path = "a", old = "", new = "", line = 131 }"#);
+        assert!(matches!(
+            with_line,
+            Ok(ChatItem::Diff(DiffItem { line: 131, .. }))
+        ));
+        let max = item(r#"{ type = "diff", path = "a", old = "", new = "", line = 4294967295 }"#);
+        assert!(matches!(
+            max,
+            Ok(ChatItem::Diff(DiffItem { line: u32::MAX, .. }))
+        ));
+        for (line, got) in [
+            ("0", "0"),
+            ("-1", "-1"),
+            ("4294967296", "4294967296"),
+            ("2.0", "2.0"),
+            ("1.5", "1.5"),
+            ("'1'", "string"),
+        ] {
+            assert_err(
+                item(&format!(
+                    r#"{{ type = "diff", path = "a", old = "", new = "", line = {line} }}"#
+                )),
+                &format!("item.line: expected an integer from 1 to 4294967295, got {got}"),
+            );
+        }
+        assert_err(
+            item(r#"{ type = "diff", path = "a", new = "" }"#),
+            "item.old: missing",
+        );
+    }
+
+    #[test]
+    fn todos() {
+        assert_eq!(
+            item(
+                r#"{ type = "todo", items = { { text = "a" }, { text = "b", status = "in_progress" },
+                     { text = "c", status = "done" } } }"#
+            )
+            .unwrap(),
+            ChatItem::Todo(vec![
+                TodoItem {
+                    text: "a".into(),
+                    status: TodoStatus::Pending,
+                },
+                TodoItem {
+                    text: "b".into(),
+                    status: TodoStatus::InProgress,
+                },
+                TodoItem {
+                    text: "c".into(),
+                    status: TodoStatus::Done,
+                },
+            ])
+        );
+        assert_eq!(
+            item(r#"{ type = "todo", items = {} }"#).unwrap(),
+            ChatItem::Todo(vec![])
+        );
+        assert_err(
+            item(r#"{ type = "todo", items = { { text = "a", status = "x" } } }"#),
+            r#"item.items[1].status: expected "pending", "in_progress" or "done", got "x""#,
+        );
+        assert_err(
+            item(r#"{ type = "todo", items = { { text = "a", foo = 1 } } }"#),
+            "item.items[1]: unknown key 'foo'",
+        );
+        assert_err(
+            item(r#"{ type = "todo", items = { "a" } }"#),
+            "item.items[1]: expected a table, got string",
+        );
+    }
+
+    #[test]
+    fn invalid_items() {
+        assert_err(item("1"), "item: expected a table, got number");
+        assert_err(item("{}"), "item.type: missing");
+        assert_err(
+            item(r#"{ type = "card" }"#),
+            "item.type: unknown type 'card' (expected one of: user, assistant, tool, diff, todo)",
+        );
+        assert_err(
+            item(r#"{ type = "user", text = "x", foo = 1 }"#),
+            "item: unknown key 'foo'",
+        );
+    }
+
+    #[test]
+    fn headers() {
+        assert_eq!(with("nil", parse_header).unwrap(), None);
+        assert_eq!(
+            with(r#"{ title = "Refactor" }"#, parse_header).unwrap(),
+            Some(Header {
+                title: "Refactor".into(),
+                directory: None,
+                branch: None,
+                context: None,
+                links: vec![],
+            })
+        );
+        assert_eq!(
+            with(
+                r#"{ title = "t", directory = "~/src", branch = "main", context = 0.38,
+                     links = { "Open in TUI" } }"#,
+                parse_header
+            )
+            .unwrap(),
+            Some(Header {
+                title: "t".into(),
+                directory: Some("~/src".into()),
+                branch: Some("main".into()),
+                context: Some(0.38),
+                links: vec!["Open in TUI".into()],
+            })
+        );
+        for context in ["0", "1"] {
+            let header = format!(r#"{{ title = "t", context = {context} }}"#);
+            assert!(with(&header, parse_header).is_ok(), "{context}");
+        }
+        for (context, got) in [
+            ("-0.01", "-0.01"),
+            ("1.01", "1.01"),
+            ("math.huge", "inf"),
+            ("0/0", "NaN"),
+        ] {
+            assert_err(
+                with(
+                    &format!(r#"{{ title = "t", context = {context} }}"#),
+                    parse_header,
+                ),
+                &format!("header.context: expected a number from 0 to 1, got {got}"),
+            );
+        }
+        assert_err(with("{}", parse_header), "header.title: missing");
+        assert_err(
+            with("true", parse_header),
+            "header: expected a table, got boolean",
+        );
+    }
+
+    #[test]
+    fn working() {
+        assert_eq!(with("nil", parse_working).unwrap(), None);
+        assert_eq!(
+            with(
+                r#"{ label = "Bash", detail = "cargo test" }"#,
+                parse_working
+            )
+            .unwrap(),
+            Some(Working {
+                label: "Bash".into(),
+                detail: Some("cargo test".into()),
+                elapsed: None,
+            })
+        );
+        for (elapsed, expected) in [
+            ("0", Duration::ZERO),
+            ("12", Duration::from_secs(12)),
+            ("1.5", Duration::from_millis(1500)),
+            ("604800", Duration::from_secs(604_800)),
+        ] {
+            let working = with(
+                &format!(r#"{{ label = "x", elapsed = {elapsed} }}"#),
+                parse_working,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(working.elapsed, Some(expected), "{elapsed}");
+        }
+        for (elapsed, got) in [
+            ("-1", "-1"),
+            ("604801", "604801"),
+            ("1e300", "1e300"),
+            ("math.huge", "inf"),
+            ("0/0", "NaN"),
+        ] {
+            assert_err(
+                with(
+                    &format!(r#"{{ label = "x", elapsed = {elapsed} }}"#),
+                    parse_working,
+                ),
+                &format!("working.elapsed: expected seconds from 0 to 604800, got {got}"),
+            );
+        }
+        assert_err(with("{}", parse_working), "working.label: missing");
+    }
+
+    #[test]
+    fn asks() {
+        assert_eq!(
+            with(
+                r#"{ title = "Run this command?", tool = "Bash", input = "cargo test",
+                     description = "Runs the tests",
+                     options = { { label = "Allow" }, { label = "Deny", message = true } } }"#,
+                parse_ask
+            )
+            .unwrap(),
+            Ask {
+                title: "Run this command?".into(),
+                tool: Some("Bash".into()),
+                input: Some("cargo test".into()),
+                description: Some("Runs the tests".into()),
+                options: vec![
+                    AskOption {
+                        label: "Allow".into(),
+                        message: false,
+                    },
+                    AskOption {
+                        label: "Deny".into(),
+                        message: true,
+                    },
+                ],
+            }
+        );
+        let nine = (1..=9)
+            .map(|i| format!(r#"{{ label = "{i}" }}"#))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ask = with(
+            &format!(r#"{{ title = "t", options = {{ {nine} }} }}"#),
+            parse_ask,
+        );
+        assert_eq!(ask.unwrap().options.len(), 9);
+        let ten = format!(r#"{nine}, {{ label = "10" }}"#);
+        assert_err(
+            with(
+                &format!(r#"{{ title = "t", options = {{ {ten} }} }}"#),
+                parse_ask,
+            ),
+            "request.options: expected 1 to 9 options, got 10",
+        );
+        assert_err(
+            with(r#"{ title = "t", options = {} }"#, parse_ask),
+            "request.options: expected 1 to 9 options, got 0",
+        );
+        assert_err(
+            with(r#"{ title = "t", options = { {} } }"#, parse_ask),
+            "request.options[1].label: missing",
+        );
+        assert_err(
+            with(
+                r#"{ title = "t", options = { { label = "a", message = 1 } } }"#,
+                parse_ask,
+            ),
+            "request.options[1].message: expected boolean, got number",
+        );
+        assert_err(
+            with(r#"{ options = { { label = "a" } } }"#, parse_ask),
+            "request.title: missing",
+        );
+        assert_err(
+            with(
+                r#"{ title = "t", options = { { label = "a" } }, x = 1 }"#,
+                parse_ask,
+            ),
+            "request: unknown key 'x'",
+        );
+    }
+}

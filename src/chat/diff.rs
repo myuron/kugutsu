@@ -50,10 +50,7 @@ pub fn diff(old: &str, new: &str, first_line: u32) -> Diff {
         .timeout(TIMEOUT)
         .diff_lines(old.as_str(), new.as_str());
     let number = |index: usize| first_line.saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
-    let old_len = text_diff
-        .ops()
-        .last()
-        .map_or(0, |op| op.old_range().end);
+    let old_len = text_diff.ops().last().map_or(0, |op| op.old_range().end);
     let groups = text_diff.grouped_ops(CONTEXT);
     let mut rows = Vec::new();
     let mut result = Diff::default();

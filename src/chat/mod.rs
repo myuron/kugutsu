@@ -3,3 +3,132 @@
 
 pub mod diff;
 pub mod markdown;
+
+use std::time::Duration;
+
+/// transcript の項目の番号。ビューごとに 0 から振る。
+pub type ItemId = u64;
+/// 許可のリクエスト（`view:ask`）の番号。ビューごとに 0 から振る。
+pub type AskId = u64;
+
+/// transcript の 1 項目。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatItem {
+    User(UserMessage),
+    /// Markdown の文字。
+    Assistant(String),
+    Tool(ToolCall),
+    Diff(DiffItem),
+    Todo(Vec<TodoItem>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserMessage {
+    pub text: String,
+    /// 添付（ファイル名などのチップ）。
+    pub attachments: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub name: String,
+    /// 1 行の要約（ファイル名やコマンドなど）。
+    pub summary: Option<String>,
+    pub status: ToolStatus,
+    /// 開いたときに出す出力。
+    pub output: Option<String>,
+    pub links: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStatus {
+    Running,
+    Done,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiffItem {
+    pub path: String,
+    pub old: String,
+    pub new: String,
+    /// `old` の 1 行目のファイル上の行番号。
+    pub line: u32,
+    pub links: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TodoItem {
+    pub text: String,
+    pub status: TodoStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Done,
+}
+
+/// セッションの見出しの行。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Header {
+    pub title: String,
+    pub directory: Option<String>,
+    pub branch: Option<String>,
+    /// コンテキストの使用率（0–1）。
+    pub context: Option<f64>,
+    pub links: Vec<String>,
+}
+
+/// 作業中の表示。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Working {
+    pub label: String,
+    pub detail: Option<String>,
+    /// 経過時間をこの値から数え直す。`None` なら表示中の経過時間を続ける。
+    pub elapsed: Option<Duration>,
+}
+
+/// 許可のリクエスト。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ask {
+    pub title: String,
+    /// ツールの名前（カードの右上に出す）。
+    pub tool: Option<String>,
+    /// 実行するコマンドや入力。
+    pub input: Option<String>,
+    pub description: Option<String>,
+    /// 1–9 個。
+    pub options: Vec<AskOption>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AskOption {
+    pub label: String,
+    /// 選んだら、答えにメッセージを書いてもらう。
+    pub message: bool,
+}
+
+/// チャットビューへの変更。Lua で検証し、ビューが [`Transcript`] に当てる。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatChange {
+    Append {
+        item_id: ItemId,
+        item: ChatItem,
+    },
+    /// 項目を丸ごと置き換える（`view:update`）。
+    Set {
+        item_id: ItemId,
+        item: ChatItem,
+    },
+    /// transcript の項目を消す（ask は残す）。
+    Clear,
+    Header(Option<Header>),
+    Working(Option<Working>),
+    Ask {
+        ask_id: AskId,
+        ask: Ask,
+    },
+    CancelAsk(AskId),
+}

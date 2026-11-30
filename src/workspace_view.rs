@@ -2913,34 +2913,9 @@ mod tests {
             .unwrap_or_else(|| panic!("{selector} is rendered"))
     }
 
-    /// 今の状態を描くと `selector` の要素が出るか。
-    ///
-    /// gpui 0.2.2 は 2 枚のフレームを交互に描き直すが、`debug_bounds` は消さない。そのため一度
-    /// 描いた要素は、消えた後も `cx.debug_bounds` に残ることがある（描き直しの回数で変わる）。
-    /// 消えたことは、描いたことのない新しいウィンドウに同じルートのビューを描いて確かめる。
+    /// 今の状態を描くと `selector` の要素が出るか（[`crate::test_support::is_rendered`]）。
     fn is_rendered(cx: &mut VisualTestContext, selector: &'static str) -> bool {
-        let root = cx
-            .update(|window, _| window.root::<WorkspaceView>())
-            .flatten()
-            .expect("the window shows a WorkspaceView");
-        let probe = cx.cx.update(|cx| {
-            let bounds = gpui::Bounds::maximized(None, cx);
-            cx.open_window(
-                gpui::WindowOptions {
-                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |_, _| root,
-            )
-            .unwrap()
-        });
-        let mut probe_cx = VisualTestContext::from_window(probe.into(), &cx.cx);
-        probe_cx.run_until_parked();
-        let rendered = probe_cx.debug_bounds(selector).is_some();
-        probe_cx.update(|window, _| window.remove_window());
-        cx.update(|window, _| window.activate_window());
-        cx.run_until_parked();
-        rendered
+        crate::test_support::is_rendered::<WorkspaceView>(cx, selector)
     }
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {

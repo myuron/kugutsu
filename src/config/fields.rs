@@ -244,7 +244,8 @@ mod tests {
 
     #[test]
     fn optional_string_lists() {
-        let (_lua, value) = table(r#"return { a = { "x", "y" }, b = {}, c = { "x", 1 }, d = "x" }"#);
+        let (_lua, value) =
+            table(r#"return { a = { "x", "y" }, b = {}, c = { "x", 1 }, d = "x" }"#);
         let fields = Fields::of(&value, "t").unwrap();
         assert_eq!(
             fields.optional_strings("a").unwrap(),

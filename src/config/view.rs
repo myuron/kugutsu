@@ -16,6 +16,7 @@ use super::fields::value_text;
 use super::lua_type_name;
 use super::process::expand_home;
 use super::system;
+use crate::agents::AgentState;
 use crate::chat::{AskId, ChatChange, ChatEvent, ChatItem, ItemId};
 use crate::icons::Icon;
 
@@ -33,6 +34,11 @@ pub enum ViewRequest {
         id: ViewId,
         title: String,
     },
+    /// ビューで動く Agent を報告する。`None` なら外す。
+    SetAgent {
+        id: ViewId,
+        agent: Option<ReportedAgent>,
+    },
     Close {
         id: ViewId,
     },
@@ -42,6 +48,22 @@ pub enum ViewRequest {
         change: ChatChange,
     },
 }
+
+/// プラグインが `view:set_agent` で報告した Agent。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReportedAgent {
+    /// サイドバーに出す Agent の名前（`"Claude Code"` など）。空にはならない。
+    pub kind: String,
+    /// working・blocked・idle のどれか。done は Kugutsu が導くので報告されない。
+    pub state: AgentState,
+}
+
+/// `set_agent` の `state` に指定できる状態。
+const REPORTABLE_STATES: &[(&str, AgentState)] = &[
+    ("working", AgentState::Working),
+    ("blocked", AgentState::Blocked),
+    ("idle", AgentState::Idle),
+];
 
 /// 開くビュー。
 #[derive(Debug, Clone, PartialEq)]
@@ -149,7 +171,7 @@ struct ChatState {
     asks: HashMap<AskId, Function>,
 }
 
-/// PRELUDE に渡す `open` / `set_title` / `close` とチャットビューの関数。
+/// PRELUDE に渡す `open` / `set_title` / `set_agent` / `close` とチャットビューの関数。
 /// `home` は `cwd` の先頭の `~` を置き換えるディレクトリ。
 pub(super) fn functions(lua: &Lua, home: Option<PathBuf>) -> mlua::Result<Table> {
     lua.set_app_data(Views::default());
@@ -173,6 +195,14 @@ pub(super) fn functions(lua: &Lua, home: Option<PathBuf>) -> mlua::Result<Table>
         request(lua, id, ViewRequest::SetTitle { id, title });
         Ok(None)
     })?;
+    let set_agent = lua.create_function(|lua, (id, agent): (ViewId, Value)| {
+        let agent = match parse_agent(&agent) {
+            Ok(agent) => agent,
+            Err(reason) => return Ok(Some(format!("kugutsu.view: set_agent: {reason}"))),
+        };
+        request(lua, id, ViewRequest::SetAgent { id, agent });
+        Ok(None)
+    })?;
     let close = lua.create_function(|lua, id: ViewId| {
         request(lua, id, ViewRequest::Close { id });
         Ok(())
@@ -180,6 +210,7 @@ pub(super) fn functions(lua: &Lua, home: Option<PathBuf>) -> mlua::Result<Table>
     let functions = lua.create_table()?;
     functions.set("open", open)?;
     functions.set("set_title", set_title)?;
+    functions.set("set_agent", set_agent)?;
     functions.set("close", close)?;
     chat_functions(lua, &functions)?;
     Ok(functions)
@@ -480,6 +511,70 @@ fn parse(opts: &Value, home: Option<&Path>) -> Result<(ViewSpec, Callbacks), Str
         }
     };
     Ok((ViewSpec { kind, title, icon }, callbacks))
+}
+
+/// `view:set_agent(agent)` の引数を検証する。`nil` なら Agent を外す。
+fn parse_agent(agent: &Value) -> Result<Option<ReportedAgent>, String> {
+    let agent = match agent {
+        Value::Nil => return Ok(None),
+        Value::Table(agent) => agent,
+        other => {
+            return Err(format!(
+                "expected table or nil, got {}",
+                lua_type_name(other)
+            ));
+        }
+    };
+    let (mut kind, mut state) = (Value::Nil, Value::Nil);
+    for pair in agent.clone().pairs::<Value, Value>() {
+        let (key, value) = pair.map_err(|err| err.to_string())?;
+        let name = match &key {
+            Value::String(name) => name.to_string_lossy(),
+            other => return Err(format!("unknown key of type {}", lua_type_name(other))),
+        };
+        match name.as_str() {
+            "kind" => kind = value,
+            "state" => state = value,
+            _ => return Err(format!("unknown key '{name}'")),
+        }
+    }
+    let expected = "kind: expected a non-empty string";
+    let kind = match kind {
+        Value::String(kind) if kind.as_bytes().is_empty() => {
+            return Err(format!("{expected}, got an empty string"));
+        }
+        Value::String(kind) => kind.to_string_lossy(),
+        other => return Err(format!("{expected}, got {}", lua_type_name(&other))),
+    };
+    Ok(Some(ReportedAgent {
+        kind,
+        state: reportable_state(&state)?,
+    }))
+}
+
+/// `set_agent` の `state` に指定された状態。
+fn reportable_state(state: &Value) -> Result<AgentState, String> {
+    let got = match state {
+        Value::String(name) => {
+            let found = REPORTABLE_STATES
+                .iter()
+                .find(|(candidate, _)| name.as_bytes() == candidate.as_bytes());
+            if let Some(&(_, state)) = found {
+                return Ok(state);
+            }
+            format!("{:?}", name.to_string_lossy())
+        }
+        other => lua_type_name(other).to_string(),
+    };
+    let names: Vec<_> = REPORTABLE_STATES
+        .iter()
+        .map(|(name, _)| format!("{name:?}"))
+        .collect();
+    let (last, rest) = names.split_last().expect("there are reportable states");
+    Err(format!(
+        "state: expected {} or {last}, got {got}",
+        rest.join(", ")
+    ))
 }
 
 /// `icon` に指定された名前のアイコン。

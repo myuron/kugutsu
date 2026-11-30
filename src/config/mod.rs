@@ -29,7 +29,7 @@ pub(crate) use lua::{error_message, lua_type_name};
 pub use process::dispatch as dispatch_process;
 pub use system::run as run_command;
 pub use view::{
-    ViewId, ViewKind, ViewRequest, ViewSpec, dispatch_chat_event,
+    ReportedAgent, ViewId, ViewKind, ViewRequest, ViewSpec, dispatch_chat_event,
     dispatch_close as dispatch_view_close,
 };
 

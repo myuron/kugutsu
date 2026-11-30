@@ -97,7 +97,8 @@ struct Workspace {
 }
 
 impl Workspace {
-    /// 新しいペインは kugutsu の作業ディレクトリで始まるので、その名前を付ける。
+    /// 新しいペインは kugutsu を起動したディレクトリで始まるので、その名前を付ける
+    /// （どの workspace も同じ名前になる）。
     fn new(first: Pane) -> Self {
         Self {
             tabs: Tabs::new(Tab {
@@ -2693,24 +2694,25 @@ mod tests {
         assert_eq!(workspace_name(None), None);
     }
 
-    /// テストを動かしているディレクトリ（新しいペインが始まるディレクトリ）のベース名。
-    fn launch_dir_name() -> String {
-        std::env::current_dir()
-            .unwrap()
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned()
+    /// テストを動かしているディレクトリ（新しいペインが始まるディレクトリ）で作った、
+    /// `index` 番目の workspace のラベル。ベース名が無い（`/` で動かした）ときは `Workspace N`。
+    fn launch_dir_label(index: usize) -> String {
+        let name = std::env::current_dir()
+            .ok()
+            .and_then(|dir| Some(dir.file_name()?.to_string_lossy().into_owned()));
+        match name {
+            Some(name) => format!("{}: {name}", index + 1),
+            None => format!("Workspace {}", index + 1),
+        }
     }
 
     #[gpui::test]
     fn workspaces_are_named_after_the_launch_directory(cx: &mut TestAppContext) {
         let (workspace, cx) = open_workspace(cx);
         cx.simulate_keystrokes("ctrl-b shift-c");
-        let name = launch_dir_name();
         assert_eq!(
             workspace.read_with(cx, |w, _| w.workspace_labels()),
-            vec![format!("1: {name}"), format!("2: {name}")]
+            vec![launch_dir_label(0), launch_dir_label(1)]
         );
     }
 
@@ -2887,7 +2889,7 @@ mod tests {
         let (workspace, cx) = open_workspace_with_agents(cx);
         assert_eq!(
             workspace.read_with(cx, |w, cx| w.status_location(cx)),
-            Some(format!("1: {} › 1: shell › pane 2/2", launch_dir_name()))
+            Some(format!("{} › 1: shell › pane 2/2", launch_dir_label(0)))
         );
         let line = bounds(cx, "status-line");
         let order = [

@@ -10,7 +10,7 @@ Kugutsu is an ADE (Agentic Development Environment) written in Rust with [gpui](
 
 It is a terminal workspace for running coding agents side by side:
 
-- **Workspaces, tabs and panes** — group terminals into workspaces, open multiple tabs, and split panes vertically or horizontally, all driven by tmux-style prefix keys. Each workspace is named after the directory it was created in (e.g. `1: kugutsu`).
+- **Workspaces, tabs and panes** — group terminals into workspaces, open multiple tabs, and split panes vertically or horizontally, all driven by tmux-style prefix keys. Workspaces are named after the directory kugutsu was launched from (e.g. `1: kugutsu`).
 - **Agent sidebar** — detects coding agents running in each terminal (Claude Code, Codex) and lists them under their workspace with their tab and pane. Each state has its own icon and color, so the agents that need you stand out:
   - `working` (spinner) — the agent is processing
   - `blocked` (alert, pulsing on a tinted row) — the agent is waiting for your answer (e.g. a permission prompt)

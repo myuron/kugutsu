@@ -19,10 +19,11 @@ use std::time::Duration;
 use mlua::Lua;
 
 use crate::agents::{AgentKind, AgentState};
+use crate::chat::ChatEvent;
 use crate::chat_view::ChatView;
 use crate::config::{
-    Config, Loaded, Runtime, ViewId, ViewKind, ViewRequest, ViewSpec, dispatch_process,
-    dispatch_view_close, fire_timer, run_command,
+    Config, Loaded, Runtime, ViewId, ViewKind, ViewRequest, ViewSpec, dispatch_chat_event,
+    dispatch_process, dispatch_view_close, fire_timer, run_command,
 };
 use crate::icons::{Icon, state_icon};
 use crate::panes::{Axis, Node, PaneId, Panes};
@@ -116,6 +117,13 @@ impl Pane {
         match &self.content {
             PaneContent::Terminal(view) => Some(view),
             PaneContent::Chat(_) => None,
+        }
+    }
+
+    fn chat(&self) -> Option<&Entity<ChatView>> {
+        match &self.content {
+            PaneContent::Chat(view) => Some(view),
+            PaneContent::Terminal(_) => None,
         }
     }
 
@@ -481,8 +489,11 @@ impl WorkspaceView {
                         self.close_pane(workspace_index, tab_index, pane_id, window, cx);
                     }
                 }
-                // チャットビューへの受け渡しは次のコミットで足す
-                ViewRequest::Chat { .. } => {}
+                ViewRequest::Chat { id, change } => {
+                    if let Some(view) = self.view_pane_mut(id).and_then(|pane| pane.chat()) {
+                        view.update(cx, |view, cx| view.apply_change(change, cx));
+                    }
+                }
             }
         }
     }
@@ -500,7 +511,8 @@ impl WorkspaceView {
             ViewKind::Chat => {
                 let config = &self.config;
                 let view = cx.new(|cx| ChatView::new(config, window, cx));
-                Ok(Pane::new(PaneContent::Chat(view), None))
+                let subscription = cx.subscribe_in(&view, window, Self::on_chat_event);
+                Ok(Pane::new(PaneContent::Chat(view), Some(subscription)))
             }
             ViewKind::Terminal { program, cwd } => {
                 let options = SpawnOptions {
@@ -664,6 +676,29 @@ impl WorkspaceView {
                 eprintln!("failed to start terminal: {err}");
                 None
             }
+        }
+    }
+
+    /// チャットビューでの操作を、そのビューを開いた Lua のコールバックに渡す。reload で
+    /// 切り離したビュー（`owner` が `None`）の操作は捨てる（新しい Lua state の同じ番号の
+    /// ビューに届かないように）。
+    fn on_chat_event(
+        &mut self,
+        view: &Entity<ChatView>,
+        event: &ChatEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = self
+            .workspaces
+            .iter()
+            .flat_map(|workspace| workspace.tabs.iter())
+            .flat_map(|tab| tab.panes.iter())
+            .find(|(_, pane)| pane.chat() == Some(view))
+            .and_then(|(_, pane)| pane.owner);
+        if let Some(id) = owner {
+            let event = event.clone();
+            self.run_lua(|lua| dispatch_chat_event(lua, id, event), window, cx);
         }
     }
 
@@ -838,6 +873,9 @@ impl WorkspaceView {
                     // 古い Lua state で開いたビューは開いたまま切り離す（新しいハンドルは届かず、
                     // `on_close` も呼ばない）
                     pane.owner = None;
+                    if let Some(view) = pane.chat() {
+                        view.update(cx, |view, cx| view.detach(cx));
+                    }
                 }
             }
         }
@@ -5045,6 +5083,115 @@ mod tests {
             cx.simulate_keystrokes("ctrl-b k");
             cx.cx.run_until_parked();
             assert!(cx.cx.windows().is_empty());
+        }
+
+        /// Lua のグローバル変数の文字列。
+        fn lua_text(
+            workspace: &Entity<WorkspaceView>,
+            cx: &mut VisualTestContext,
+            name: &str,
+        ) -> String {
+            workspace.read_with(cx, |workspace, _| {
+                let mut value = String::new();
+                let runtime = workspace.lua.as_ref().expect("runtime");
+                runtime
+                    .call(|lua| {
+                        value = lua.globals().get(name)?;
+                        Ok(())
+                    })
+                    .unwrap();
+                value
+            })
+        }
+
+        #[gpui::test]
+        fn chat_views_show_content_and_report_actions(cx: &mut TestAppContext) {
+            let (workspace, cx) = open_workspace_with_init_lua(
+                cx,
+                r#"log = ""
+                v = kugutsu.view.open({
+                  kind = "chat",
+                  on_submit = function(text)
+                    log = log .. "submit:" .. text .. ";"
+                    v:append({ type = "user", text = text })
+                  end,
+                  on_interrupt = function() log = log .. "interrupt;" end,
+                })
+                v:append({ type = "assistant", text = "hello" })"#,
+            );
+            assert!(is_rendered(cx, "chat-item-0-assistant"));
+            cx.simulate_keystrokes("h i enter");
+            cx.run_until_parked();
+            assert_eq!(lua_text(&workspace, cx, "log"), "submit:hi;");
+            // コールバックの中で足した項目も出る
+            assert!(is_rendered(cx, "chat-item-1-user"));
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert_eq!(lua_text(&workspace, cx, "log"), "submit:hi;interrupt;");
+        }
+
+        #[gpui::test]
+        fn asks_are_answered_from_the_keyboard(cx: &mut TestAppContext) {
+            let (workspace, cx) = open_workspace_with_init_lua(
+                cx,
+                r#"log = ""
+                v = kugutsu.view.open({ kind = "chat" })
+                v:ask({ title = "Run?", options = { { label = "Allow" }, { label = "Deny" } } },
+                  function(option) log = log .. option .. ";" end)"#,
+            );
+            assert!(is_rendered(cx, "chat-ask-0"));
+            // prefix は答えを待つ間も効く
+            cx.simulate_keystrokes("ctrl-b c");
+            assert_eq!(active_tab_count(&workspace, cx), 3);
+            cx.simulate_keystrokes("ctrl-b 2 2");
+            cx.run_until_parked();
+            assert_eq!(lua_text(&workspace, cx, "log"), "2;");
+            assert!(!is_rendered(cx, "chat-ask-0"));
+        }
+
+        #[gpui::test]
+        fn chat_callback_errors_are_shown(cx: &mut TestAppContext) {
+            let (_workspace, cx) = open_workspace_with_init_lua(
+                cx,
+                r#"kugutsu.view.open({ kind = "chat", on_submit = function() error("boom") end })"#,
+            );
+            assert!(!is_rendered(cx, "config-error"));
+            cx.simulate_keystrokes("x enter");
+            cx.run_until_parked();
+            assert!(is_rendered(cx, "config-error"));
+        }
+
+        #[gpui::test]
+        fn reload_detaches_chat_views(cx: &mut TestAppContext) {
+            // 起動時も reload 後も、init.lua が最初に開くビューと ask の id は 0
+            let (workspace, cx, _source) = open_reloadable_workspace(
+                cx,
+                r#"log = ""
+                v = kugutsu.view.open({ kind = "chat", title = "boot",
+                  on_submit = function(text) log = log .. "submit:" .. text .. ";" end })
+                v:ask({ title = "Run?", options = { { label = "Allow" } } },
+                  function(option) log = log .. "ask:" .. option .. ";" end)
+                v:set_working({ label = "Bash" })"#,
+            );
+            cx.simulate_keystrokes("ctrl-b r");
+            cx.run_until_parked();
+            assert_eq!(
+                tab_labels(&workspace, cx),
+                ["1: shell", "2: boot", "3: boot"]
+            );
+            // 切り離したビューは ask と working を消し、入力を受け付けない
+            cx.simulate_keystrokes("ctrl-b 2");
+            cx.run_until_parked();
+            assert!(!is_rendered(cx, "chat-ask-0"));
+            assert!(!is_rendered(cx, "chat-working"));
+            assert!(is_rendered(cx, "chat-composer-detached"));
+            cx.simulate_keystrokes("1 x enter");
+            cx.run_until_parked();
+            // 新しい Lua state の同じ id のビューには届かない
+            assert_eq!(lua_text(&workspace, cx, "log"), "");
+            cx.simulate_keystrokes("ctrl-b 3 1");
+            cx.run_until_parked();
+            assert_eq!(lua_text(&workspace, cx, "log"), "ask:1;");
         }
     }
 }

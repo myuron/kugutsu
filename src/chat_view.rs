@@ -492,7 +492,7 @@ impl ChatView {
                 .font_weight(FontWeight::BOLD)
                 .child(text.spans(spans, window))
                 .into_any_element(),
-            Block::CodeBlock { text: code, .. } => {
+            Block::Code { text: code, .. } => {
                 code_blocks += 1;
                 tagged(
                     text.code_block(code),

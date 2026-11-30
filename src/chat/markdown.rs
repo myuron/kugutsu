@@ -14,7 +14,7 @@ pub enum Block {
         level: u8,
         spans: Vec<Span>,
     },
-    CodeBlock {
+    Code {
         language: Option<String>,
         text: String,
     },
@@ -150,7 +150,7 @@ impl Parser {
             TagEnd::CodeBlock => {
                 if let Some((language, text)) = self.code_block.take() {
                     let text = text.trim_end_matches('\n').to_string();
-                    self.blocks.push(Block::CodeBlock { language, text });
+                    self.blocks.push(Block::Code { language, text });
                 }
             }
             TagEnd::BlockQuote(_) => {
@@ -301,11 +301,11 @@ mod tests {
         assert_eq!(
             parse("```rust\nfn main() {}\n```\n\n    indented\n"),
             [
-                Block::CodeBlock {
+                Block::Code {
                     language: Some("rust".into()),
                     text: "fn main() {}".into(),
                 },
-                Block::CodeBlock {
+                Block::Code {
                     language: None,
                     text: "indented".into(),
                 },

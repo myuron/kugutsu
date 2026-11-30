@@ -31,19 +31,6 @@ impl<'a> Fields<'a> {
         }
     }
 
-    /// Lua の整数（`2.0` のような浮動小数点数は受け付けない）。無ければ `None`。
-    pub(super) fn optional_integer(&self, name: &str) -> Result<Option<i64>, String> {
-        match self.get(name)? {
-            Value::Nil => Ok(None),
-            Value::Integer(i) => Ok(Some(i)),
-            other => Err(format!(
-                "{}.{name}: expected an integer, got {}",
-                self.path,
-                value_text(&other)
-            )),
-        }
-    }
-
     pub(super) fn optional_bool(&self, name: &str) -> Result<Option<bool>, String> {
         match self.get(name)? {
             Value::Nil => Ok(None),
@@ -210,22 +197,6 @@ mod tests {
         assert_eq!(
             fields.optional_number("c").unwrap_err(),
             "t.c: expected number, got string"
-        );
-    }
-
-    #[test]
-    fn optional_integers_accept_only_lua_integers() {
-        let (_lua, value) = table(r#"return { a = 3, b = 2.0, c = "x" }"#);
-        let fields = Fields::of(&value, "t").unwrap();
-        assert_eq!(fields.optional_integer("a").unwrap(), Some(3));
-        assert_eq!(fields.optional_integer("z").unwrap(), None);
-        assert_eq!(
-            fields.optional_integer("b").unwrap_err(),
-            "t.b: expected an integer, got 2.0"
-        );
-        assert_eq!(
-            fields.optional_integer("c").unwrap_err(),
-            "t.c: expected an integer, got string"
         );
     }
 

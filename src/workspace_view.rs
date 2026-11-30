@@ -5271,8 +5271,8 @@ mod tests {
                 cx.simulate_keystrokes("ctrl-b o ctrl-b w ctrl-b v ctrl-b i");
                 let (label, state, location) = agents(&workspace, cx).remove(0);
                 assert_eq!((label.as_str(), state), ("Claude Code", AgentState::Done));
-                // 分割しても、ビューのペインの番号のまま
-                assert!(location.ends_with(" · pane 1"), "{location}");
+                // 分割しても、ビューのペインの名前と番号のまま
+                assert_eq!(location, "2: X · pane 1");
             }
 
             #[gpui::test]

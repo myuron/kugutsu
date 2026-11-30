@@ -6,8 +6,8 @@ use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, BoxShadow, Context, ElementId, Entity, FocusHandle,
     Focusable, FontWeight, KeyDownEvent, MouseButton, Render, Rgba, ScrollHandle, SharedString,
-    Stateful, Subscription, Svg, Task, Transformation, Window, div, percentage, point, prelude::*,
-    pulsating_between, px, rgb, rgba, svg,
+    Stateful, Subscription, Svg, Task, Window, div, point, prelude::*, pulsating_between, px, rgb,
+    rgba, svg,
 };
 
 use std::collections::HashMap;
@@ -34,6 +34,7 @@ use crate::terminal::size::GridSize;
 use crate::terminal::{SpawnOptions, Terminal};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme::{Theme, UiColors};
+use crate::ui::{spinning, with_alpha};
 
 /// 起動直後の仮サイズ。最初の描画で表示領域に合わせてリサイズされる。
 pub const INITIAL_SIZE: GridSize = GridSize {
@@ -54,8 +55,7 @@ const TAB_BAR_HEIGHT: f32 = 34.0;
 pub(crate) const TEXT_SM: f32 = 11.0;
 const TEXT_MD: f32 = 12.0;
 pub(crate) const TEXT_LG: f32 = 13.0;
-/// working のアイコンが 1 回転する時間と、blocked のアイコンが点滅する周期。
-const SPINNER_PERIOD: Duration = Duration::from_millis(1200);
+/// blocked のアイコンが点滅する周期（working のスピナーは [`spinning`]）。
 const PULSE_PERIOD: Duration = Duration::from_millis(1600);
 /// workspace ライン・タブバーの左右の余白と、項目の間隔・角丸。
 const BAR_PADDING: f32 = 8.0;
@@ -2118,11 +2118,7 @@ fn icon(icon: Icon, size: f32) -> Svg {
 fn state_icon_element(state: AgentState, color: u32, id: impl Into<ElementId>) -> AnyElement {
     let element = icon(state_icon(state), 14.0).text_color(rgb(color));
     match state {
-        AgentState::Working => element
-            .with_animation(id, Animation::new(SPINNER_PERIOD).repeat(), |svg, delta| {
-                svg.with_transformation(Transformation::rotate(percentage(delta)))
-            })
-            .into_any_element(),
+        AgentState::Working => spinning(element, id).into_any_element(),
         AgentState::Blocked => element
             .with_animation(
                 id,
@@ -2133,14 +2129,6 @@ fn state_icon_element(state: AgentState, color: u32, id: impl Into<ElementId>) -
             )
             .into_any_element(),
         AgentState::Done | AgentState::Idle => element.into_any_element(),
-    }
-}
-
-/// 色 `color` に不透明度 `alpha` を付ける。
-fn with_alpha(color: u32, alpha: f32) -> Rgba {
-    Rgba {
-        a: alpha,
-        ..rgb(color)
     }
 }
 

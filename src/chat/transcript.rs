@@ -24,7 +24,8 @@ pub struct Entry {
 /// 項目の中身から作っておく、描くためのもの。中身が変わったときだけ作り直す。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Rendered {
-    None,
+    /// 中身をそのまま描く（user・tool・todo）。
+    Plain,
     Markdown(Vec<Block>),
     Diff(Diff),
 }
@@ -36,20 +37,32 @@ pub struct ListSplice {
     pub count: usize,
 }
 
-/// 表示中の作業中の表示と、経過時間の起点。
-#[derive(Debug, Clone, PartialEq)]
-struct WorkingState {
-    working: Working,
-    /// 経過時間 = `now - since + offset`。引き算で起点を作らないので、どんな値でも panic しない。
+/// 作業中の表示の経過時間を数える時計。経過時間 = `now - since + offset`。
+/// 引き算で起点を作らないので、`offset` がどんなに大きくても panic しない。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Clock {
     since: Instant,
     offset: Duration,
+}
+
+impl Clock {
+    /// `now` の時点で `offset` を指す時計。
+    pub fn new(now: Instant, offset: Duration) -> Self {
+        Self { since: now, offset }
+    }
+
+    pub fn elapsed(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.since)
+            .saturating_add(self.offset)
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Transcript {
     entries: Vec<Entry>,
     header: Option<Header>,
-    working: Option<WorkingState>,
+    /// 作業中の表示と、その経過時間の時計。
+    working: Option<(Working, Clock)>,
     asks: VecDeque<(AskId, Ask)>,
 }
 
@@ -94,14 +107,13 @@ impl Transcript {
                 None
             }
             ChatChange::Working(working) => {
-                self.working = working.map(|working| match self.working.take() {
-                    // 表示中なら、数え直すよう頼まれない限り起点を保つ
-                    Some(shown) if working.elapsed.is_none() => WorkingState { working, ..shown },
-                    _ => WorkingState {
-                        offset: working.elapsed.unwrap_or_default(),
-                        since: now,
-                        working,
-                    },
+                self.working = working.map(|working| {
+                    let clock = match (self.working.take(), working.elapsed) {
+                        // 表示中なら、数え直すよう頼まれない限り時計を保つ
+                        (Some((_, clock)), None) => clock,
+                        (_, elapsed) => Clock::new(now, elapsed.unwrap_or_default()),
+                    };
+                    (working, clock)
                 });
                 None
             }
@@ -124,16 +136,17 @@ impl Transcript {
         self.header.as_ref()
     }
 
-    pub fn working(&self) -> Option<&Working> {
-        self.working.as_ref().map(|state| &state.working)
+    /// 作業中の表示と、その経過時間の時計。
+    pub fn working(&self) -> Option<(&Working, Clock)> {
+        self.working
+            .as_ref()
+            .map(|(working, clock)| (working, *clock))
     }
 
     /// 作業中の表示の経過時間。表示していなければ `None`。
+    #[cfg(test)]
     pub fn elapsed(&self, now: Instant) -> Option<Duration> {
-        self.working.as_ref().map(|state| {
-            now.saturating_duration_since(state.since)
-                .saturating_add(state.offset)
-        })
+        self.working().map(|(_, clock)| clock.elapsed(now))
     }
 
     /// 表示する許可のリクエスト（待ち行列の先頭）。
@@ -171,7 +184,7 @@ fn render(item: &ChatItem) -> Rendered {
     match item {
         ChatItem::Assistant(text) => Rendered::Markdown(markdown::parse(text)),
         ChatItem::Diff(item) => Rendered::Diff(diff::diff(&item.old, &item.new, item.line)),
-        _ => Rendered::None,
+        _ => Rendered::Plain,
     }
 }
 
@@ -315,7 +328,7 @@ mod tests {
             Rendered::Diff(diff::diff("a\n", "b\n", 5))
         );
         append(&mut transcript, 2, tool(None));
-        assert_eq!(transcript.entries()[2].rendered, Rendered::None);
+        assert_eq!(transcript.entries()[2].rendered, Rendered::Plain);
     }
 
     #[test]
@@ -430,12 +443,18 @@ mod tests {
         let start = Instant::now();
         assert_eq!(transcript.elapsed(start), None);
         transcript.apply(working("Bash", None), start);
-        assert_eq!(transcript.working().map(|w| w.label.as_str()), Some("Bash"));
+        assert_eq!(
+            transcript.working().map(|(w, _)| w.label.as_str()),
+            Some("Bash")
+        );
         let later = start + Duration::from_secs(5);
         assert_eq!(transcript.elapsed(later), Some(Duration::from_secs(5)));
         // 表示中に変えても数え続ける
         transcript.apply(working("Read", None), later);
-        assert_eq!(transcript.working().map(|w| w.label.as_str()), Some("Read"));
+        assert_eq!(
+            transcript.working().map(|(w, _)| w.label.as_str()),
+            Some("Read")
+        );
         assert_eq!(
             transcript.elapsed(later + Duration::from_secs(1)),
             Some(Duration::from_secs(6))
@@ -447,7 +466,7 @@ mod tests {
             Some(Duration::from_secs(101))
         );
         transcript.apply(ChatChange::Working(None), later);
-        assert_eq!(transcript.working(), None);
+        assert!(transcript.working().is_none());
         assert_eq!(transcript.elapsed(later), None);
         // 消した後に出し直すと 0 から
         transcript.apply(working("Bash", None), later);
@@ -477,7 +496,7 @@ mod tests {
         transcript.apply(working("x", None), now);
         transcript.detach();
         assert_eq!(transcript.front_ask(), None);
-        assert_eq!(transcript.working(), None);
+        assert!(transcript.working().is_none());
         assert_eq!(ids(&transcript), [0]);
     }
 

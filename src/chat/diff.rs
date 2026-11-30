@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use similar::{ChangeTag, TextDiff};
 
+use super::MAX_LINES;
+
 /// 差分を計算する時間の上限。超えたら粗い差分になる（巨大なファイルで UI を止めない）。
 const TIMEOUT: Duration = Duration::from_millis(100);
 /// 変更の前後に残す行の数。
 const CONTEXT: usize = 3;
-/// カードに出す行の数の上限。超えた分は数だけ出す。
-pub const MAX_LINES: usize = 200;
 
 /// 差分の行と、追加・削除の件数。
 #[derive(Debug, Clone, Default, PartialEq)]

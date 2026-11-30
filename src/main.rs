@@ -15,6 +15,7 @@ mod terminal_view;
 #[cfg(test)]
 mod test_support;
 mod theme;
+mod ui;
 mod workspace_view;
 
 use std::rc::Rc;

@@ -4,40 +4,33 @@
 //! 中身は [`Transcript`] が持ち、描画はそれを読むだけで Lua は呼ばない。ユーザーの操作は
 //! [`ChatEvent`] として emit し、ワークスペースが Lua のコールバックに渡す。
 
-use std::time::{Duration, Instant};
-
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, FontStyle, FontWeight, KeyDownEvent, ListAlignment, ListState, Render, Rgba,
-    SharedString, StyledText, Task, TextRun, Transformation, Window, div, font, list, percentage,
-    prelude::*, px, relative, rgb, svg,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, ListAlignment, ListState, Render, SharedString, Window, div, list, prelude::*,
+    px, relative, rgb, svg,
 };
 
-use crate::chat::diff::{Diff, DiffLine, MAX_LINES};
-use crate::chat::markdown::{Block, Marker, Span};
-use crate::chat::transcript::{Entry, ListSplice, Rendered, Transcript, todo_progress};
-use crate::chat::{
-    Ask, ChatChange, ChatEvent, ChatItem, Header, ItemId, TodoStatus, ToolStatus, Working,
-};
+use crate::chat::transcript::{ListSplice, Transcript};
+use crate::chat::{Ask, AskId, ChatChange, ChatEvent, Header, ItemId};
 use crate::config::Config;
 use crate::font::resolve_family;
 use crate::icons::Icon;
 use crate::theme::UiColors;
+use crate::ui::{tagged, with_alpha};
+use working::WorkingIndicator;
+
+mod items;
+mod working;
 
 /// 等幅のフォントが見つからないときの名前（ターミナルと同じ）。
 const FALLBACK_MONO: &str = "monospace";
-/// transcript の左右の余白と、項目の間隔。
+/// transcript などの左右の余白。
 const TRANSCRIPT_PADDING: f32 = 20.0;
-const ITEM_GAP: f32 = 14.0;
 const CARD_RADIUS: f32 = 8.0;
 /// 補足の文字を本文より小さくする割合。
 const SMALL: f32 = 0.85;
-/// 作業中の表示を描き直す間隔（経過時間を進める）。
-const TICK: Duration = Duration::from_secs(1);
-/// スピナーが 1 回転する時間（サイドバーの working と同じ）。
-const SPINNER_PERIOD: Duration = Duration::from_millis(1200);
-/// 許可のリクエストのカードと diff の行に敷く色の濃さ。
-const TINT: f32 = 0.08;
+/// 許可のリクエストのカードに敷く色の濃さ。
+const ASK_TINT: f32 = 0.08;
 
 pub struct ChatView {
     focus_handle: FocusHandle,
@@ -97,10 +90,7 @@ impl ChatView {
         }
         if let Some(working) = &self.working {
             let colors = self.colors.clone();
-            working.update(cx, |working, cx| {
-                working.colors = colors;
-                cx.notify();
-            });
+            working.update(cx, |working, cx| working.set_colors(colors, cx));
         }
         cx.notify();
     }
@@ -110,13 +100,13 @@ impl ChatView {
         let now = cx.background_executor().now();
         let shown_ask = self.transcript.front_ask().map(|(id, _)| id);
         if let Some(splice) = self.transcript.apply(change, now) {
-            self.splice(splice);
+            self.apply_splice(splice);
         }
         // 表示中のリクエストが取り消されたら、書きかけのメッセージを捨てる
         if self.transcript.front_ask().map(|(id, _)| id) != shown_ask {
             self.leave_message();
         }
-        self.sync_working(now, cx);
+        self.sync_working(cx);
         cx.notify();
     }
 
@@ -148,7 +138,7 @@ impl ChatView {
     }
 
     /// transcript の list の `splice` の範囲を作り直す。
-    fn splice(&mut self, splice: ListSplice) {
+    fn apply_splice(&mut self, splice: ListSplice) {
         // splice は先頭の項目を作り直すと項目の中の位置を 0 に戻すので、読み返し中なら元に戻す。
         // 一番下で追従しているときに scroll_to を呼ぶと追従が止まるが、そのときの `item_ix` は
         // 項目の数と等しく、作り直す範囲には入らない（上へスクロールしているときだけ戻す）。
@@ -161,25 +151,17 @@ impl ChatView {
     }
 
     /// 作業中の表示の entity を、transcript の作業中の表示に合わせる。
-    fn sync_working(&mut self, now: Instant, cx: &mut Context<Self>) {
-        let (Some(working), Some(elapsed)) = (
-            self.transcript.working().cloned(),
-            self.transcript.elapsed(now),
-        ) else {
+    fn sync_working(&mut self, cx: &mut Context<Self>) {
+        let Some((working, clock)) = self.transcript.working() else {
             self.working = None;
             return;
         };
-        let colors = self.colors.clone();
+        let working = working.clone();
         match &self.working {
-            Some(entity) => entity.update(cx, |indicator, cx| {
-                indicator.working = working;
-                indicator.elapsed = elapsed;
-                indicator.at = now;
-                cx.notify();
-            }),
+            Some(entity) => entity.update(cx, |indicator, cx| indicator.set(working, clock, cx)),
             None => {
-                self.working =
-                    Some(cx.new(|cx| WorkingIndicator::new(working, elapsed, now, colors, cx)))
+                let colors = self.colors.clone();
+                self.working = Some(cx.new(|cx| WorkingIndicator::new(working, clock, colors, cx)));
             }
         }
     }
@@ -193,7 +175,7 @@ impl ChatView {
             .iter()
             .position(|entry| entry.id == item);
         if let Some(splice) = index.and_then(|index| self.transcript.toggle(index)) {
-            self.splice(splice);
+            self.apply_splice(splice);
             cx.notify();
         }
     }
@@ -302,15 +284,6 @@ impl ChatView {
             },
         }
         cx.notify();
-    }
-
-    /// 文字の見た目。
-    fn text(&self, size: f32) -> Text {
-        Text {
-            mono: self.mono.clone(),
-            size,
-            colors: self.colors.clone(),
-        }
     }
 
     fn render_header(&self, header: &Header, cx: &mut Context<Self>) -> AnyElement {
@@ -426,367 +399,7 @@ impl ChatView {
             })
             .collect()
     }
-
-    /// transcript の `index` 番目の項目。
-    fn render_entry(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(entry) = self.transcript.entries().get(index).cloned() else {
-            return div().into_any_element();
-        };
-        let prefix = format!("chat-item-{}", entry.id);
-        let body = match &entry.item {
-            ChatItem::User(message) => {
-                self.render_user(&message.text, &message.attachments, &prefix)
-            }
-            ChatItem::Assistant(_) => self.render_assistant(&entry, &prefix, window),
-            ChatItem::Tool(_) => self.render_tool(&entry, &prefix, cx),
-            ChatItem::Diff(_) => self.render_diff(&entry, &prefix, cx),
-            ChatItem::Todo(items) => self.render_todo(items, &prefix),
-        };
-        div()
-            .w_full()
-            .px(px(TRANSCRIPT_PADDING))
-            .pb(px(ITEM_GAP))
-            .child(body)
-            .into_any_element()
-    }
-
-    fn render_user(&self, text: &str, attachments: &[String], prefix: &str) -> AnyElement {
-        let ui = &self.colors;
-        let chips = attachments.iter().enumerate().map(|(index, name)| {
-            tagged(
-                div()
-                    .px(px(6.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(ui.raised_background))
-                    .font_family(self.mono.clone())
-                    .text_size(px(self.font_size * SMALL))
-                    .text_color(rgb(ui.inactive_foreground))
-                    .child(name.clone()),
-                format!("{prefix}-chip-{}:{name}", index + 1),
-            )
-        });
-        div()
-            .flex()
-            .justify_end()
-            .child(tagged(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .max_w(relative(0.8))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(rgb(ui.strong_border))
-                    .bg(rgb(ui.overlay_background))
-                    .child(text.to_string())
-                    .when(!attachments.is_empty(), |bubble| {
-                        bubble.child(div().flex().flex_wrap().gap(px(6.0)).children(chips))
-                    }),
-                format!("{prefix}-user"),
-            ))
-            .into_any_element()
-    }
-
-    fn render_assistant(&self, entry: &Entry, prefix: &str, window: &mut Window) -> AnyElement {
-        let Rendered::Markdown(blocks) = &entry.rendered else {
-            return div().into_any_element();
-        };
-        let text = self.text(self.font_size);
-        let mut code_blocks = 0;
-        let children = blocks.iter().map(|block| match block {
-            Block::Paragraph(spans) => text.spans(spans, window).into_any_element(),
-            Block::Heading { spans, .. } => div()
-                .font_weight(FontWeight::BOLD)
-                .child(text.spans(spans, window))
-                .into_any_element(),
-            Block::Code { text: code, .. } => {
-                code_blocks += 1;
-                tagged(
-                    text.code_block(code),
-                    format!("{prefix}-code-{code_blocks}"),
-                )
-                .into_any_element()
-            }
-            Block::ListItem {
-                depth,
-                marker,
-                spans,
-            } => {
-                let marker = match marker {
-                    Marker::Bullet => "•".to_string(),
-                    Marker::Number(number) => format!("{number}."),
-                };
-                div()
-                    .flex()
-                    .gap(px(8.0))
-                    .pl(px(*depth as f32 * 16.0))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(self.colors.inactive_foreground))
-                            .child(marker),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(text.spans(spans, window)),
-                    )
-                    .into_any_element()
-            }
-            Block::Quote(spans) => div()
-                .pl(px(12.0))
-                .text_color(rgb(self.colors.inactive_foreground))
-                .child(text.spans(spans, window))
-                .into_any_element(),
-            Block::Rule => div()
-                .h(px(1.0))
-                .bg(rgb(self.colors.bar_border))
-                .into_any_element(),
-        });
-        tagged(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .line_height(relative(1.6))
-                .children(children.collect::<Vec<_>>()),
-            format!("{prefix}-assistant"),
-        )
-        .into_any_element()
-    }
-
-    fn render_tool(&self, entry: &Entry, prefix: &str, cx: &mut Context<Self>) -> AnyElement {
-        let ChatItem::Tool(tool) = &entry.item else {
-            return div().into_any_element();
-        };
-        let ui = &self.colors;
-        let status = match tool.status {
-            ToolStatus::Running => ui.agent_working,
-            ToolStatus::Done => ui.agent_done,
-            ToolStatus::Error => ui.error,
-        };
-        let small = px(self.font_size * SMALL);
-        let item = entry.id;
-        let row = tagged(
-            div()
-                .id(SharedString::from(format!("{prefix}-tool")))
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .text_size(small)
-                .when(tool.output.is_some(), |row| row.cursor_pointer())
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle(item, cx)))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(6.0))
-                        .rounded(px(3.0))
-                        .bg(rgb(status)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(tool.name.clone()),
-                )
-                .children(tool.summary.clone().map(|summary| {
-                    div()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .font_family(self.mono.clone())
-                        .text_color(rgb(ui.inactive_foreground))
-                        .child(summary)
-                }))
-                .child(div().flex_1())
-                .children(self.render_links(Some(entry.id), &tool.links, prefix, cx)),
-            format!("{prefix}-tool"),
-        );
-        let output = tool
-            .output
-            .as_ref()
-            .filter(|_| entry.expanded)
-            .map(|output| {
-                let lines: Vec<&str> = output.lines().collect();
-                let hidden = lines.len().saturating_sub(MAX_LINES);
-                let shown = &lines[..lines.len().min(MAX_LINES)];
-                tagged(
-                    self.text(self.font_size * SMALL)
-                        .code_block(&shown.join("\n"))
-                        .children((hidden > 0).then(|| more_lines(hidden, prefix, ui))),
-                    format!("{prefix}-output:{}", shown.len()),
-                )
-            });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(row)
-            .children(output)
-            .into_any_element()
-    }
-
-    fn render_diff(&self, entry: &Entry, prefix: &str, cx: &mut Context<Self>) -> AnyElement {
-        let (ChatItem::Diff(item), Rendered::Diff(diff)) = (&entry.item, &entry.rendered) else {
-            return div().into_any_element();
-        };
-        let ui = &self.colors;
-        let small = px(self.font_size * SMALL);
-        let Diff {
-            lines,
-            added,
-            removed,
-            hidden,
-        } = diff;
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(12.0))
-            .py(px(8.0))
-            .border_b_1()
-            .border_color(rgb(ui.bar_border))
-            .text_size(small)
-            .child(
-                div()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .font_family(self.mono.clone())
-                    .child(item.path.clone()),
-            )
-            .child(tagged(
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_color(rgb(ui.diff_added))
-                            .child(format!("+{added}")),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(ui.diff_removed))
-                            .child(format!("−{removed}")),
-                    ),
-                format!("{prefix}-counts:+{added}-{removed}"),
-            ))
-            .child(div().flex_1())
-            .children(self.render_links(Some(entry.id), &item.links, prefix, cx));
-        let rows = lines.iter().map(|line| {
-            let (number, sign, text, tint) = match line {
-                DiffLine::Context { number, text } => (Some(*number), " ", text.as_str(), None),
-                DiffLine::Added { number, text } => {
-                    (Some(*number), "+", text.as_str(), Some(ui.diff_added))
-                }
-                DiffLine::Removed { number, text } => {
-                    (Some(*number), "-", text.as_str(), Some(ui.diff_removed))
-                }
-                DiffLine::Gap => (None, " ", "⋯", None),
-            };
-            div()
-                .flex()
-                .gap(px(10.0))
-                .px(px(12.0))
-                .when_some(tint, |row, tint| row.bg(with_alpha(tint, TINT * 1.5)))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(40.0))
-                        .text_color(rgb(ui.inactive_foreground))
-                        .child(number.map(|number| number.to_string()).unwrap_or_default()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(tint.unwrap_or(ui.inactive_foreground)))
-                        .child(sign),
-                )
-                .child(div().min_w(px(0.0)).child(text.to_string()))
-        });
-        tagged(
-            div()
-                .flex()
-                .flex_col()
-                .rounded(px(CARD_RADIUS))
-                .border_1()
-                .border_color(rgb(ui.strong_border))
-                .overflow_hidden()
-                .child(header)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .py(px(6.0))
-                        .font_family(self.mono.clone())
-                        .text_size(small)
-                        .children(rows)
-                        .children((*hidden > 0).then(|| more_lines(*hidden, prefix, ui))),
-                ),
-            format!("{prefix}-diff"),
-        )
-        .into_any_element()
-    }
-
-    fn render_todo(&self, items: &[crate::chat::TodoItem], prefix: &str) -> AnyElement {
-        let ui = &self.colors;
-        let (done, total) = todo_progress(items);
-        let rows = items.iter().enumerate().map(|(index, item)| {
-            let (icon_name, color, name) = match item.status {
-                TodoStatus::Done => (Icon::Check, ui.agent_done, "done"),
-                TodoStatus::InProgress => (Icon::Spinner, ui.agent_working, "in_progress"),
-                TodoStatus::Pending => (Icon::Circle, ui.inactive_foreground, "pending"),
-            };
-            tagged(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        svg()
-                            .path(icon_name.path())
-                            .flex_none()
-                            .size(px(13.0))
-                            .text_color(rgb(color)),
-                    )
-                    .child(
-                        div()
-                            .when(item.status == TodoStatus::Done, |text| {
-                                text.text_color(rgb(ui.inactive_foreground)).line_through()
-                            })
-                            .child(item.text.clone()),
-                    ),
-                format!("{prefix}-todo-{}:{name}", index + 1),
-            )
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .px(px(14.0))
-            .py(px(10.0))
-            .rounded(px(CARD_RADIUS))
-            .border_1()
-            .border_color(rgb(ui.strong_border))
-            .child(tagged(
-                div()
-                    .text_size(px(self.font_size * SMALL))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(ui.inactive_foreground))
-                    .child(format!("TODO · {done} / {total}")),
-                format!("{prefix}-todo:{done}/{total}"),
-            ))
-            .children(rows)
-            .into_any_element()
-    }
-
-    fn render_ask(&self, ask_id: u64, ask: &Ask, cx: &mut Context<Self>) -> AnyElement {
+    fn render_ask(&self, ask_id: AskId, ask: &Ask, cx: &mut Context<Self>) -> AnyElement {
         let ui = &self.colors;
         let tint = self.colors.agent_blocked;
         let prefix = format!("chat-ask-{ask_id}");
@@ -831,7 +444,7 @@ impl ChatView {
                 .rounded(px(10.0))
                 .border_1()
                 .border_color(rgb(tint))
-                .bg(with_alpha(tint, TINT))
+                .bg(with_alpha(tint, ASK_TINT))
                 .child(
                     div()
                         .flex()
@@ -860,7 +473,7 @@ impl ChatView {
                 .children(
                     ask.input
                         .as_ref()
-                        .map(|input| self.text(self.font_size * SMALL).code_block(input)),
+                        .map(|input| self.prose().code_block(input, self.font_size * SMALL)),
                 )
                 .children(ask.description.clone().map(|description| {
                     div()
@@ -938,181 +551,6 @@ fn mono_family(config: &Config, window: &Window) -> SharedString {
     .into()
 }
 
-/// 経過時間の表示（`12s`、`1m 05s`、`1h 02m`）。
-fn format_elapsed(elapsed: Duration) -> String {
-    let seconds = elapsed.as_secs();
-    match seconds {
-        0..60 => format!("{seconds}s"),
-        60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
-        _ => format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60),
-    }
-}
-
-/// 上限を超えて出さなかった行の数。
-fn more_lines(hidden: usize, prefix: &str, ui: &UiColors) -> impl IntoElement {
-    tagged(
-        div()
-            .px(px(12.0))
-            .text_color(rgb(ui.inactive_foreground))
-            .child(format!("… {hidden} more lines")),
-        format!("{prefix}-more:{hidden}"),
-    )
-}
-
-/// デバッグ用のセレクタ（テストで描かれたかを確かめる）を付ける。
-fn tagged<E: InteractiveElement>(element: E, selector: String) -> E {
-    element.debug_selector(move || selector)
-}
-
-/// 色 `color` に不透明度 `alpha` を付ける。
-fn with_alpha(color: u32, alpha: f32) -> Rgba {
-    Rgba {
-        a: alpha,
-        ..rgb(color)
-    }
-}
-
-/// 本文の文字を描く道具。
-struct Text {
-    mono: SharedString,
-    size: f32,
-    colors: UiColors,
-}
-
-impl Text {
-    /// 見た目の違う文字の並び（inline code・強調）を 1 つの段落として描く。
-    fn spans(&self, spans: &[Span], window: &Window) -> StyledText {
-        let base = window.text_style();
-        let mut text = String::new();
-        let mut runs = Vec::with_capacity(spans.len());
-        for span in spans {
-            text.push_str(&span.text);
-            let mut run: TextRun = base.to_run(span.text.len());
-            if span.code {
-                run.font = font(self.mono.clone());
-                run.background_color = Some(with_alpha(self.colors.overlay_background, 1.0).into());
-            }
-            if span.strong {
-                run.font.weight = FontWeight::BOLD;
-            }
-            if span.emphasis {
-                run.font.style = FontStyle::Italic;
-            }
-            runs.push(run);
-        }
-        StyledText::new(text).with_runs(runs)
-    }
-
-    /// 等幅の文字の箱（コードブロック・tool の output・リクエストの入力）。
-    fn code_block(&self, code: &str) -> gpui::Div {
-        div()
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(rgb(self.colors.bar_border))
-            .bg(rgb(self.colors.bar_background))
-            .font_family(self.mono.clone())
-            .text_size(px(self.size))
-            .child(code.to_string())
-    }
-}
-
-/// 作業中の表示（スピナー・label・経過時間）。
-struct WorkingIndicator {
-    working: Working,
-    /// `at` の時点の経過時間。経過時間 = `elapsed + (now - at)`。
-    elapsed: Duration,
-    at: Instant,
-    colors: UiColors,
-    /// 1 秒ごとに描き直して経過時間を進める。entity を落とすと止まる。
-    _tick: Task<()>,
-}
-
-impl WorkingIndicator {
-    fn new(
-        working: Working,
-        elapsed: Duration,
-        at: Instant,
-        colors: UiColors,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let tick = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(TICK).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        });
-        Self {
-            working,
-            elapsed,
-            at,
-            colors,
-            _tick: tick,
-        }
-    }
-}
-
-impl Render for WorkingIndicator {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = cx.background_executor().now();
-        let elapsed = format_elapsed(
-            self.elapsed
-                .saturating_add(now.saturating_duration_since(self.at)),
-        );
-        let ui = &self.colors;
-        let spinner = svg()
-            .path(Icon::Spinner.path())
-            .flex_none()
-            .size(px(14.0))
-            .text_color(rgb(ui.agent_working))
-            .with_animation(
-                "chat-working-spinner",
-                Animation::new(SPINNER_PERIOD).repeat(),
-                |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
-            );
-        let hint = "Esc to interrupt";
-        div()
-            .debug_selector(|| "chat-working".into())
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(TRANSCRIPT_PADDING))
-            .pb(px(10.0))
-            .child(spinner)
-            .child(tagged(
-                div()
-                    .flex_none()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(self.working.label.clone()),
-                format!("chat-working-label:{}", self.working.label),
-            ))
-            .children(self.working.detail.clone().map(|detail| {
-                div()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_color(rgb(ui.inactive_foreground))
-                    .child(detail)
-            }))
-            .child(tagged(
-                div()
-                    .flex_none()
-                    .text_color(rgb(ui.inactive_foreground))
-                    .child(format!("· {elapsed}")),
-                format!("chat-working-elapsed:{elapsed}"),
-            ))
-            .child(tagged(
-                div()
-                    .flex_none()
-                    .text_color(rgb(ui.inactive_foreground))
-                    .child(format!("· {hint}")),
-                format!("chat-working-hint:{hint}"),
-            ))
-    }
-}
-
 impl Focusable for ChatView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -1124,13 +562,11 @@ impl Render for ChatView {
         let header = self
             .transcript
             .header()
-            .cloned()
-            .map(|header| self.render_header(&header, cx));
+            .map(|header| self.render_header(header, cx));
         let ask = self
             .transcript
             .front_ask()
-            .map(|(id, ask)| (id, ask.clone()))
-            .map(|(id, ask)| self.render_ask(id, &ask, cx));
+            .map(|(id, ask)| self.render_ask(id, ask, cx));
         let transcript = list(
             self.list.clone(),
             cx.processor(|this, index, window, cx| this.render_entry(index, window, cx)),
@@ -1153,7 +589,7 @@ impl Render for ChatView {
                     .debug_selector(|| "chat-transcript".into())
                     .flex_1()
                     .min_h(px(0.0))
-                    .pt(px(ITEM_GAP))
+                    .pt(px(TRANSCRIPT_PADDING))
                     .child(transcript),
             )
             .children(self.working.clone())
@@ -1165,6 +601,7 @@ impl Render for ChatView {
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::time::Duration;
 
     use gpui::{
         Entity, Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point,
@@ -1852,15 +1289,5 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(gap(cx, "chat-item-0-assistant", "chat-item-1-assistant") > before);
-    }
-
-    #[test]
-    fn elapsed_is_formatted_in_seconds_minutes_and_hours() {
-        assert_eq!(format_elapsed(Duration::from_millis(999)), "0s");
-        assert_eq!(format_elapsed(Duration::from_secs(59)), "59s");
-        assert_eq!(format_elapsed(Duration::from_secs(60)), "1m 00s");
-        assert_eq!(format_elapsed(Duration::from_secs(3599)), "59m 59s");
-        assert_eq!(format_elapsed(Duration::from_secs(3600)), "1h 00m");
-        assert_eq!(format_elapsed(Duration::from_secs(604_800)), "168h 00m");
     }
 }

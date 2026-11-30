@@ -7,6 +7,9 @@ pub mod transcript;
 
 use std::time::Duration;
 
+/// diff と tool の output で、出す行の数の上限。超えた分は数だけ出す。
+pub const MAX_LINES: usize = 200;
+
 /// transcript の項目の番号。ビューごとに 0 から振る。
 pub type ItemId = u64;
 /// 許可のリクエスト（`view:ask`）の番号。ビューごとに 0 から振る。

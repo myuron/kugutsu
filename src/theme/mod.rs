@@ -91,6 +91,10 @@ pub struct UiColors {
     pub chart_fill: u32,
     /// 強調する棒・stat や heading の値（既定: `prefix_indicator`）。
     pub chart_highlight: u32,
+    /// チャットビューの diff の追加行（既定: `terminal.ansi` の green）。
+    pub diff_added: u32,
+    /// diff の削除行（既定: `terminal.ansi` の red）。
+    pub diff_removed: u32,
 }
 
 /// `raised_background` を省略したときに `bar_background` を `foreground` へ寄せる割合。
@@ -288,12 +292,16 @@ ui_patch!(
     chart_track,
     chart_fill,
     chart_highlight,
+    diff_added,
+    diff_removed,
 );
 
 impl UiPatch {
     /// 省略した派生の色（`foreground` など）を、ほかの色から導出して埋める。
-    fn derive(&mut self, terminal_foreground: Option<u32>) {
-        self.foreground = self.foreground.or(terminal_foreground);
+    fn derive(&mut self, terminal: &TerminalPatch) {
+        self.foreground = self.foreground.or(terminal.foreground);
+        self.diff_added = self.diff_added.or(terminal.ansi.map(|ansi| ansi[2]));
+        self.diff_removed = self.diff_removed.or(terminal.ansi.map(|ansi| ansi[1]));
         self.accent = self.accent.or(self.active_pane_border);
         self.strong_border = self.strong_border.or(self.bar_border);
         self.chart_track = self.chart_track.or(self.bar_border);
@@ -325,6 +333,8 @@ impl UiPatch {
             chart_track: None,
             chart_fill: None,
             chart_highlight: None,
+            diff_added: None,
+            diff_removed: None,
             ..self.clone()
         }
     }
@@ -431,7 +441,7 @@ fn complete(patch: &ThemePatch, name: &str) -> Result<Theme, String> {
     let missing = |key: &str| format!("{name}: terminal.{key}: missing");
     let terminal = &patch.terminal;
     let mut ui = patch.ui.clone();
-    ui.derive(terminal.foreground);
+    ui.derive(terminal);
     Ok(Theme {
         name: name.to_string(),
         terminal: TerminalColors {
@@ -623,6 +633,8 @@ mod tests {
                 chart_track: 0x1a1b1d,
                 chart_fill: mix(0x808080, 0x060606, CHART_FILL_MIX),
                 chart_highlight: 0xececec,
+                diff_added: DARK_ANSI[2],
+                diff_removed: DARK_ANSI[1],
             }
         );
     }
@@ -697,6 +709,35 @@ mod tests {
         parse_err(
             &dark_with("theme.ui.accent = 1"),
             "test: ui.accent: expected a color like \"#rrggbb\", got number",
+        );
+    }
+
+    #[test]
+    fn diff_colors_fall_back_to_ansi_green_and_red() {
+        let theme = parse(LEGACY, "legacy").unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(theme.ui.diff_added, 0x0dbc79);
+        assert_eq!(theme.ui.diff_removed, 0xcd3131);
+        // ansi を書かないテーマは、既定のテーマの ansi から導出する
+        let partial = parse(r##"return { ui = { error = "#ff0000" } }"##, "partial").unwrap();
+        assert_eq!(partial.ui.diff_added, DARK_ANSI[2]);
+        assert_eq!(partial.ui.diff_removed, DARK_ANSI[1]);
+    }
+
+    #[test]
+    fn diff_colors_can_be_set() {
+        let theme = parse(
+            &dark_with(
+                r##"theme.ui.diff_added = "#00ff00"
+                theme.ui.diff_removed = "#ff0000""##,
+            ),
+            "test",
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(theme.ui.diff_added, 0x00ff00);
+        assert_eq!(theme.ui.diff_removed, 0xff0000);
+        parse_err(
+            &dark_with("theme.ui.diff_added = 1"),
+            "test: ui.diff_added: expected a color like \"#rrggbb\", got number",
         );
     }
 

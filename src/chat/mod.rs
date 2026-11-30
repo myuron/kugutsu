@@ -3,6 +3,7 @@
 
 pub mod diff;
 pub mod markdown;
+pub mod transcript;
 
 use std::time::Duration;
 

@@ -16,6 +16,7 @@ mod terminal_view;
 mod test_support;
 mod theme;
 mod ui;
+mod utf16;
 mod workspace_view;
 
 use std::rc::Rc;

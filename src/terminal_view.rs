@@ -24,6 +24,7 @@ use crate::terminal::scroll_mode::{Anchor, ScrollModeAction, scroll_mode_action}
 use crate::terminal::size::GridSize;
 use crate::terminal::{Scroll, Terminal, TerminalEvent, keys};
 use crate::theme::TerminalColors;
+use crate::utf16;
 
 const PADDING: f32 = 4.0;
 const CURSOR_OPACITY: f32 = 0.6;
@@ -377,7 +378,7 @@ impl EntityInputHandler for TerminalView {
         _: &mut Context<Self>,
     ) -> Option<String> {
         let marked = self.marked_text.as_deref()?;
-        let bytes = utf16_range_to_bytes(marked, range.clone());
+        let bytes = utf16::range_to_bytes(marked, range.clone());
         *adjusted_range = Some(range);
         Some(marked[bytes].to_string())
     }
@@ -388,7 +389,7 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let end = self.marked_text.as_deref().map_or(0, utf16_len);
+        let end = self.marked_text.as_deref().map_or(0, utf16::len);
         Some(UTF16Selection {
             range: end..end,
             reversed: false,
@@ -396,7 +397,7 @@ impl EntityInputHandler for TerminalView {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked_text.as_deref().map(|text| 0..utf16_len(text))
+        self.marked_text.as_deref().map(|text| 0..utf16::len(text))
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -460,25 +461,6 @@ impl EntityInputHandler for TerminalView {
     ) -> Option<usize> {
         None
     }
-}
-
-fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
-}
-
-/// UTF-16 オフセットの範囲を `text` のバイト範囲に変換する（範囲外は末尾に丸める）。
-fn utf16_range_to_bytes(text: &str, range: Range<usize>) -> Range<usize> {
-    let to_byte = |utf16_offset: usize| {
-        let mut utf16 = 0;
-        for (byte, c) in text.char_indices() {
-            if utf16 >= utf16_offset {
-                return byte;
-            }
-            utf16 += c.len_utf16();
-        }
-        text.len()
-    };
-    to_byte(range.start)..to_byte(range.end.max(range.start))
 }
 
 impl Focusable for TerminalView {

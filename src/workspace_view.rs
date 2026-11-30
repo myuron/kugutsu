@@ -18,11 +18,11 @@ use std::time::Duration;
 
 use mlua::Lua;
 
-use crate::agents::{AgentKind, AgentState};
+use crate::agents::{self, AgentState, AgentTracker};
 use crate::chat_view::ChatView;
 use crate::config::{
-    Config, Loaded, Runtime, ViewId, ViewKind, ViewRequest, ViewSpec, dispatch_process,
-    dispatch_view_close, fire_timer, run_command,
+    Config, Loaded, ReportedAgent, Runtime, ViewId, ViewKind, ViewRequest, ViewSpec,
+    dispatch_process, dispatch_view_close, fire_timer, run_command,
 };
 use crate::icons::{Icon, state_icon};
 use crate::panes::{Axis, Node, PaneId, Panes};
@@ -96,6 +96,9 @@ struct Pane {
     /// `kugutsu.view.open` で開いたなら、その view id。`reload_config` で `None` にして
     /// Lua から切り離す（新しい Lua state は番号を 0 から振り直す）。
     owner: Option<ViewId>,
+    /// プラグインが `view:set_agent` で報告した Agent。ターミナルが検出した Agent より優先する。
+    /// `reload_config` で Lua から切り離すときに外す。
+    reported_agent: Option<AgentTracker<String>>,
     /// 中身のイベントの購読（ターミナルのタイトルの変化や終了）。
     _subscription: Option<Subscription>,
 }
@@ -108,6 +111,7 @@ impl Pane {
             title: None,
             icon: None,
             owner: None,
+            reported_agent: None,
             _subscription: subscription,
         }
     }
@@ -116,6 +120,25 @@ impl Pane {
         match &self.content {
             PaneContent::Terminal(view) => Some(view),
             PaneContent::Chat(_) => None,
+        }
+    }
+
+    /// ペインで動いている Agent の名前と状態。プラグインが報告した Agent があればそれを、
+    /// 無ければターミナルが検出した Agent を返す。
+    fn agent<'a>(&'a self, cx: &App) -> Option<(&'a str, AgentState)> {
+        if let Some(agent) = &self.reported_agent {
+            return Some((&agent.kind, agent.state));
+        }
+        let agent = self.terminal()?.read(cx).agent()?;
+        Some((agent.kind.label(), agent.state))
+    }
+
+    /// サイドバーで、Agent がペインのどこで動いているかを表すもの。`pane_number` はタブの中で
+    /// 左上から数えた 1 始まりの番号。
+    fn agent_place(&self, pane_number: usize) -> AgentPlace {
+        match &self.content {
+            PaneContent::Terminal(_) => AgentPlace::Pane(pane_number),
+            PaneContent::Chat(_) => AgentPlace::Gui,
         }
     }
 
@@ -474,7 +497,7 @@ impl WorkspaceView {
                         cx.notify();
                     }
                 }
-                ViewRequest::SetAgent { .. } => {}
+                ViewRequest::SetAgent { id, agent } => self.set_view_agent(id, agent, cx),
                 ViewRequest::Close { id } => {
                     if let Some((workspace_index, tab_index, pane_id)) = self.find_view(id) {
                         self.close_pane(workspace_index, tab_index, pane_id, window, cx);
@@ -482,6 +505,36 @@ impl WorkspaceView {
                 }
             }
         }
+    }
+
+    /// ビュー `id` のペインでプラグインが報告した Agent を更新する（`None` なら外す）。
+    /// 閉じたビューなら何もしない。
+    fn set_view_agent(&mut self, id: ViewId, agent: Option<ReportedAgent>, cx: &mut Context<Self>) {
+        let Some(location) = self.find_view(id) else {
+            return;
+        };
+        let focused = self.focused_location() == Some(location);
+        let (workspace_index, tab_index, pane_id) = location;
+        let Some((_, pane)) = self
+            .workspaces
+            .get_mut(workspace_index)
+            .and_then(|workspace| workspace.tabs.get_mut(tab_index))
+            .and_then(|tab| tab.panes.iter_mut().find(|(id, _)| *id == pane_id))
+        else {
+            return;
+        };
+        let agent = agent.map(|agent| (agent.kind, agent.state));
+        if agents::report(&mut pane.reported_agent, agent, focused) {
+            cx.notify();
+        }
+    }
+
+    /// ユーザーが見ているペインの場所（アクティブな workspace・タブ・ペイン）。
+    fn focused_location(&self) -> Option<(usize, usize, PaneId)> {
+        let workspace_index = self.workspaces.active_index();
+        let tabs = &self.workspaces.active()?.tabs;
+        let tab_index = tabs.active_index();
+        Some((workspace_index, tab_index, tabs.active()?.panes.active_id()))
     }
 
     /// プラグインのビューをアクティブな workspace の新しいタブとして開き、そのタブを選ぶ。
@@ -597,20 +650,23 @@ impl WorkspaceView {
         self.active_tabs_mut().and_then(Tabs::active_mut)
     }
 
+    /// 各ペインの Agent の状態を更新する。ターミナルは画面から検出し直し、プラグインが報告した
+    /// Agent はフォーカスの移動だけを反映する（done のペインを見たら idle に戻す）。
     fn refresh_agents(&mut self, cx: &mut Context<Self>) {
-        let active_workspace = self.workspaces.active_index();
+        let focused_location = self.focused_location();
         let mut changed = false;
-        for (workspace_index, workspace) in self.workspaces.iter().enumerate() {
-            let active_tab = workspace.tabs.active_index();
-            for (tab_index, tab) in workspace.tabs.iter().enumerate() {
-                let active_pane = tab.panes.active_id();
-                for (pane_id, pane) in tab.panes.iter() {
-                    let focused = workspace_index == active_workspace
-                        && tab_index == active_tab
-                        && pane_id == active_pane;
+        for (workspace_index, workspace) in self.workspaces.iter_mut().enumerate() {
+            for (tab_index, tab) in workspace.tabs.iter_mut().enumerate() {
+                for (pane_id, pane) in tab.panes.iter_mut() {
+                    let focused = focused_location == Some((workspace_index, tab_index, pane_id));
+                    // 両方とも必ず更新する（`||` で片方を飛ばさない）
                     changed |= pane
                         .terminal()
                         .is_some_and(|view| view.update(cx, |view, _| view.refresh_agent(focused)));
+                    changed |= pane
+                        .reported_agent
+                        .as_mut()
+                        .is_some_and(|agent| agent.refocus(focused));
                 }
             }
         }
@@ -833,8 +889,9 @@ impl WorkspaceView {
                 for (_, pane) in tab.panes.iter_mut() {
                     pane.apply_config(&config, window, cx);
                     // 古い Lua state で開いたビューは開いたまま切り離す（新しいハンドルは届かず、
-                    // `on_close` も呼ばない）
+                    // `on_close` も呼ばない）。報告した Agent も、もう誰も更新しないので外す
                     pane.owner = None;
+                    pane.reported_agent = None;
                 }
             }
         }
@@ -1103,32 +1160,29 @@ impl WorkspaceView {
     /// 全 workspace・全タブ・全ペインで動いている Agent を workspace ごとにまとめる。
     fn agent_groups(&self, cx: &App) -> Vec<WorkspaceGroup> {
         let active_workspace = self.workspaces.active_index();
+        let focused_location = self.focused_location();
         self.workspaces
             .iter()
             .enumerate()
             .map(|(workspace_index, workspace)| {
                 let active = workspace_index == active_workspace;
-                let active_tab = workspace.tabs.active_index();
                 let mut agents = Vec::new();
                 for (tab_index, tab) in workspace.tabs.iter().enumerate() {
                     for (pane_number, (pane_id, pane)) in tab.panes.iter().enumerate() {
-                        let Some(agent) = pane.terminal().and_then(|view| view.read(cx).agent())
-                        else {
+                        let Some((label, state)) = pane.agent(cx) else {
                             continue;
                         };
                         agents.push(AgentRow {
                             workspace_index,
                             tab_index,
                             pane_id,
-                            kind: agent.kind,
-                            state: agent.state,
+                            label: label.to_string(),
+                            state,
                             location: agent_location(
                                 &pane.tab_label(tab_index, cx),
-                                pane_number + 1,
+                                pane.agent_place(pane_number + 1),
                             ),
-                            active: active
-                                && tab_index == active_tab
-                                && pane_id == tab.panes.active_id(),
+                            active: focused_location == Some((workspace_index, tab_index, pane_id)),
                         });
                     }
                 }
@@ -1359,7 +1413,7 @@ impl WorkspaceView {
                             .truncate()
                             .text_size(px(TEXT_LG))
                             .text_color(rgb(ui.foreground))
-                            .child(agent.kind.label()),
+                            .child(agent.label),
                     )
                     .child(
                         div()
@@ -2174,10 +2228,22 @@ fn workspace_name(dir: Option<&Path>) -> Option<String> {
     Some(dir?.file_name()?.to_string_lossy().into_owned())
 }
 
-/// サイドバーで Agent が workspace の中のどのタブ・ペインにいるかを表す。
-/// `pane_number` はタブの中で左上から数えた 1 始まりの番号。
-fn agent_location(tab_label: &str, pane_number: usize) -> String {
-    format!("{tab_label} · pane {pane_number}")
+/// Agent がタブの中のどこで動いているか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentPlace {
+    /// GUI のビュー（チャットビュー）。分割できないので番号は要らない。
+    Gui,
+    /// ターミナルのペイン。タブの中で左上から数えた 1 始まりの番号。
+    Pane(usize),
+}
+
+/// サイドバーで Agent が workspace の中のどのタブ・ペインにいるかを表す
+/// （`1: claude · pane 2`、`2: Claude Code · GUI`）。
+fn agent_location(tab_label: &str, place: AgentPlace) -> String {
+    match place {
+        AgentPlace::Gui => format!("{tab_label} · GUI"),
+        AgentPlace::Pane(number) => format!("{tab_label} · pane {number}"),
+    }
 }
 
 /// ステータスラインに出す場所（`1: kugutsu › 1: claude › pane 1/3`）。
@@ -2209,7 +2275,8 @@ struct AgentRow {
     workspace_index: usize,
     tab_index: usize,
     pane_id: PaneId,
-    kind: AgentKind,
+    /// Agent の名前（`Claude Code` など）。
+    label: String,
     state: AgentState,
     location: String,
     /// ユーザーが今見ているペインか。
@@ -2259,7 +2326,7 @@ fn window_title(title: Option<&str>) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::AgentTracker;
+    use crate::agents::AgentKind;
     use gpui::{TestAppContext, VisualTestContext};
     use std::cell::{Cell, RefCell};
 
@@ -3065,18 +3132,26 @@ mod tests {
     #[test]
     fn agent_location_includes_tab_and_pane() {
         assert_eq!(
-            agent_location(&tab_label(1, "kugutsu"), 2),
+            agent_location(&tab_label(1, "kugutsu"), AgentPlace::Pane(2)),
             "2: kugutsu · pane 2"
         );
         assert_eq!(
-            agent_location(&tab_label(0, "shell"), 1),
+            agent_location(&tab_label(0, "shell"), AgentPlace::Pane(1)),
             "1: shell · pane 1"
+        );
+    }
+
+    #[test]
+    fn agent_location_marks_gui_views() {
+        assert_eq!(
+            agent_location(&tab_label(1, "Claude Code"), AgentPlace::Gui),
+            "2: Claude Code · GUI"
         );
     }
 
     /// `workspace_index` 番目の workspace・`tab_index` 番目のタブの `pane_nth` 番目のペインに
     /// Agent がいることにする（ポーリングを進めない限り上書きされない）。
-    fn set_agent(
+    fn inject_terminal_agent(
         workspace: &Entity<WorkspaceView>,
         cx: &mut VisualTestContext,
         (workspace_index, tab_index, pane_nth): (usize, usize, usize),
@@ -3115,7 +3190,7 @@ mod tests {
         cx.simulate_keystrokes("ctrl-b shift-c");
         cx.simulate_keystrokes("ctrl-b shift-c");
         cx.simulate_keystrokes("ctrl-b shift-n");
-        set_agent(
+        inject_terminal_agent(
             &workspace,
             cx,
             (0, 0, 0),
@@ -3123,8 +3198,8 @@ mod tests {
             AgentState::Blocked,
         );
         let claude = AgentKind::ClaudeCode;
-        set_agent(&workspace, cx, (0, 0, 1), claude, AgentState::Working);
-        set_agent(&workspace, cx, (1, 0, 0), claude, AgentState::Done);
+        inject_terminal_agent(&workspace, cx, (0, 0, 1), claude, AgentState::Working);
+        inject_terminal_agent(&workspace, cx, (1, 0, 0), claude, AgentState::Done);
         (workspace, cx)
     }
 
@@ -3138,7 +3213,7 @@ mod tests {
                 let agents: Vec<_> = group
                     .agents
                     .iter()
-                    .map(|agent| (agent.kind, agent.state, agent.location.clone()))
+                    .map(|agent| (agent.label.as_str(), agent.state, agent.location.as_str()))
                     .collect();
                 (group.index, group.active, agents)
             })
@@ -3150,26 +3225,14 @@ mod tests {
                     0,
                     true,
                     vec![
-                        (
-                            AgentKind::Codex,
-                            AgentState::Blocked,
-                            "1: shell · pane 1".to_string()
-                        ),
-                        (
-                            AgentKind::ClaudeCode,
-                            AgentState::Working,
-                            "1: shell · pane 2".to_string()
-                        ),
+                        ("Codex", AgentState::Blocked, "1: shell · pane 1"),
+                        ("Claude Code", AgentState::Working, "1: shell · pane 2"),
                     ]
                 ),
                 (
                     1,
                     false,
-                    vec![(
-                        AgentKind::ClaudeCode,
-                        AgentState::Done,
-                        "1: shell · pane 1".to_string()
-                    )]
+                    vec![("Claude Code", AgentState::Done, "1: shell · pane 1")]
                 ),
                 (2, false, vec![]),
             ]
@@ -5067,6 +5130,257 @@ mod tests {
             cx.simulate_keystrokes("ctrl-b k");
             cx.cx.run_until_parked();
             assert!(cx.cx.windows().is_empty());
+        }
+
+        /// `view:set_agent` で報告する Agent。
+        mod reported_agents {
+            use super::*;
+
+            /// `<prefix>o` で `opts` のビューを開き、ほかのキーでその Agent を報告する `init.lua`。
+            fn init_lua(opts: &str) -> String {
+                format!(
+                    "{}\n{}",
+                    open_on_o(opts),
+                    r#"local function report(kind, state)
+                        return function() v:set_agent({ kind = kind, state = state }) end
+                    end
+                    kugutsu.keymap.set("<prefix>w", report("Claude Code", "working"))
+                    kugutsu.keymap.set("<prefix>a", report("Claude Code", "blocked"))
+                    kugutsu.keymap.set("<prefix>i", report("Claude Code", "idle"))
+                    kugutsu.keymap.set("<prefix>g", report("Codex", "idle"))
+                    kugutsu.keymap.set("<prefix>z", function() v:set_agent(nil) end)
+                    kugutsu.keymap.set("<prefix>q", function()
+                        v:close()
+                        v:set_agent({ kind = "Claude Code", state = "working" })
+                    end)"#
+                )
+            }
+
+            const CHAT: &str = r#"{ kind = "chat", title = "Claude Code" }"#;
+            const TERMINAL: &str = r#"{ kind = "terminal", title = "X", cmd = { "sleep", "30" } }"#;
+
+            fn open<'a>(
+                cx: &'a mut TestAppContext,
+                opts: &str,
+            ) -> (Entity<WorkspaceView>, &'a mut VisualTestContext) {
+                open_workspace_with_init_lua(cx, &init_lua(opts))
+            }
+
+            /// 全 workspace の Agent の名前・状態・場所。
+            fn agents(
+                workspace: &Entity<WorkspaceView>,
+                cx: &mut VisualTestContext,
+            ) -> Vec<(String, AgentState, String)> {
+                workspace.read_with(cx, |w, cx| {
+                    w.agent_groups(cx)
+                        .into_iter()
+                        .flat_map(|group| group.agents)
+                        .map(|agent| (agent.label, agent.state, agent.location))
+                        .collect()
+                })
+            }
+
+            fn agent(
+                label: &str,
+                state: AgentState,
+                location: &str,
+            ) -> (String, AgentState, String) {
+                (label.into(), state, location.into())
+            }
+
+            fn states(
+                workspace: &Entity<WorkspaceView>,
+                cx: &mut VisualTestContext,
+            ) -> Vec<AgentState> {
+                agents(workspace, cx)
+                    .into_iter()
+                    .map(|(_, state, _)| state)
+                    .collect()
+            }
+
+            /// Agent のポーリングを 1 回進める。
+            fn poll_once(cx: &mut VisualTestContext) {
+                cx.executor().advance_clock(AGENT_POLL_INTERVAL);
+                cx.run_until_parked();
+            }
+
+            #[gpui::test]
+            fn plugin_agent_is_listed_in_the_sidebar(cx: &mut TestAppContext) {
+                let (workspace, cx) = open(cx, CHAT);
+                cx.simulate_keystrokes("ctrl-b o ctrl-b w");
+                // ポーリングを待たずに出る
+                assert_eq!(
+                    agents(&workspace, cx),
+                    [agent(
+                        "Claude Code",
+                        AgentState::Working,
+                        "2: Claude Code · GUI"
+                    )]
+                );
+                assert!(is_rendered(cx, "agent-0"));
+                assert!(is_rendered(cx, "status-agents-working"));
+            }
+
+            #[gpui::test]
+            fn plugin_agent_becomes_done_when_unfocused(cx: &mut TestAppContext) {
+                let (workspace, cx) = open(cx, CHAT);
+                cx.simulate_keystrokes("ctrl-b o ctrl-b w ctrl-b 1 ctrl-b i");
+                assert_eq!(states(&workspace, cx), [AgentState::Done]);
+                assert!(is_rendered(cx, "status-agents-done"));
+                // 見ていない間は done のまま
+                poll_once(cx);
+                assert_eq!(states(&workspace, cx), [AgentState::Done]);
+                // フォーカスすると次のポーリングで idle に戻る
+                cx.simulate_keystrokes("ctrl-b 2");
+                poll_once(cx);
+                assert_eq!(states(&workspace, cx), [AgentState::Idle]);
+                assert!(!is_rendered(cx, "status-agents-done"));
+            }
+
+            #[gpui::test]
+            fn plugin_agent_becomes_done_in_another_workspace(cx: &mut TestAppContext) {
+                let (workspace, cx) = open(cx, CHAT);
+                // ビューのタブは workspace 1 でアクティブのまま、workspace 2 へ移る
+                cx.simulate_keystrokes("ctrl-b o ctrl-b w ctrl-b shift-c ctrl-b i");
+                assert_eq!(states(&workspace, cx), [AgentState::Done]);
+            }
+
+            #[gpui::test]
+            fn plugin_agent_in_an_unfocused_split_pane_becomes_done(cx: &mut TestAppContext) {
+                let (workspace, cx) = open(cx, TERMINAL);
+                // ビューのタブを分割し、新しいペインにフォーカスがある
+                cx.simulate_keystrokes("ctrl-b o ctrl-b w ctrl-b v ctrl-b i");
+                assert_eq!(states(&workspace, cx), [AgentState::Done]);
+            }
+
+            #[gpui::test]
+            fn plugin_agent_finishing_while_focused_goes_idle(cx: &mut TestAppContext) {
+                let (workspace, cx) = open(cx, CHAT);
+                cx.simulate_keystrokes("ctrl-b o ctrl-b w ctrl-b i");
+                assert_eq!(states(&workspace, cx), [AgentState::Idle]);
+            }
+
+            #[gpui::test]
+            fn blocked_plugin_agent_does_not_become_done(cx: &mut TestAppContext) {
+                let (workspace, cx) = open(cx, CHAT);
+                cx.simulate_keystrokes("ctrl-b o ctrl-b a ctrl-b 1 ctrl-b i");
+                assert_eq!(states(&workspace, cx), [AgentState::Idle]);
+            }
+
+            #[gpui::test]
+            fn changing_the_kind_starts_a_new_agent(cx: &mut TestAppContext) {
+                let (workspace, cx) = open(cx, CHAT);
+                cx.simulate_keystrokes("ctrl-b o ctrl-b w ctrl-b 1 ctrl-b g");
+                assert_eq!(
+                    agents(&workspace, cx),
+                    [agent("Codex", AgentState::Idle, "2: Claude Code · GUI")]
+                );
+            }
+
+            #[gpui::test]
+            fn clicking_a_plugin_agent_focuses_its_view(cx: &mut TestAppContext) {
+                let (workspace, cx) = open(cx, CHAT);
+                cx.simulate_keystrokes("ctrl-b o ctrl-b w ctrl-b 1");
+                assert_eq!(active_position(&workspace, cx), (0, 0));
+                let row = bounds(cx, "agent-0");
+                cx.simulate_click(row.center(), gpui::Modifiers::none());
+                assert_eq!(active_position(&workspace, cx), (0, 1));
+                let chat = chat_at(&workspace, cx, 1).expect("chat view");
+                assert!(is_focused(&chat, cx));
+            }
+
+            #[gpui::test]
+            fn blocked_plugin_agents_show_in_dots_and_counts(cx: &mut TestAppContext) {
+                let (workspace, cx) = open(cx, CHAT);
+                cx.simulate_keystrokes("ctrl-b o ctrl-b a ctrl-b 1");
+                assert_eq!(states(&workspace, cx), [AgentState::Blocked]);
+                for selector in [
+                    "agent-0",
+                    "agents-blocked-count",
+                    "workspace-0-dot-blocked",
+                    "tab-1-dot-blocked",
+                    "status-agents-blocked",
+                ] {
+                    assert!(is_rendered(cx, selector), "{selector}");
+                }
+            }
+
+            #[gpui::test]
+            fn set_agent_nil_removes_the_agent(cx: &mut TestAppContext) {
+                let (workspace, cx) = open(cx, CHAT);
+                cx.simulate_keystrokes("ctrl-b o ctrl-b w");
+                assert!(is_rendered(cx, "agent-0"));
+                cx.simulate_keystrokes("ctrl-b z");
+                assert_eq!(agents(&workspace, cx), []);
+                assert!(!is_rendered(cx, "agent-0"));
+                assert!(!is_rendered(cx, "status-agents-working"));
+            }
+
+            #[gpui::test]
+            fn set_agent_after_close_is_ignored(cx: &mut TestAppContext) {
+                let (workspace, cx) = open(cx, CHAT);
+                cx.simulate_keystrokes("ctrl-b o ctrl-b q");
+                cx.run_until_parked();
+                assert_eq!(tab_labels(&workspace, cx), ["1: shell"]);
+                assert_eq!(agents(&workspace, cx), []);
+            }
+
+            #[gpui::test]
+            fn reported_agent_overrides_terminal_detection(cx: &mut TestAppContext) {
+                let (workspace, cx) = open(cx, TERMINAL);
+                cx.simulate_keystrokes("ctrl-b o");
+                // ポーリングを進めないので、検出した Agent は上書きされない
+                inject_terminal_agent(
+                    &workspace,
+                    cx,
+                    (0, 1, 0),
+                    AgentKind::Codex,
+                    AgentState::Working,
+                );
+                cx.simulate_keystrokes("ctrl-b a");
+                assert_eq!(
+                    agents(&workspace, cx),
+                    [agent("Claude Code", AgentState::Blocked, "2: X · pane 1")]
+                );
+                // 報告を外すと検出した Agent に戻る
+                cx.simulate_keystrokes("ctrl-b z");
+                assert_eq!(
+                    agents(&workspace, cx),
+                    [agent("Codex", AgentState::Working, "2: X · pane 1")]
+                );
+            }
+
+            #[gpui::test]
+            fn polling_refreshes_terminals_and_reported_agents_alike(cx: &mut TestAppContext) {
+                let (workspace, cx) = open(cx, CHAT);
+                cx.simulate_keystrokes("ctrl-b o ctrl-b w ctrl-b 1 ctrl-b i ctrl-b 2");
+                // 先に走査するシェルのペインの検出結果は、次のポーリングで消える（変化がある）
+                inject_terminal_agent(
+                    &workspace,
+                    cx,
+                    (0, 0, 0),
+                    AgentKind::Codex,
+                    AgentState::Working,
+                );
+                assert_eq!(
+                    states(&workspace, cx),
+                    [AgentState::Working, AgentState::Done]
+                );
+                poll_once(cx);
+                // シェルの変化があっても、報告した Agent の done も戻る
+                assert_eq!(states(&workspace, cx), [AgentState::Idle]);
+                assert!(!is_rendered(cx, "status-agents-done"));
+            }
+
+            #[gpui::test]
+            fn reload_forgets_reported_agents(cx: &mut TestAppContext) {
+                let (workspace, cx, _source) = open_reloadable_workspace(cx, &init_lua(CHAT));
+                cx.simulate_keystrokes("ctrl-b o ctrl-b w");
+                assert_eq!(states(&workspace, cx), [AgentState::Working]);
+                cx.simulate_keystrokes("ctrl-b r");
+                assert_eq!(tab_labels(&workspace, cx), ["1: shell", "2: Claude Code"]);
+                assert_eq!(agents(&workspace, cx), []);
+            }
         }
     }
 }

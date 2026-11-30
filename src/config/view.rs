@@ -93,7 +93,7 @@ struct Views {
     requests: Vec<ViewRequest>,
 }
 
-/// PRELUDE に渡す `open` / `set_title` / `close`。
+/// PRELUDE に渡す `open` / `set_title` / `set_agent` / `close`。
 /// `home` は `cwd` の先頭の `~` を置き換えるディレクトリ。
 pub(super) fn functions(lua: &Lua, home: Option<PathBuf>) -> mlua::Result<Table> {
     lua.set_app_data(Views::default());
@@ -117,16 +117,14 @@ pub(super) fn functions(lua: &Lua, home: Option<PathBuf>) -> mlua::Result<Table>
         request(lua, id, ViewRequest::SetTitle { id, title });
         Ok(None)
     })?;
-    let set_agent =
-        lua.create_function(
-            |lua, (id, agent): (ViewId, Value)| match parse_agent(&agent) {
-                Ok(agent) => {
-                    request(lua, id, ViewRequest::SetAgent { id, agent });
-                    Ok(None)
-                }
-                Err(reason) => Ok(Some(format!("kugutsu.view: set_agent: {reason}"))),
-            },
-        )?;
+    let set_agent = lua.create_function(|lua, (id, agent): (ViewId, Value)| {
+        let agent = match parse_agent(&agent) {
+            Ok(agent) => agent,
+            Err(reason) => return Ok(Some(format!("kugutsu.view: set_agent: {reason}"))),
+        };
+        request(lua, id, ViewRequest::SetAgent { id, agent });
+        Ok(None)
+    })?;
     let close = lua.create_function(|lua, id: ViewId| {
         request(lua, id, ViewRequest::Close { id });
         Ok(())
@@ -237,42 +235,53 @@ fn parse_agent(agent: &Value) -> Result<Option<ReportedAgent>, String> {
     let (mut kind, mut state) = (Value::Nil, Value::Nil);
     for pair in agent.clone().pairs::<Value, Value>() {
         let (key, value) = pair.map_err(|err| err.to_string())?;
-        match &key {
-            Value::String(name) if name.as_bytes() == b"kind" => kind = value,
-            Value::String(name) if name.as_bytes() == b"state" => state = value,
-            Value::String(name) => {
-                return Err(format!("unknown key '{}'", name.to_string_lossy()));
-            }
+        let name = match &key {
+            Value::String(name) => name.to_string_lossy(),
             other => return Err(format!("unknown key of type {}", lua_type_name(other))),
+        };
+        match name.as_str() {
+            "kind" => kind = value,
+            "state" => state = value,
+            _ => return Err(format!("unknown key '{name}'")),
         }
     }
+    let expected = "kind: expected a non-empty string";
     let kind = match kind {
-        Value::String(kind) if !kind.as_bytes().is_empty() => kind.to_string_lossy(),
-        Value::String(_) => {
-            return Err("kind: expected non-empty string, got an empty string".into());
+        Value::String(kind) if kind.as_bytes().is_empty() => {
+            return Err(format!("{expected}, got an empty string"));
         }
-        other => {
-            return Err(format!(
-                "kind: expected non-empty string, got {}",
-                lua_type_name(&other)
-            ));
+        Value::String(kind) => kind.to_string_lossy(),
+        other => return Err(format!("{expected}, got {}", lua_type_name(&other))),
+    };
+    Ok(Some(ReportedAgent {
+        kind,
+        state: reportable_state(&state)?,
+    }))
+}
+
+/// `set_agent` の `state` に指定された状態。
+fn reportable_state(state: &Value) -> Result<AgentState, String> {
+    let got = match state {
+        Value::String(name) => {
+            let found = REPORTABLE_STATES
+                .iter()
+                .find(|(candidate, _)| name.as_bytes() == candidate.as_bytes());
+            if let Some(&(_, state)) = found {
+                return Ok(state);
+            }
+            format!("{:?}", name.to_string_lossy())
         }
+        other => lua_type_name(other).to_string(),
     };
-    let found = match &state {
-        Value::String(name) => REPORTABLE_STATES
-            .iter()
-            .find(|(candidate, _)| name.as_bytes() == candidate.as_bytes())
-            .map(|&(_, state)| state),
-        _ => None,
-    };
-    let state = found.ok_or_else(|| {
-        let got = match &state {
-            Value::String(name) => format!("{:?}", name.to_string_lossy()),
-            other => lua_type_name(other).to_string(),
-        };
-        format!("state: expected \"working\", \"blocked\" or \"idle\", got {got}")
-    })?;
-    Ok(Some(ReportedAgent { kind, state }))
+    let names: Vec<_> = REPORTABLE_STATES
+        .iter()
+        .map(|(name, _)| format!("{name:?}"))
+        .collect();
+    let (last, rest) = names.split_last().expect("there are reportable states");
+    Err(format!(
+        "state: expected {} or {last}, got {got}",
+        rest.join(", ")
+    ))
 }
 
 /// `icon` に指定された名前のアイコン。

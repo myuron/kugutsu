@@ -514,15 +514,10 @@ impl WorkspaceView {
             return;
         };
         let focused = self.focused_location() == Some(location);
-        let (workspace_index, tab_index, pane_id) = location;
-        let Some((_, pane)) = self
-            .workspaces
-            .get_mut(workspace_index)
-            .and_then(|workspace| workspace.tabs.get_mut(tab_index))
-            .and_then(|tab| tab.panes.iter_mut().find(|(id, _)| *id == pane_id))
-        else {
+        let Some(pane) = self.view_pane_mut(id) else {
             return;
         };
+        // キーマップなどから呼んだ Lua の後は `run_lua` も描き直すが、ここでも変化があれば描き直す
         let agent = agent.map(|agent| (agent.kind, agent.state));
         if agents::report(&mut pane.reported_agent, agent, focused) {
             cx.notify();
@@ -5198,6 +5193,20 @@ mod tests {
                     .collect()
             }
 
+            /// 全 workspace の Agent の行が、ユーザーが見ているペインのものか。
+            fn active_rows(
+                workspace: &Entity<WorkspaceView>,
+                cx: &mut VisualTestContext,
+            ) -> Vec<bool> {
+                workspace.read_with(cx, |w, cx| {
+                    w.agent_groups(cx)
+                        .into_iter()
+                        .flat_map(|group| group.agents)
+                        .map(|agent| agent.active)
+                        .collect()
+                })
+            }
+
             /// Agent のポーリングを 1 回進める。
             fn poll_once(cx: &mut VisualTestContext) {
                 cx.executor().advance_clock(AGENT_POLL_INTERVAL);
@@ -5219,6 +5228,10 @@ mod tests {
                 );
                 assert!(is_rendered(cx, "agent-0"));
                 assert!(is_rendered(cx, "status-agents-working"));
+                // 見ている間だけ行を強調する
+                assert_eq!(active_rows(&workspace, cx), [true]);
+                cx.simulate_keystrokes("ctrl-b 1");
+                assert_eq!(active_rows(&workspace, cx), [false]);
             }
 
             #[gpui::test]
@@ -5240,9 +5253,15 @@ mod tests {
             #[gpui::test]
             fn plugin_agent_becomes_done_in_another_workspace(cx: &mut TestAppContext) {
                 let (workspace, cx) = open(cx, CHAT);
-                // ビューのタブは workspace 1 でアクティブのまま、workspace 2 へ移る
-                cx.simulate_keystrokes("ctrl-b o ctrl-b w ctrl-b shift-c ctrl-b i");
+                // ビューは workspace 1 のタブ 2 でアクティブのまま、workspace 2 のタブ 2 へ移る。
+                // workspace の番号だけが違う
+                cx.simulate_keystrokes("ctrl-b o ctrl-b w ctrl-b shift-c ctrl-b c ctrl-b i");
+                assert_eq!(active_position(&workspace, cx), (1, 1));
                 assert_eq!(states(&workspace, cx), [AgentState::Done]);
+                // workspace 1 へ戻ると次のポーリングで idle に戻る
+                cx.simulate_keystrokes("ctrl-b shift-p");
+                poll_once(cx);
+                assert_eq!(states(&workspace, cx), [AgentState::Idle]);
             }
 
             #[gpui::test]
@@ -5250,7 +5269,10 @@ mod tests {
                 let (workspace, cx) = open(cx, TERMINAL);
                 // ビューのタブを分割し、新しいペインにフォーカスがある
                 cx.simulate_keystrokes("ctrl-b o ctrl-b w ctrl-b v ctrl-b i");
-                assert_eq!(states(&workspace, cx), [AgentState::Done]);
+                let (label, state, location) = agents(&workspace, cx).remove(0);
+                assert_eq!((label.as_str(), state), ("Claude Code", AgentState::Done));
+                // 分割しても、ビューのペインの番号のまま
+                assert!(location.ends_with(" · pane 1"), "{location}");
             }
 
             #[gpui::test]
@@ -5350,6 +5372,8 @@ mod tests {
                 );
             }
 
+            /// ポーリングでターミナルの検出と報告した Agent の両方を更新する。`||` で短絡すると、
+            /// 先に走査したペインに変化があったときに報告側の refocus が飛ばされ、これが落ちる。
             #[gpui::test]
             fn polling_refreshes_terminals_and_reported_agents_alike(cx: &mut TestAppContext) {
                 let (workspace, cx) = open(cx, CHAT);
@@ -5380,6 +5404,27 @@ mod tests {
                 cx.simulate_keystrokes("ctrl-b r");
                 assert_eq!(tab_labels(&workspace, cx), ["1: shell", "2: Claude Code"]);
                 assert_eq!(agents(&workspace, cx), []);
+            }
+
+            #[gpui::test]
+            fn reload_shows_the_detected_agent_of_a_terminal_view_again(cx: &mut TestAppContext) {
+                let (workspace, cx, _source) = open_reloadable_workspace(cx, &init_lua(TERMINAL));
+                cx.simulate_keystrokes("ctrl-b o");
+                // ポーリングを進めないので、検出した Agent は上書きされない
+                inject_terminal_agent(
+                    &workspace,
+                    cx,
+                    (0, 1, 0),
+                    AgentKind::Codex,
+                    AgentState::Working,
+                );
+                cx.simulate_keystrokes("ctrl-b a");
+                assert_eq!(states(&workspace, cx), [AgentState::Blocked]);
+                cx.simulate_keystrokes("ctrl-b r");
+                assert_eq!(
+                    agents(&workspace, cx),
+                    [agent("Codex", AgentState::Working, "2: X · pane 1")]
+                );
             }
         }
     }

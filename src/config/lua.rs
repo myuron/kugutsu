@@ -132,17 +132,23 @@ local view = {
     open = function(opts)
         local id, err = view_functions.open(opts)
         check(err)
-        return {
+        local handle
+        handle = {
             set_title = function(_, title)
                 check(view_functions.set_title(id, title))
             end,
-            set_agent = function(_, agent)
+            set_agent = function(self, agent)
+                -- `view.set_agent(agent)` だと agent が nil になり、黙って外れてしまう
+                if self ~= handle then
+                    check("kugutsu.view: set_agent: call it as view:set_agent(agent)")
+                end
                 check(view_functions.set_agent(id, agent))
             end,
             close = function()
                 view_functions.close(id)
             end,
         }
+        return handle
     end,
 }
 kugutsu = {
@@ -2469,15 +2475,15 @@ mod tests {
             ),
             (
                 r#"{ state = "working" }"#,
-                format!("{set_agent}: kind: expected non-empty string, got nil"),
+                format!("{set_agent}: kind: expected a non-empty string, got nil"),
             ),
             (
                 r#"{ kind = 1, state = "working" }"#,
-                format!("{set_agent}: kind: expected non-empty string, got number"),
+                format!("{set_agent}: kind: expected a non-empty string, got number"),
             ),
             (
                 r#"{ kind = "", state = "working" }"#,
-                format!("{set_agent}: kind: expected non-empty string, got an empty string"),
+                format!("{set_agent}: kind: expected a non-empty string, got an empty string"),
             ),
             (
                 r#"{ kind = "Claude Code" }"#,
@@ -2510,6 +2516,12 @@ mod tests {
             );
             eval_err(&source, &expected);
         }
+        // `view.set_agent(...)` と書くと agent が nil になり、黙って外れてしまうのでエラーにする
+        eval_err(
+            r#"local view = kugutsu.view.open({ kind = "chat" })
+            view.set_agent({ kind = "Claude Code", state = "working" })"#,
+            "init.lua:2: kugutsu.view: set_agent: call it as view:set_agent(agent)",
+        );
     }
 
     #[test]

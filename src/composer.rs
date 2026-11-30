@@ -298,8 +298,8 @@ pub fn edit_key(keystroke: &Keystroke) -> Option<EditKey> {
         "down" => Some(EditKey::Down { extend }),
         "home" => Some(EditKey::Home { extend }),
         "end" => Some(EditKey::End { extend }),
-        "backspace" if plain => Some(EditKey::Backspace),
-        "delete" if plain => Some(EditKey::Delete),
+        "backspace" => Some(EditKey::Backspace),
+        "delete" => Some(EditKey::Delete),
         "tab" => Some(EditKey::Ignore),
         _ => None,
     }
@@ -538,6 +538,9 @@ mod tests {
         assert_eq!(key("secondary-v"), Some(EditKey::Paste));
         assert_eq!(key("tab"), Some(EditKey::Ignore));
         assert_eq!(key("shift-tab"), Some(EditKey::Ignore));
+        // 大文字を打つ途中で押しがちな shift 付きの削除も消す
+        assert_eq!(key("shift-backspace"), Some(EditKey::Backspace));
+        assert_eq!(key("shift-delete"), Some(EditKey::Delete));
         // 修飾キーは完全に一致するものだけ
         assert_eq!(key("secondary-shift-v"), None);
         assert_eq!(key("alt-enter"), None);
@@ -546,5 +549,6 @@ mod tests {
         assert_eq!(key("a"), None);
         assert_eq!(key("shift-a"), None);
         assert_eq!(key("ctrl-b"), None);
+        assert_eq!(key("secondary-b"), None);
     }
 }

@@ -34,6 +34,15 @@ pub enum ComposerEvent {
     Submit,
 }
 
+/// IME の候補窓の位置に関わる状態（中身・選択・カーソルの行・スクロール）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImeState {
+    version: u64,
+    selection: Range<usize>,
+    affinity: Affinity,
+    scroll_top: Pixels,
+}
+
 /// ↑↓ の向き。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Direction {
@@ -317,8 +326,8 @@ pub struct ComposerView {
     /// 書き込めるか。使えないときはキー・IME・マウスで書き込まず、プレースホルダを出す。
     enabled: bool,
     placeholder: SharedString,
-    /// 前のフレームの version・選択・スクロール。変わったら IME の候補窓の位置を更新させる。
-    ime_state: Option<(u64, Range<usize>, Pixels)>,
+    /// 前のフレームのカーソルまわりの状態。変わったら IME の候補窓の位置を更新させる。
+    ime_state: Option<ImeState>,
     _blur: Subscription,
 }
 
@@ -390,6 +399,7 @@ impl ComposerView {
             self.buffer.discard_marked();
             self.dragging = false;
         }
+        // 使えるように戻ったとき、カーソルが見える位置までスクロールし直す
         self.autoscroll = true;
         cx.notify();
     }
@@ -491,12 +501,20 @@ impl ComposerView {
         if !self.enabled {
             return;
         }
-        // 変換中のキーは IME のもの。伝播させると未処理キーとして入力ハンドラに文字が渡るので止める
+        let keystroke = &event.keystroke;
+        // 変換中のキーは IME のもの。伝播させると未処理キーとして入力ハンドラに文字が渡るので止める。
+        // ただし Linux の gpui はデッドキー・Compose キーで合成した文字を、文字の付いたキーとして
+        // 届ける。それは伝播させ、入力ハンドラに変換中の文字を置き換えて確定させる
         if self.is_composing() {
-            cx.stop_propagation();
+            let modifiers = &keystroke.modifiers;
+            let composed = keystroke.key_char.is_some()
+                && edit_key(keystroke).is_none()
+                && !(modifiers.control || modifiers.platform || modifiers.alt);
+            if !composed {
+                cx.stop_propagation();
+            }
             return;
         }
-        let keystroke = &event.keystroke;
         let Some(key) = edit_key(keystroke) else {
             // ctrl・cmd 付きで割り当ての無いキーは文字にしない（テスト環境や macOS では文字が
             // 付くことがある）。それ以外は伝播させ、gpui が入力ハンドラに文字を渡す
@@ -711,11 +729,12 @@ impl ComposerView {
         self.scroll_top = self.scroll_top.clamp(px(0.0), layout.max_scroll());
         // 中身・選択・スクロールが変わったら IME の候補窓の位置を更新させる（X11 は変換して
         // いない間の位置をこれでしか知らない）
-        let ime_state = (
-            self.buffer.version(),
-            self.buffer.selection(),
-            self.scroll_top,
-        );
+        let ime_state = ImeState {
+            version: self.buffer.version(),
+            selection: self.buffer.selection(),
+            affinity: self.affinity,
+            scroll_top: self.scroll_top,
+        };
         if self.ime_state.as_ref() != Some(&ime_state) {
             self.ime_state = Some(ime_state);
             window.invalidate_character_coordinates();
@@ -1362,6 +1381,10 @@ mod tests {
             ("ab".into(), None)
         );
         assert!(shows_placeholder(&composer, cx));
+        assert_eq!(
+            composer.read_with(cx, |composer, _| composer.placeholder().to_string()),
+            "Answer the request above to type"
+        );
         // キーは扱わずに伝播させ、入力ハンドラ・マウスからも書き込まない
         let submitted = submitted(&composer, cx);
         cx.simulate_keystrokes("backspace left enter");
@@ -1393,6 +1416,23 @@ mod tests {
         // alt 付きは伝播させる（macOS の option で打つ文字）。テスト環境では文字として入る
         cx.simulate_keystrokes("alt-e->é");
         assert_eq!(text(&composer, cx), "é");
+    }
+
+    #[gpui::test]
+    fn a_dead_key_is_committed_by_the_composed_character(cx: &mut TestAppContext) {
+        // Linux の gpui はデッドキー・Compose キーの途中を変換中の文字として渡し、合成した文字は
+        // 文字の付いたキーとして届ける（伝播させれば入力ハンドラが確定として受け取る）
+        let (composer, cx) = open(cx);
+        cx.simulate_input("a");
+        set_preedit(&composer, cx, "´");
+        cx.simulate_keystrokes("e->é");
+        assert_eq!(text(&composer, cx), "aé");
+        assert_eq!(marked_range(&composer, cx), None);
+        // 変換中でも、編集のキーと文字の無いキーは IME のものとして止める
+        set_preedit(&composer, cx, "´");
+        cx.simulate_keystrokes("backspace left escape");
+        assert_eq!(text(&composer, cx), "aé´");
+        assert_eq!(marked_range(&composer, cx), Some(2..3));
     }
 
     #[gpui::test]

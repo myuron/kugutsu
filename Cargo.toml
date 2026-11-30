@@ -17,6 +17,7 @@ serde_json = "1.0.154"
 similar = "3.2.1"
 smol = "2"
 toml = "1.2.3"
+unicode-segmentation = "1.13.3"
 
 # Nix のサンドボックスには `xcrun metal` が無いので、Metal シェーダーは実行時にコンパイルする
 [target.'cfg(target_os = "macos")'.dependencies]

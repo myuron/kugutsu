@@ -4739,6 +4739,9 @@ mod tests {
             assert_eq!(active_tab_count(&workspace, cx), 3);
             cx.simulate_keystrokes("ctrl-b 2 a");
             assert_eq!(chat_keys(&workspace, cx, 1), ["a"]);
+            // タブを選ぶと入力欄にフォーカスが入り、文字が入る
+            let chat = chat_at(&workspace, cx, 1).expect("chat view");
+            assert_eq!(chat.read_with(cx, |chat, cx| chat.composer(cx)), "a");
             // prefix を使わない割り当ても効き、チャットには届かない
             cx.simulate_keystrokes("ctrl-shift-w");
             assert_eq!(active_tab_count(&workspace, cx), 4);

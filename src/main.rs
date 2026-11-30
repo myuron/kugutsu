@@ -2,6 +2,8 @@ mod agents;
 mod chat;
 mod chat_view;
 mod cli;
+mod composer;
+mod composer_view;
 mod config;
 mod font;
 mod icons;

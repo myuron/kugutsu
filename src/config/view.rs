@@ -121,12 +121,17 @@ impl ChatCallbacks {
 
     /// 操作 `event` を受け取るコールバック（ask の答えは除く）。
     fn for_event(&self, event: &ChatEvent) -> Option<Function> {
-        let index = match event {
-            ChatEvent::Submit(_) => 0,
-            ChatEvent::Interrupt => 1,
-            ChatEvent::Link { .. } => 2,
+        let name = match event {
+            ChatEvent::Submit(_) => "on_submit",
+            ChatEvent::Interrupt => "on_interrupt",
+            ChatEvent::Link { .. } => "on_link",
             ChatEvent::Answer { .. } => return None,
         };
+        // 位置ではなく名前で引くので、NAMES の並びを変えても取り違えない
+        let index = Self::NAMES
+            .iter()
+            .position(|candidate| *candidate == name)
+            .expect("every chat callback is listed in NAMES");
         self.0[index].clone()
     }
 }

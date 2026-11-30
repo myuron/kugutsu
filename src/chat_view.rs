@@ -401,6 +401,8 @@ impl ChatView {
                         .cursor_pointer()
                         .child(label.clone())
                         .on_click(cx.listener(move |_, _, _, cx| {
+                            // tool の行の中にあるので、行の開閉まで伝えない
+                            cx.stop_propagation();
                             cx.emit(ChatEvent::Link {
                                 item,
                                 label: label.clone(),
@@ -1687,6 +1689,28 @@ mod tests {
                 },
             ]
         );
+        // tool の行のリンクを押しても、行の開閉は起きない
+        append(
+            &view,
+            cx,
+            8,
+            ChatItem::Tool(ToolCall {
+                links: vec!["Open".into()],
+                ..match tool(Some("out")) {
+                    ChatItem::Tool(tool) => tool,
+                    _ => unreachable!(),
+                }
+            }),
+        );
+        click(cx, "chat-item-8-link-1:Open".into());
+        assert_eq!(
+            events.borrow().last(),
+            Some(&ChatEvent::Link {
+                item: Some(8),
+                label: "Open".into(),
+            })
+        );
+        assert!(!rendered(cx, "chat-item-8-output".into()));
     }
 
     #[gpui::test]

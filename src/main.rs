@@ -1,4 +1,5 @@
 mod agents;
+mod chat;
 mod chat_view;
 mod cli;
 mod config;

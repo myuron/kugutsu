@@ -177,6 +177,15 @@ impl<T> Panes<T> {
         out.into_iter()
     }
 
+    /// [`Panes::iter`] と同じ順に、書き換えられる形で列挙する。
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (PaneId, &mut T)> {
+        let mut out = Vec::new();
+        if let Some(root) = &mut self.root {
+            root.leaves_mut(&mut out);
+        }
+        out.into_iter()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.root.is_none()
     }
@@ -320,6 +329,17 @@ impl<T> Node<T> {
             Node::Split { children, .. } => {
                 for child in children {
                     child.leaves(out);
+                }
+            }
+        }
+    }
+
+    fn leaves_mut<'a>(&'a mut self, out: &mut Vec<(PaneId, &'a mut T)>) {
+        match self {
+            Node::Leaf { id, item } => out.push((*id, item)),
+            Node::Split { children, .. } => {
+                for child in children {
+                    child.leaves_mut(out);
                 }
             }
         }
@@ -555,5 +575,19 @@ mod tests {
         panes.split(Axis::Horizontal, "d");
         panes.focus(Direction::Up);
         assert_eq!(panes.active(), Some(&"b"));
+    }
+
+    #[test]
+    fn iter_mut_changes_every_pane_in_order() {
+        let mut panes = Panes::new(String::from("a"));
+        panes.split(Axis::Horizontal, String::from("b"));
+        panes.split(Axis::Vertical, String::from("c"));
+        let ids: Vec<_> = panes.iter().map(|(id, _)| id).collect();
+        for (id, item) in panes.iter_mut() {
+            assert!(ids.contains(&id));
+            item.push('!');
+        }
+        let items: Vec<_> = panes.iter().map(|(_, item)| item.clone()).collect();
+        assert_eq!(items, ["a!", "b!", "c!"]);
     }
 }

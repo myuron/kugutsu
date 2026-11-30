@@ -76,6 +76,10 @@ impl<T> Tabs<T> {
         self.items.iter()
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.items.iter_mut()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -189,5 +193,13 @@ mod tests {
         tabs.remove(0);
         tabs.remove(0);
         assert!(tabs.active_mut().is_none());
+    }
+
+    #[test]
+    fn iter_mut_changes_every_tab() {
+        let mut tabs = Tabs::new(1);
+        tabs.push(2);
+        tabs.iter_mut().for_each(|item| *item *= 10);
+        assert_eq!(tabs.iter().copied().collect::<Vec<_>>(), [10, 20]);
     }
 }

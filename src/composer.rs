@@ -262,8 +262,8 @@ pub enum EditKey {
     Ignore,
 }
 
-/// キーを入力欄の編集にする。修飾キーは完全に一致するものだけを扱い、文字を入れるキーは
-/// `None`（入力ハンドラが受け取る）。
+/// キーを入力欄の編集にする。修飾キーは完全に一致するものだけを扱う（Backspace・Delete・Tab は
+/// shift 付きも同じに扱う）。文字を入れるキーは `None`（入力ハンドラが受け取る）。
 pub fn edit_key(keystroke: &Keystroke) -> Option<EditKey> {
     let m = &keystroke.modifiers;
     let others = m.alt || m.function;
@@ -550,5 +550,9 @@ mod tests {
         assert_eq!(key("shift-a"), None);
         assert_eq!(key("ctrl-b"), None);
         assert_eq!(key("secondary-b"), None);
+        // ctrl・alt・cmd 付きの削除は扱わない（単語・行単位の削除は範囲外）
+        assert_eq!(key("ctrl-backspace"), None);
+        assert_eq!(key("alt-backspace"), None);
+        assert_eq!(key("alt-delete"), None);
     }
 }

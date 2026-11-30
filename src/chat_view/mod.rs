@@ -190,8 +190,8 @@ impl ChatView {
     }
 
     /// 入力欄を今の状態に合わせる: 本文の退避と復元、書き込めるか、プレースホルダ。
-    /// 状態を変える入口（`new`・`apply_change`・`detach`・`pick`・`answer`・`leave_message`）
-    /// の最後で呼ぶ。同じ状態なら入力欄の中身は変えない。
+    /// 状態を変える入口の最後で呼ぶ。同じ状態なら入力欄の中身は変えない（ストリーミング中の更新で
+    /// 書きかけや変換中の文字を消さない）。
     fn sync_composer(&mut self, cx: &mut Context<Self>) {
         use ComposerMode::*;
         let mode = self.current_composer_mode();
@@ -345,11 +345,12 @@ impl ChatView {
 
     /// 入力欄に書けるか（リクエストに答える前と、切り離された後は書けない）。
     fn composer_enabled(&self) -> bool {
-        self.current_composer_mode().enabled()
+        self.composer_mode.enabled()
     }
 
     /// 入力欄が扱わなかったキー（bubble）を受け取る。prefix とその割り当てはワークスペースが
-    /// 先に処理し、編集のキーと文字は入力欄が受け取る（変換中のキーも入力欄が止める）。
+    /// 先に処理し、編集のキーと文字は入力欄が受け取る（変換中のキーも、合成した文字を除いて入力欄が
+    /// 止める）。
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.detached {
             cx.stop_propagation();
@@ -592,7 +593,7 @@ impl ChatView {
     fn render_composer(&self, text: impl IntoElement) -> impl IntoElement {
         let ui = &self.colors;
         let small = px(self.font_size * SMALL);
-        let state = self.current_composer_mode().marker();
+        let state = self.composer_mode.marker();
         div()
             .flex_none()
             .px(px(TRANSCRIPT_PADDING))
@@ -1261,6 +1262,9 @@ mod tests {
         apply(&view, cx, ChatChange::Clear);
         assert!(rendered(cx, "chat-ask-3".into()));
         assert_eq!(events.borrow().len(), 1);
+        // 待っている間の更新でも、退避した本文はそのまま
+        view.read_with(cx, |view, _| assert_eq!(view.draft(), "ok"));
+        assert_composer_matches(&view, cx);
     }
 
     #[gpui::test]
@@ -1405,6 +1409,57 @@ mod tests {
         view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
         assert!(events.borrow().is_empty());
         assert_composer_matches(&view, cx);
+        assert_eq!(placeholder(&view, cx), Some("Detached after reload".into()));
+    }
+
+    /// 入力欄が出している案内（出していなければ `None`）。
+    fn placeholder(view: &Entity<ChatView>, cx: &mut VisualTestContext) -> Option<String> {
+        let composer = composer_entity(view, cx);
+        composer.read_with(cx, |composer, _| {
+            composer
+                .shows_placeholder()
+                .then(|| composer.placeholder().to_string())
+        })
+    }
+
+    #[gpui::test]
+    fn updates_while_typing_keep_the_text_and_the_preedit(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        type_text(cx, "d r");
+        set_preedit(&view, cx, "に");
+        // 状態の変わらない更新（ストリーミングなど）では、書きかけも変換中の文字も消さない
+        append(&view, cx, 0, assistant("streaming"));
+        apply(&view, cx, working("Bash", None));
+        apply(&view, cx, ChatChange::Clear);
+        assert!(composing(&view, cx));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "drに"));
+        assert_composer_matches(&view, cx);
+    }
+
+    #[gpui::test]
+    fn updates_while_writing_a_message_keep_it(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        type_text(cx, "d r");
+        apply(&view, cx, ask_change(0, &[("Deny", true)]));
+        assert_eq!(
+            placeholder(&view, cx),
+            Some("Answer the request above to type".into())
+        );
+        type_text(cx, "1");
+        assert_eq!(
+            placeholder(&view, cx),
+            Some("Write a message for this answer".into())
+        );
+        type_text(cx, "x");
+        // 後ろに次のリクエストが積まれても、作業中の表示が変わっても、書きかけのまま
+        apply(&view, cx, ask_change(1, &[("Allow", false)]));
+        apply(&view, cx, working("Bash", None));
+        apply(&view, cx, ChatChange::Clear);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.composer(cx), "x");
+            assert_eq!(view.draft(), "dr");
+        });
+        assert_composer_matches(&view, cx);
     }
 
     /// 入力欄（ComposerView）の Entity。
@@ -1429,12 +1484,15 @@ mod tests {
         composer.read_with(cx, |composer, _| composer.is_composing())
     }
 
-    /// 入力欄の書き込めるかとプレースホルダが、チャットビューの状態と合っているか。
+    /// 入力欄（書き込めるか・案内）が、チャットビューの今の状態から決まるものと合っているか
+    /// （状態を変えた後に `sync_composer` を呼び忘れていないか）。
     fn assert_composer_matches(view: &Entity<ChatView>, cx: &mut VisualTestContext) {
         view.read_with(cx, |view, cx| {
+            let mode = view.current_composer_mode();
+            assert_eq!(view.composer_mode, mode);
             let composer = view.composer.read(cx);
-            assert_eq!(composer.enabled(), view.composer_enabled());
-            assert_eq!(composer.placeholder(), view.composer_mode.placeholder());
+            assert_eq!(composer.enabled(), mode.enabled());
+            assert_eq!(composer.placeholder(), mode.placeholder());
         });
     }
 

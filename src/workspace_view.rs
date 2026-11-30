@@ -12,6 +12,7 @@ use gpui::{
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -91,14 +92,18 @@ impl Tab {
 /// タブのグループ。workspace ラインで切り替える。
 struct Workspace {
     tabs: Tabs<Tab>,
+    /// 作ったときの作業ディレクトリのベース名。後でシェルが `cd` しても変わらない。
+    name: Option<String>,
 }
 
 impl Workspace {
+    /// 新しいペインは kugutsu の作業ディレクトリで始まるので、その名前を付ける。
     fn new(first: Pane) -> Self {
         Self {
             tabs: Tabs::new(Tab {
                 panes: Panes::new(first),
             }),
+            name: workspace_name(std::env::current_dir().ok().as_deref()),
         }
     }
 }
@@ -694,7 +699,7 @@ impl WorkspaceView {
                         &format!("workspace-{index}"),
                         index == active_index,
                         Icon::Workspace,
-                        workspace_label(index),
+                        self.workspace_label_at(index),
                         &dots,
                         &self.config,
                     )
@@ -940,7 +945,7 @@ impl WorkspaceView {
                     .text_size(px(TEXT_LG))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(heading_color)
-                    .child(workspace_label(index)),
+                    .child(self.workspace_label_at(index)),
             )
             .children(note.map(|(text, selector)| {
                 div()
@@ -1054,6 +1059,24 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// `index` 番目の workspace の、workspace ライン・サイドバー・ステータスラインに出す名前。
+    fn workspace_label_at(&self, index: usize) -> String {
+        let name = self
+            .workspaces
+            .iter()
+            .nth(index)
+            .and_then(|w| w.name.as_deref());
+        workspace_label(index, name)
+    }
+
+    /// 全 workspace の名前（並び順）。
+    #[cfg(test)]
+    fn workspace_labels(&self) -> Vec<String> {
+        (0..self.workspaces.iter().count())
+            .map(|index| self.workspace_label_at(index))
+            .collect()
+    }
+
     /// ステータスラインに出す、今いる workspace・タブ・ペインの場所。
     fn status_location(&self, cx: &App) -> Option<String> {
         let tab = self.active_tab()?;
@@ -1062,7 +1085,7 @@ impl WorkspaceView {
         let active = tab.panes.active_id();
         let pane_number = tab.panes.iter().position(|(id, _)| id == active)? + 1;
         Some(status_location(
-            self.workspaces.active_index(),
+            &self.workspace_label_at(self.workspaces.active_index()),
             &tab_label(tab_index, title),
             pane_number,
             tab.panes.iter().count(),
@@ -1795,9 +1818,19 @@ fn tab_label(index: usize, title: Option<&str>) -> String {
     format!("{}: {}", index + 1, title.unwrap_or(UNTITLED_TAB))
 }
 
-/// workspace ラインに表示する名前。
-fn workspace_label(index: usize) -> String {
-    format!("Workspace {}", index + 1)
+/// workspace ラインに表示する名前。番号はタブと同じく prefix + 数字キーで選ぶときの番号。
+/// 名前が無ければ `Workspace N` にする。
+fn workspace_label(index: usize, name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("{}: {name}", index + 1),
+        None => format!("Workspace {}", index + 1),
+    }
+}
+
+/// workspace の名前にする、作業ディレクトリのベース名。
+/// ディレクトリが分からないときやベース名が無いとき（`/` など）は `None`。
+fn workspace_name(dir: Option<&Path>) -> Option<String> {
+    Some(dir?.file_name()?.to_string_lossy().into_owned())
 }
 
 /// サイドバーで Agent が workspace の中のどのタブ・ペインにいるかを表す。
@@ -1806,17 +1839,14 @@ fn agent_location(tab_index: usize, title: Option<&str>, pane_number: usize) -> 
     format!("{} · pane {pane_number}", tab_label(tab_index, title))
 }
 
-/// ステータスラインに出す場所（`Workspace 1 › 1: kugutsu › pane 1/3`）。
+/// ステータスラインに出す場所（`1: kugutsu › 1: claude › pane 1/3`）。
 fn status_location(
-    workspace_index: usize,
+    workspace_label: &str,
     tab_label: &str,
     pane_number: usize,
     pane_count: usize,
 ) -> String {
-    format!(
-        "{} › {tab_label} › pane {pane_number}/{pane_count}",
-        workspace_label(workspace_index)
-    )
+    format!("{workspace_label} › {tab_label} › pane {pane_number}/{pane_count}")
 }
 
 /// ステータスラインに出す Agent の数。1 つ以上いる状態だけを working・blocked・done の順に
@@ -2470,7 +2500,7 @@ mod tests {
             .debug_bounds("workspace-0")
             .expect("workspace item is rendered");
         let tab_item = cx.debug_bounds("tab-0").expect("tab item is rendered");
-        // ラベルの長さ（"Workspace 1" と "1: shell"）が違っても幅は揃う
+        // ラベルの長さ（"1: kugutsu" と "1: shell"）が違っても幅は揃う
         assert_eq!(workspace_item.size.width, tab_item.size.width);
         assert_eq!(
             workspace_item.size.width,
@@ -2635,8 +2665,53 @@ mod tests {
 
     #[test]
     fn workspace_label_numbers_from_one() {
-        assert_eq!(workspace_label(0), "Workspace 1");
-        assert_eq!(workspace_label(2), "Workspace 3");
+        assert_eq!(workspace_label(0, Some("kugutsu")), "1: kugutsu");
+        assert_eq!(workspace_label(2, Some("dotfiles")), "3: dotfiles");
+    }
+
+    #[test]
+    fn workspace_label_without_a_name_falls_back_to_the_index() {
+        assert_eq!(workspace_label(0, None), "Workspace 1");
+        assert_eq!(workspace_label(2, None), "Workspace 3");
+    }
+
+    #[test]
+    fn workspace_name_is_the_base_name_of_the_directory() {
+        assert_eq!(
+            workspace_name(Some(Path::new("/home/me/ghq/github.com/myuron/kugutsu"))),
+            Some("kugutsu".to_string())
+        );
+        assert_eq!(
+            workspace_name(Some(Path::new("/home/me/dotfiles/"))),
+            Some("dotfiles".to_string())
+        );
+    }
+
+    #[test]
+    fn workspace_name_is_none_without_a_base_name() {
+        assert_eq!(workspace_name(Some(Path::new("/"))), None);
+        assert_eq!(workspace_name(None), None);
+    }
+
+    /// テストを動かしているディレクトリ（新しいペインが始まるディレクトリ）のベース名。
+    fn launch_dir_name() -> String {
+        std::env::current_dir()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[gpui::test]
+    fn workspaces_are_named_after_the_launch_directory(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace(cx);
+        cx.simulate_keystrokes("ctrl-b shift-c");
+        let name = launch_dir_name();
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.workspace_labels()),
+            vec![format!("1: {name}"), format!("2: {name}")]
+        );
     }
 
     #[test]
@@ -2788,8 +2863,8 @@ mod tests {
     #[test]
     fn status_location_names_workspace_tab_and_pane() {
         assert_eq!(
-            status_location(0, "1: kugutsu", 1, 3),
-            "Workspace 1 › 1: kugutsu › pane 1/3"
+            status_location("1: kugutsu", "1: claude", 1, 3),
+            "1: kugutsu › 1: claude › pane 1/3"
         );
     }
 
@@ -2812,7 +2887,7 @@ mod tests {
         let (workspace, cx) = open_workspace_with_agents(cx);
         assert_eq!(
             workspace.read_with(cx, |w, cx| w.status_location(cx)),
-            Some("Workspace 1 › 1: shell › pane 2/2".to_string())
+            Some(format!("1: {} › 1: shell › pane 2/2", launch_dir_name()))
         );
         let line = bounds(cx, "status-line");
         let order = [

@@ -43,9 +43,8 @@ pub const INITIAL_SIZE: GridSize = GridSize {
 };
 
 const DEFAULT_TITLE: &str = "kugutsu";
-/// タイトル未設定のタブに表示する名前。
-const UNTITLED_TAB: &str = "shell";
-/// タイトル未設定のチャットのタブに表示する名前。
+/// タイトルの無いターミナル・チャットのタブに表示する名前。
+const UNTITLED_TERMINAL: &str = "shell";
 const UNTITLED_CHAT: &str = "chat";
 pub(crate) const WORKSPACE_BAR_HEIGHT: f32 = 34.0;
 const TAB_BAR_HEIGHT: f32 = 34.0;
@@ -101,6 +100,17 @@ struct Pane {
 }
 
 impl Pane {
+    /// プラグインが名前もアイコンも決めていない、どのビューのものでもないペイン。
+    fn new(content: PaneContent, subscription: Option<Subscription>) -> Self {
+        Self {
+            content,
+            title: None,
+            icon: None,
+            owner: None,
+            _subscription: subscription,
+        }
+    }
+
     fn terminal(&self) -> Option<&Entity<TerminalView>> {
         match &self.content {
             PaneContent::Terminal(view) => Some(view),
@@ -120,14 +130,14 @@ impl Pane {
     /// 名前が無いときにタブに出す名前。
     fn untitled(&self) -> &'static str {
         match &self.content {
-            PaneContent::Terminal(_) => UNTITLED_TAB,
+            PaneContent::Terminal(_) => UNTITLED_TERMINAL,
             PaneContent::Chat(_) => UNTITLED_CHAT,
         }
     }
 
     /// タブバーに出す名前（番号付き）。
     fn tab_label(&self, index: usize, cx: &App) -> String {
-        tab_label(index, Some(self.title(cx).unwrap_or(self.untitled())))
+        tab_label(index, self.title(cx).unwrap_or(self.untitled()))
     }
 
     fn icon(&self) -> Icon {
@@ -227,6 +237,9 @@ pub struct WorkspaceView {
     lua_tasks: HashMap<u64, Task<()>>,
     next_lua_task: u64,
     _agent_poll: Task<()>,
+    /// ウィンドウに最後に設定したタイトル（テスト用。gpui のテスト用ウィンドウからは読めない）。
+    #[cfg(test)]
+    applied_window_title: std::cell::RefCell<String>,
 }
 
 /// 設定（`init.lua`）を読み込む関数。呼ぶたびに新しい Lua state で評価する。
@@ -271,6 +284,8 @@ impl WorkspaceView {
             workspace_scroll: ScrollHandle::new(),
             tab_scroll: ScrollHandle::new(),
             _agent_poll: Self::poll_agents(window, cx),
+            #[cfg(test)]
+            applied_window_title: Default::default(),
         };
         // `init.lua` とプラグインが予定したタイマーと、頼んだコマンド
         this.start_lua_tasks(window, cx);
@@ -480,13 +495,7 @@ impl WorkspaceView {
             ViewKind::Chat => {
                 let config = &self.config;
                 let view = cx.new(|cx| ChatView::new(config, cx));
-                Ok(Pane {
-                    content: PaneContent::Chat(view),
-                    title: None,
-                    icon: None,
-                    owner: None,
-                    _subscription: None,
-                })
+                Ok(Pane::new(PaneContent::Chat(view), None))
             }
             ViewKind::Terminal { program, cwd } => {
                 let options = SpawnOptions {
@@ -496,13 +505,20 @@ impl WorkspaceView {
                 let name = options
                     .program
                     .as_ref()
-                    .map_or("shell".to_string(), |(program, _)| program.clone());
+                    .map_or(UNTITLED_TERMINAL.to_string(), |(program, _)| {
+                        program.clone()
+                    });
                 self.spawn_terminal_pane(options, window, cx)
                     .map_err(|err| format!("kugutsu.view.open: {name}: {err}"))
             }
         };
-        let mut pane = match pane {
-            Ok(pane) => pane,
+        let pane = match pane {
+            Ok(pane) => Pane {
+                title: spec.title,
+                icon: spec.icon,
+                owner: Some(id),
+                ..pane
+            },
             Err(err) => {
                 self.push_lua_error(err);
                 self.notify_view_closed(id, window, cx);
@@ -510,10 +526,9 @@ impl WorkspaceView {
                 return;
             }
         };
-        pane.title = spec.title;
-        pane.icon = spec.icon;
-        pane.owner = Some(id);
         let Some(tabs) = self.active_tabs_mut() else {
+            // 開く先が無い（今は `apply_view_requests` が先に確かめるので通らない）
+            self.notify_view_closed(id, window, cx);
             return;
         };
         tabs.push(Tab {
@@ -611,13 +626,7 @@ impl WorkspaceView {
     ) -> Pane {
         let view = cx.new(|cx| TerminalView::new(terminal, events, config, window, cx));
         let subscription = cx.subscribe_in(&view, window, Self::on_terminal_event);
-        Pane {
-            content: PaneContent::Terminal(view),
-            title: None,
-            icon: None,
-            owner: None,
-            _subscription: Some(subscription),
-        }
+        Pane::new(PaneContent::Terminal(view), Some(subscription))
     }
 
     /// アクティブなペインと同じサイズで `options` のターミナルを起動してペインにする。新しい
@@ -988,7 +997,10 @@ impl WorkspaceView {
     }
 
     fn sync_window_title(&self, window: &mut Window, cx: &mut Context<Self>) {
-        window.set_window_title(self.window_title_text(cx));
+        let title = self.window_title_text(cx);
+        window.set_window_title(title);
+        #[cfg(test)]
+        self.applied_window_title.replace(title.to_string());
     }
 
     /// ウィンドウタイトル（アクティブなペインの名前）。
@@ -2141,8 +2153,8 @@ fn scroll_status(offset: usize, history: usize) -> String {
 }
 
 /// タブバーに表示する名前（番号は prefix + 数字キーで選ぶときの番号）。
-fn tab_label(index: usize, title: Option<&str>) -> String {
-    format!("{}: {}", index + 1, title.unwrap_or(UNTITLED_TAB))
+fn tab_label(index: usize, title: &str) -> String {
+    format!("{}: {title}", index + 1)
 }
 
 /// workspace ラインに表示する名前。番号はタブと同じく prefix + 数字キーで選ぶときの番号。
@@ -3051,10 +3063,13 @@ mod tests {
     #[test]
     fn agent_location_includes_tab_and_pane() {
         assert_eq!(
-            agent_location(&tab_label(1, Some("kugutsu")), 2),
+            agent_location(&tab_label(1, "kugutsu"), 2),
             "2: kugutsu · pane 2"
         );
-        assert_eq!(agent_location(&tab_label(0, None), 1), "1: shell · pane 1");
+        assert_eq!(
+            agent_location(&tab_label(0, "shell"), 1),
+            "1: shell · pane 1"
+        );
     }
 
     /// `workspace_index` 番目の workspace・`tab_index` 番目のタブの `pane_nth` 番目のペインに
@@ -4236,8 +4251,8 @@ mod tests {
 
     #[test]
     fn tab_label_numbers_from_one() {
-        assert_eq!(tab_label(0, Some("vim")), "1: vim");
-        assert_eq!(tab_label(2, None), "3: shell");
+        assert_eq!(tab_label(0, "vim"), "1: vim");
+        assert_eq!(tab_label(2, "shell"), "3: shell");
     }
 
     #[test]
@@ -4556,16 +4571,12 @@ mod tests {
             workspace.read_with(cx, |w, cx| w.status_location(cx).unwrap())
         }
 
+        /// ウィンドウに最後に設定したタイトル。
         fn window_title_text(
             workspace: &Entity<WorkspaceView>,
             cx: &mut VisualTestContext,
         ) -> String {
-            workspace.read_with(cx, |w, cx| w.window_title_text(cx).to_string())
-        }
-
-        /// Lua の式の値を整数で読む。
-        fn count(workspace: &Entity<WorkspaceView>, cx: &mut VisualTestContext, name: &str) -> i64 {
-            lua_global(workspace, cx, name)
+            workspace.read_with(cx, |w, _| w.applied_window_title.borrow().clone())
         }
 
         /// テスト用の空のディレクトリ（実パス）。
@@ -4612,7 +4623,10 @@ mod tests {
                 "{}\n{}",
                 open_on_o(r#"{ kind = "chat", title = "Claude Code", icon = "chat" }"#),
                 r#"kugutsu.keymap.set("<prefix>t", function() v:set_title("Refactor") end)
-                kugutsu.keymap.set("<prefix>u", function() kugutsu.view.open({ kind = "chat" }) end)"#
+                kugutsu.keymap.set("<prefix>u", function() kugutsu.view.open({ kind = "chat" }) end)
+                kugutsu.keymap.set("<prefix>i", function()
+                    kugutsu.view.open({ kind = "terminal", cmd = { "sleep", "30" }, icon = "chat" })
+                end)"#
             );
             let (workspace, cx) = open_workspace_with_init_lua(cx, &init);
             cx.simulate_keystrokes("ctrl-b o");
@@ -4640,6 +4654,11 @@ mod tests {
                 ["1: shell", "2: Refactor", "3: chat"]
             );
             assert!(cx.debug_bounds("tab-2-icon-chat").is_some());
+
+            // 中身の既定と違うアイコンも指定できる
+            cx.simulate_keystrokes("ctrl-b i");
+            assert!(is_rendered(cx, "tab-3-icon-chat"));
+            assert!(!is_rendered(cx, "tab-3-icon-terminal"));
         }
 
         #[gpui::test]
@@ -4668,11 +4687,15 @@ mod tests {
         fn scroll_mode_does_nothing_in_a_chat_view(cx: &mut TestAppContext) {
             let (workspace, cx) =
                 open_workspace_with_init_lua(cx, &open_on_o(r#"{ kind = "chat" }"#));
-            cx.simulate_keystrokes("ctrl-b o ctrl-b [ k");
+            cx.simulate_keystrokes("ctrl-b o ctrl-b [");
+            cx.run_until_parked();
+            assert!(!is_rendered(cx, "status-scroll"));
+            cx.simulate_keystrokes("k");
             assert_eq!(chat_keys(&workspace, cx, 1), ["k"]);
             // ターミナルのタブでスクロールモードに入ってからチャットに移っても、キーはチャットへ。
             // スクロールモードでは ctrl-b もスクロールのキーなので、タブはクリックで移る
             cx.simulate_keystrokes("ctrl-b 1 ctrl-b [");
+            assert!(scroll_position(&workspace, cx).is_some());
             cx.run_until_parked();
             click(cx, "tab-1");
             cx.simulate_keystrokes("k");
@@ -4706,7 +4729,7 @@ mod tests {
             cx.simulate_keystrokes("ctrl-b o ctrl-b x");
             assert_eq!(active_tab_count(&workspace, cx), 1);
             cx.run_until_parked();
-            assert_eq!(count(&workspace, cx, "closed"), 1);
+            assert_eq!(lua_global(&workspace, cx, "closed"), 1);
         }
 
         #[gpui::test]
@@ -4724,12 +4747,12 @@ mod tests {
             cx.simulate_keystrokes("ctrl-b o ctrl-b k");
             cx.run_until_parked();
             assert_eq!(active_tab_count(&workspace, cx), 1);
-            assert_eq!(count(&workspace, cx, "closed"), 1);
+            assert_eq!(lua_global(&workspace, cx, "closed"), 1);
             // 開いてすぐ閉じる
             cx.simulate_keystrokes("ctrl-b i");
             cx.run_until_parked();
             assert_eq!(active_tab_count(&workspace, cx), 1);
-            assert_eq!(count(&workspace, cx, "closed"), 2);
+            assert_eq!(lua_global(&workspace, cx, "closed"), 2);
         }
 
         #[gpui::test]
@@ -4755,8 +4778,8 @@ mod tests {
             cx.simulate_keystrokes("ctrl-b x");
             cx.run_until_parked();
             assert_eq!(tab_labels(&workspace, cx), ["1: shell", "2: again"]);
-            assert_eq!(count(&workspace, cx, "closed_first"), 1);
-            assert_eq!(count(&workspace, cx, "closed_other"), 1);
+            assert_eq!(lua_global(&workspace, cx, "closed_first"), 1);
+            assert_eq!(lua_global(&workspace, cx, "closed_other"), 1);
         }
 
         #[gpui::test]
@@ -4861,7 +4884,7 @@ mod tests {
             );
             cx.simulate_keystrokes("ctrl-b o");
             wait_until(cx, |cx| {
-                active_tab_count(&workspace, cx) == 1 && count(&workspace, cx, "closed") == 1
+                active_tab_count(&workspace, cx) == 1 && lua_global(&workspace, cx, "closed") == 1
             });
         }
 
@@ -4874,11 +4897,10 @@ mod tests {
             );
             let (workspace, cx) = open_workspace_with_init_lua(cx, &init);
             cx.simulate_keystrokes("ctrl-b o ctrl-b k");
-            // 閉じたペインはターミナルごと落ちるので、プロセスの終了は届かない
-            let start = std::time::Instant::now();
-            wait_until(cx, |_| start.elapsed() > Duration::from_millis(300));
+            // 閉じたペインはターミナルも購読も落ちるので、プロセスの終了は届かず 1 回のまま
+            cx.run_until_parked();
             assert_eq!(active_tab_count(&workspace, cx), 1);
-            assert_eq!(count(&workspace, cx, "closed"), 1);
+            assert_eq!(lua_global(&workspace, cx, "closed"), 1);
         }
 
         #[gpui::test]
@@ -4897,7 +4919,7 @@ mod tests {
             cx.simulate_keystrokes("ctrl-b o");
             cx.run_until_parked();
             assert_eq!(active_tab_count(&workspace, cx), 1);
-            assert_eq!(count(&workspace, cx, "closed"), 1);
+            assert_eq!(lua_global(&workspace, cx, "closed"), 1);
             let message = workspace
                 .read_with(cx, |w, _| w.config_error_message())
                 .unwrap();
@@ -4906,7 +4928,34 @@ mod tests {
             cx.simulate_keystrokes("ctrl-b u");
             cx.run_until_parked();
             assert_eq!(active_tab_count(&workspace, cx), 1);
-            assert_eq!(count(&workspace, cx, "closed"), 2);
+            assert_eq!(lua_global(&workspace, cx, "closed"), 2);
+            let errors = workspace.read_with(cx, |w, _| w.config_errors.clone());
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("kugutsu-no-such-program")),
+                "{errors:?}"
+            );
+        }
+
+        #[gpui::test]
+        fn on_close_is_dropped_when_reloading_before_it_runs(cx: &mut TestAppContext) {
+            // 起動時も reload 後も、init.lua が最初に開くビューの id は 0
+            let (workspace, cx, _source) = open_reloadable_workspace(
+                cx,
+                r#"closed = 0
+                kugutsu.view.open({ kind = "chat", title = "boot",
+                    on_close = function() closed = closed + 1 end })"#,
+            );
+            // 閉じた直後、on_close が呼ばれる次のティックより前に reload する
+            workspace.update_in(cx, |w, window, cx| {
+                w.run(Command::ClosePane, window, cx);
+                w.reload_config(window, cx);
+            });
+            cx.run_until_parked();
+            // 古い state で予約した on_close は、新しい state の id 0 のビューに届かない
+            assert_eq!(tab_labels(&workspace, cx), ["1: shell", "2: boot"]);
+            assert_eq!(lua_global(&workspace, cx, "closed"), 0);
         }
 
         #[gpui::test]
@@ -4935,10 +4984,10 @@ mod tests {
             cx.simulate_keystrokes("ctrl-b 2 ctrl-b x");
             cx.run_until_parked();
             assert_eq!(tab_labels(&workspace, cx), ["1: shell", "2: New"]);
-            assert_eq!(count(&workspace, cx, "closed"), 0);
+            assert_eq!(lua_global(&workspace, cx, "closed"), 0);
             cx.simulate_keystrokes("ctrl-b 2 ctrl-b x");
             cx.run_until_parked();
-            assert_eq!(count(&workspace, cx, "closed"), 1);
+            assert_eq!(lua_global(&workspace, cx, "closed"), 1);
         }
 
         #[gpui::test]
@@ -4983,7 +5032,7 @@ mod tests {
         fn closing_the_last_view_closes_the_window(cx: &mut TestAppContext) {
             let init = format!(
                 "{}\n{}",
-                counting(r#"kind = "chat""#),
+                open_on_o(r#"{ kind = "chat" }"#),
                 r#"kugutsu.keymap.set("<prefix>k", function() v:close() end)"#
             );
             let (workspace, cx) = open_workspace_with_init_lua(cx, &init);

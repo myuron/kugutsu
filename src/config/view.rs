@@ -6,8 +6,6 @@
 //! [`dispatch_close`] で `on_close` を呼ぶ。
 
 use std::collections::HashMap;
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use mlua::{Function, Lua, Table, Value};
@@ -134,8 +132,11 @@ fn parse(opts: &Value, home: Option<&Path>) -> Result<(ViewSpec, Option<Function
             ("on_close", Value::Function(function)) => on_close = Some(function),
             ("cmd", value) => cmd = Some(value),
             ("cwd", Value::String(dir)) => {
-                let dir = PathBuf::from(OsString::from_vec(dir.as_bytes().to_vec()));
-                cwd = Some(expand_home(dir, home));
+                // ターミナルの `$PWD` に入れるので、UTF-8 の文字列でなければならない
+                let dir = dir
+                    .to_str()
+                    .map_err(|_| format!("{path}: expected UTF-8 text"))?;
+                cwd = Some(expand_home(PathBuf::from(&*dir), home));
             }
             ("title" | "icon" | "cwd", other) => {
                 return Err(format!(
@@ -164,7 +165,7 @@ fn parse(opts: &Value, home: Option<&Path>) -> Result<(ViewSpec, Option<Function
             ViewKind::Chat
         }
         Value::String(kind) if kind.as_bytes() == b"terminal" => ViewKind::Terminal {
-            program: cmd.as_ref().map(program).transpose()?,
+            program: cmd.as_ref().map(terminal_program).transpose()?,
             cwd,
         },
         other => {
@@ -197,7 +198,7 @@ fn icon_named(name: &str) -> Result<Icon, String> {
 
 /// `cmd` をターミナルで起動するプログラムと引数にする。PTY に渡すプログラムは UTF-8 の
 /// 文字列でしか指定できないので、そうでない引数は（化けさせずに）エラーにする。
-fn program(cmd: &Value) -> Result<(String, Vec<String>), String> {
+fn terminal_program(cmd: &Value) -> Result<(String, Vec<String>), String> {
     let argv = system::argv(cmd).map_err(|reason| format!("opts.{reason}"))?;
     let mut argv = argv
         .into_iter()

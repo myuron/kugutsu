@@ -2355,6 +2355,14 @@ mod tests {
                 format!("{open}: opts.cwd: expected string, got number"),
             ),
             (
+                r#"kugutsu.view.open({ kind = "terminal", cwd = "/tmp/caf\xe9" })"#,
+                format!("{open}: opts.cwd: expected UTF-8 text"),
+            ),
+            (
+                r#"kugutsu.view.open({ kind = "terminal", cwd = "/tmp/caf\xe9" })"#,
+                format!("{open}: opts.cwd: expected UTF-8 text"),
+            ),
+            (
                 r#"local view = kugutsu.view.open({ kind = "chat" })
                 view:set_title()"#,
                 "init.lua:2: kugutsu.view: set_title: expected string, got nil".to_string(),
@@ -2443,6 +2451,7 @@ mod tests {
         fire(&runtime, scheduled[0].0).unwrap();
         assert_eq!(runtime.take_view_requests().len(), 1);
     }
+
     #[test]
     fn runtime_call_errors_have_no_traceback() {
         let runtime = eval("").runtime.expect("runtime");

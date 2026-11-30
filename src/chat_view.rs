@@ -10,7 +10,7 @@ use crate::theme::UiColors;
 
 pub struct ChatView {
     focus_handle: FocusHandle,
-    /// テーマの UI の配色。
+    /// テーマの UI の配色（文字色に使う。背景はペイン領域がターミナルと同じ色で塗る）。
     colors: UiColors,
     /// 受け取ったキー（テスト用）。#77 で入力欄ができたら、そちらで確かめる形に置き換える。
     #[cfg(test)]
@@ -45,11 +45,10 @@ impl ChatView {
 
     /// prefix とその割り当て以外のキー（ワークスペースが先に処理する）を受け取る。
     /// ターミナルなどほかのビューへは渡さない。
+    #[cfg_attr(not(test), allow(unused_variables))]
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         #[cfg(test)]
         self.received_keys.push(event.keystroke.unparse());
-        #[cfg(not(test))]
-        let _ = event;
         cx.stop_propagation();
     }
 }

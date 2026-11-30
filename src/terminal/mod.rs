@@ -72,7 +72,9 @@ impl Terminal {
         size: GridSize,
     ) -> io::Result<(Self, UnboundedReceiver<Event>)> {
         let cwd = options.cwd.map(working_directory).transpose()?;
-        // `$PWD` を信じるシェルやツールがずれないよう、作業ディレクトリに合わせる
+        // `$PWD` を信じるシェルやツールがずれないよう、作業ディレクトリに合わせる。alacritty は
+        // 環境変数を文字列でしか受け取らないので、UTF-8 でないパスでは設定しない（`kugutsu.view` は
+        // そうしたパスを受け付けない）
         let env = cwd
             .as_deref()
             .and_then(|cwd| cwd.to_str())
@@ -294,7 +296,11 @@ impl Drop for Terminal {
 /// たどる。alacritty は起動したプロセスの中でディレクトリを変え、失敗しても無視する
 /// （kugutsu のディレクトリのまま動く）ので、ディレクトリでなければ先にエラーにする。
 fn working_directory(cwd: PathBuf) -> io::Result<PathBuf> {
-    let cwd = std::env::current_dir()?.join(cwd);
+    let cwd = if cwd.is_absolute() {
+        cwd
+    } else {
+        std::env::current_dir()?.join(cwd)
+    };
     if cwd.is_dir() {
         Ok(cwd)
     } else {
@@ -384,9 +390,10 @@ mod tests {
             cwd: Some(dir.clone()),
             ..sh("pwd -P; printf \"pwd=$PWD\"")
         };
-        let (terminal, mut events) = Terminal::spawn(options, SIZE).unwrap();
+        // 一時ディレクトリのパスは長い（macOS では 80 文字ほど）ので、折り返さない幅にする
+        let size = GridSize { cols: 300, ..SIZE };
+        let (terminal, mut events) = Terminal::spawn(options, size).unwrap();
         run_until_exit(&terminal, &mut events);
-        // 長いパスは折り返すが、行をつなげれば一続きになる
         let text = screen_text(&terminal);
         let dir = dir.to_string_lossy();
         assert!(text.contains(&format!("{dir} ")), "{text}");
@@ -397,17 +404,21 @@ mod tests {
     fn relative_cwd_starts_from_the_current_directory() {
         let options = SpawnOptions {
             cwd: Some(PathBuf::from("src")),
-            ..sh("printf \"pwd=$PWD\"")
+            ..sh("pwd -P; printf \"pwd=$PWD\"")
         };
-        let (terminal, mut events) = Terminal::spawn(options, SIZE).unwrap();
+        let size = GridSize { cols: 300, ..SIZE };
+        let (terminal, mut events) = Terminal::spawn(options, size).unwrap();
         run_until_exit(&terminal, &mut events);
         let expected = std::env::current_dir().unwrap().join("src");
         let text = screen_text(&terminal);
+        let real = std::fs::canonicalize(&expected).unwrap();
+        assert!(text.contains(&format!("{} ", real.display())), "{text}");
         assert!(
             text.contains(&format!("pwd={}", expected.display())),
             "{text}"
         );
     }
+
     #[test]
     fn missing_cwd_is_an_error() {
         let dir = fresh_dir("missing-cwd");
@@ -422,6 +433,7 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::NotFound, "{}", cwd.display());
         }
     }
+
     fn screen_text(terminal: &Terminal) -> String {
         terminal
             .snapshot(&dark())

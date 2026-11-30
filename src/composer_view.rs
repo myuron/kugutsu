@@ -1427,9 +1427,13 @@ mod tests {
         // 変換中でも、編集のキー（テスト環境では Enter・Tab にも文字が付く）と、ctrl・cmd 付きの
         // キーは IME のものとして止める
         set_preedit(&composer, cx, "´");
-        cx.simulate_keystrokes("enter tab shift-enter ctrl-e->e cmd-e->e");
+        cx.simulate_keystrokes("enter tab shift-enter escape ctrl-e->e cmd-e->e");
         assert_eq!(text(&composer, cx), "aé´");
         assert_eq!(marked_range(&composer, cx), Some(2..3));
+        // alt 付きで文字の付くキー（macOS の option で打つ文字）は、通常と同じく文字として確定する
+        cx.simulate_keystrokes("alt-e->é");
+        assert_eq!(text(&composer, cx), "aéé");
+        assert_eq!(marked_range(&composer, cx), None);
     }
 
     #[gpui::test]

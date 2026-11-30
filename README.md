@@ -11,7 +11,7 @@ Kugutsu is an ADE (Agentic Development Environment) written in Rust with [gpui](
 It is a terminal workspace for running coding agents side by side:
 
 - **Workspaces, tabs and panes** — group terminals into workspaces, open multiple tabs, and split panes vertically or horizontally, all driven by tmux-style prefix keys. Workspaces are named after the directory kugutsu was launched from (e.g. `1: kugutsu`).
-- **Agent sidebar** — detects coding agents running in each terminal (Claude Code, Codex) and lists them under their workspace with their tab and pane. Each state has its own icon and color, so the agents that need you stand out:
+- **Agent sidebar** — detects coding agents running in each terminal (Claude Code, Codex) and lists them under their workspace with their tab and pane (`1: claude · pane 1`). Agents in plugin views report their state themselves ([`view:set_agent`](#views)) and are listed next to them, marked `GUI` when they run in a chat view (`2: Claude Code · GUI`). Each state has its own icon and color, so the agents that need you stand out:
   - `working` (spinner) — the agent is processing
   - `blocked` (alert, pulsing on a tinted row) — the agent is waiting for your answer (e.g. a permission prompt)
   - `done` (check) — the agent finished while you were looking elsewhere
@@ -634,6 +634,7 @@ local view = kugutsu.view.open({
   on_close = function() proc:kill() end,
 })
 view:set_title("Refactor sidebar")
+view:set_agent({ kind = "Claude Code", state = "working" })
 view:close()
 
 -- A terminal running a given command, e.g. an "open in TUI" button
@@ -645,11 +646,12 @@ kugutsu.view.open({ kind = "terminal", cmd = { "claude", "--resume", id }, cwd =
 - `icon` is the tab's icon, `"chat"` or `"terminal"`. It defaults to the icon of the kind.
 - `cmd` and `cwd` are only allowed with `kind = "terminal"`. `cmd` is a list of the program and its arguments, as in `kugutsu.system`; without it the terminal runs your shell. The program is started directly, with Kugutsu's environment (`PATH`) and without a login shell, so on macOS a Kugutsu started from Finder or the Dock may not find programs installed by your shell profile; use an absolute path or `{ "sh", "-lc", "..." }`. `cwd` sets the working directory and `$PWD`; a leading `~` means the home directory, and a relative path starts from Kugutsu's working directory. `cmd` and `cwd` must be UTF-8 text.
 - `on_close()` is called once when the tab goes away, whatever the reason: the tab was closed (`close_pane`), `view:close()` was called, the terminal's program exited, or the view could not be opened (e.g. `cwd` does not exist; the reason is shown in the status line). It is called right after, not while the tab is being closed, and can open or close other views.
-- `view:set_title(text)` changes the title. `view:close()` closes the tab. Both do nothing once the view is closed.
+- `view:set_title(text)` changes the title. `view:close()` closes the tab. `set_title`, `set_agent` and `close` do nothing once the view is closed.
+- `view:set_agent(agent)` reports the agent running in the view, so it shows in the agent sidebar, the dots of the workspace and tab bars, and the counts of the status line, like agents detected in terminals. `agent` is `{ kind = "Claude Code", state = "working" }`: `kind` is the non-empty name shown in the sidebar, and `state` is `"working"`, `"blocked"` or `"idle"`. `view:set_agent(nil)` (or no argument) removes the agent. `done` is not reported: as for terminals, an agent that goes from `working` to `idle` while its view is not focused shows as `done` until you focus the view. Reporting a different `kind` starts a new agent. In a terminal view, the reported agent takes precedence over the one detected in the terminal, and removing it shows the detected one again.
 - The prefix key and its bindings, and bindings without the prefix, keep working in a chat view; other keys go to the view. A chat view cannot be split yet: splitting does nothing in it. A terminal view can be split like any terminal; the panes added by splitting are not part of the view, so `view:close()` closes only the view's own pane, and the tab shows the title of its active pane.
 - Invalid arguments raise an error. It can be called while `init.lua` and plugins are loading, from mapped functions and from callbacks. Opened from a callback, the new tab still takes the focus.
-- In a mapped function, `kugutsu.action.*` runs first and the views open after it, so `kugutsu.action.new_workspace()` followed by `kugutsu.view.open(...)` opens the view in the new workspace. In the same function as `kugutsu.action.reload_config()`, the `kugutsu.view` calls (open, `set_title`, `close`) are dropped with the old Lua state and have no effect.
-- `reload_config` keeps the views open but detaches them from Lua: the old handles stop working and `on_close` is not called for them. Views opened while `init.lua` is evaluated open again on every reload. When the last tab closes and the window closes with it, `on_close` is not called.
+- In a mapped function, `kugutsu.action.*` runs first and the views open after it, so `kugutsu.action.new_workspace()` followed by `kugutsu.view.open(...)` opens the view in the new workspace. In the same function as `kugutsu.action.reload_config()`, the `kugutsu.view` calls (open, `set_title`, `set_agent`, `close`) are dropped with the old Lua state and have no effect.
+- `reload_config` keeps the views open but detaches them from Lua: the old handles stop working and `on_close` is not called for them. The agents they reported are removed, since nothing updates them any more; a view opened again by the reloaded `init.lua` shows an agent once the plugin reports one. Views opened while `init.lua` is evaluated open again on every reload. When the last tab closes and the window closes with it, `on_close` is not called.
 
 ### External plugins (Nix)
 

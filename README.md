@@ -281,6 +281,8 @@ return {
     chart_track = "#1a1b1d",         -- tracks of bar charts in the right sidebar
     chart_fill = "#4f4f4f",          -- bars of bar charts
     chart_highlight = "#ececec",     -- the highlighted bar and the values of stats and headings
+    diff_added = "#7aa886",          -- added lines in the diffs of chat views
+    diff_removed = "#c26a6a",        -- removed lines in the diffs of chat views
   },
 }
 ```
@@ -297,6 +299,8 @@ Every key is optional. The keys in `terminal` and the first group of `ui` keys t
 | `chart_track` | `bar_border` |
 | `chart_fill` | `inactive_foreground` mixed with 40% of `bar_background` |
 | `chart_highlight` | `prefix_indicator` |
+| `diff_added` | `terminal.ansi` green (the 3rd color) |
+| `diff_removed` | `terminal.ansi` red (the 2nd color) |
 
 Unknown keys, colors that are not `"#rrggbb"` and an `ansi` list without exactly 16 colors are errors. The theme's name is the file name; a `name` key is allowed but ignored.
 
@@ -313,7 +317,7 @@ kugutsu.opt.theme_overrides = {
 }
 ```
 
-Only the given colors change: overriding `bar_background` does not recompute the derived colors such as `raised_background`, so set those too if needed. The overrides also apply when the theme is not found, on top of the default theme.
+Only the given colors change: overriding `bar_background` does not recompute the derived colors such as `raised_background` (and overriding `terminal.ansi` does not recompute `diff_added` and `diff_removed`), so set those too if needed. The overrides also apply when the theme is not found, on top of the default theme.
 
 #### Registering themes from Lua
 
@@ -640,7 +644,7 @@ view:close()
 kugutsu.view.open({ kind = "terminal", cmd = { "claude", "--resume", id }, cwd = "~/src/project" })
 ```
 
-- `kind` is required: `"chat"` opens a chat view for agents (its content is filled by later APIs), and `"terminal"` opens a terminal.
+- `kind` is required: `"chat"` opens a [chat view](#chat-views) for agents, and `"terminal"` opens a terminal.
 - `title` is shown in the tab bar, the window title and the status line. It takes precedence over the title a program sets. Without it, a chat tab is called `chat`, and a terminal tab shows the program's title, or `shell` when the program sets none.
 - `icon` is the tab's icon, `"chat"` or `"terminal"`. It defaults to the icon of the kind.
 - `cmd` and `cwd` are only allowed with `kind = "terminal"`. `cmd` is a list of the program and its arguments, as in `kugutsu.system`; without it the terminal runs your shell. The program is started directly, with Kugutsu's environment (`PATH`) and without a login shell, so on macOS a Kugutsu started from Finder or the Dock may not find programs installed by your shell profile; use an absolute path or `{ "sh", "-lc", "..." }`. `cwd` sets the working directory and `$PWD`; a leading `~` means the home directory, and a relative path starts from Kugutsu's working directory. `cmd` and `cwd` must be UTF-8 text.
@@ -650,6 +654,57 @@ kugutsu.view.open({ kind = "terminal", cmd = { "claude", "--resume", id }, cwd =
 - Invalid arguments raise an error. It can be called while `init.lua` and plugins are loading, from mapped functions and from callbacks. Opened from a callback, the new tab still takes the focus.
 - In a mapped function, `kugutsu.action.*` runs first and the views open after it, so `kugutsu.action.new_workspace()` followed by `kugutsu.view.open(...)` opens the view in the new workspace. In the same function as `kugutsu.action.reload_config()`, the `kugutsu.view` calls (open, `set_title`, `close`) are dropped with the old Lua state and have no effect.
 - `reload_config` keeps the views open but detaches them from Lua: the old handles stop working and `on_close` is not called for them. Views opened while `init.lua` is evaluated open again on every reload. When the last tab closes and the window closes with it, `on_close` is not called.
+
+#### Chat views
+
+A chat view is drawn by Kugutsu, and the plugin fills it through the handle. Nothing in it is specific to one agent, and no Lua runs while it is drawn: the plugin pushes content, and a streamed line only appends or updates one item.
+
+```lua
+local view = kugutsu.view.open({
+  kind = "chat",
+  title = "Claude Code",
+  on_submit = function(text) end,      -- Enter in the input box
+  on_interrupt = function() end,       -- Esc
+  on_link = function(item, label) end, -- a link was clicked
+})
+
+view:set_header({ title = "Refactor sidebar", directory = "~/src/kugutsu", branch = "main",
+                  context = 0.38, links = { "Open in TUI" } })
+view:append({ type = "user", text = "Fix the scroll offset", attachments = { "scroll.rs" } })
+local reply = view:append({ type = "assistant", text = "Looking at `scroll.rs`." })
+view:update(reply, { text = "Looking at `scroll.rs` first." })
+local read = view:append({ type = "tool", name = "Read", summary = "src/scroll.rs" })
+view:update(read, { status = "done", output = "210 lines" })
+view:append({ type = "diff", path = "src/scroll.rs", old = old, new = new, line = 131,
+              links = { "Open in editor" } })
+view:append({ type = "todo", items = { { text = "Fix the offset", status = "done" },
+                                        { text = "Run the tests", status = "in_progress" } } })
+view:set_working({ label = "Bash", detail = "cargo test" })
+view:ask({
+  title = "Run this command?", tool = "Bash", input = "cargo test", description = "Runs the tests",
+  options = { { label = "Allow" }, { label = "Deny and tell Claude", message = true } },
+}, function(option, message) end)
+```
+
+- `on_submit`, `on_interrupt` and `on_link` are only allowed with `kind = "chat"`. `on_link(item, label)` gets the item's id, or `nil` for a link in the header.
+- `view:append(item)` adds an item at the end and returns its id. Items by `type`:
+  - `user`: `text`, and optional `attachments` (a list of names shown as chips). Drawn as a bubble on the right.
+  - `assistant`: `text` in Markdown. Paragraphs, headings, lists, quotes, inline code and code blocks are drawn; tables, images and HTML are shown as written, and links as their text. There is no syntax highlighting.
+  - `tool`: `name`, and optional `summary` (one line), `status` (`"running"` (default), `"done"` or `"error"`), `output` and `links`. Drawn as one row; clicking it shows the output.
+  - `diff`: `path`, `old` and `new` text, and optional `line` (the line number of the first line of `old` in the file, default 1) and `links`. Drawn as a card with the changed lines, three lines around them, and the numbers of added and removed lines.
+  - `todo`: `items`, each with `text` and `status` (`"pending"` (default), `"in_progress"` or `"done"`). Drawn as a checklist.
+- `links` are labels of buttons on the item; they must not be empty or repeat within an item.
+- Outputs and diffs show at most 200 lines.
+- `view:update(id, fields)` changes the given fields of an item; `type` cannot change. The result is checked like `append`. Fields cannot be removed, and an unknown id is an error.
+- `view:clear()` removes all items. Their ids stop working; new items get new ids. Permission requests stay.
+- `view:set_header(header)` replaces the header row: `title`, and optional `directory`, `branch`, `context` (the context usage from 0 to 1, drawn as a meter) and `links`. `nil` removes it.
+- `view:set_working(working)` shows a spinner row with `label`, an optional `detail`, the elapsed time and "Esc to interrupt". Calling it again while it is shown changes the text and keeps counting; `elapsed` (seconds, 0 to 604800) restarts the count from that value. `nil` hides it.
+- `view:ask(request, callback)` shows a permission request card with `title`, and optional `tool`, `input` (a command or input, drawn as code) and `description`, and 1 to 9 `options`, each with a `label`. An option is picked with its number key or a click, and `callback(option, message)` is called once with the option's number. For an option with `message = true`, the input box asks for a message first: Enter answers with it (`nil` when empty), and Esc goes back to the options. Requests queue and are shown one at a time; the input box is disabled until the shown one is answered. `view:ask` returns an id, and `view:cancel_ask(id)` removes the request without calling its callback.
+- The transcript scrolls, and follows new content while it is at the bottom.
+- The input box is a simple one for now: it takes typed text, Backspace, Enter to send and Shift+Enter for a new line.
+- The text uses `font_size` and code uses `font_family`, like the terminal. The colors come from the theme, with `diff_added` and `diff_removed` for diffs.
+- Once the view is closed, these methods do nothing, `append` and `ask` return `nil`, and pending `ask` callbacks are not called; clean up in `on_close`. They raise an error on a terminal view.
+- After `reload_config`, a detached chat view keeps its items, but its permission requests and working row go away and its input box is disabled.
 
 ### External plugins (Nix)
 

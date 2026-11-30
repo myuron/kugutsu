@@ -700,6 +700,8 @@ mod tests {
         }))
     }
 
+    /// 最後に描いたフレームに `text` の要素があるか。消えた要素が残ることがあるので、
+    /// 出たことを確かめるときだけ使う（消えたことは [`rendered`] で確かめる）。
     fn drawn(cx: &mut VisualTestContext, text: String) -> bool {
         cx.debug_bounds(selector(text)).is_some()
     }
@@ -720,6 +722,8 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// 今の状態を新しいウィンドウに描いて、`text` の要素が出るか（消えたことも確かめられる）。
+    /// 同じ `ListState` を別の大きさで描き直すので、位置やスクロールを確かめるテストでは使わない。
     fn rendered(cx: &mut VisualTestContext, text: String) -> bool {
         is_rendered::<ChatView>(cx, selector(text))
     }
@@ -849,6 +853,7 @@ mod tests {
             "chat-item-1-assistant",
             "chat-item-1-code-1",
             "chat-item-2-tool",
+            "chat-item-2-status:done",
             "chat-item-3-diff",
             "chat-item-3-counts:+2-1",
             "chat-item-4-todo:1/3",

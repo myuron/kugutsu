@@ -11,6 +11,11 @@ pub(super) struct Fields<'a> {
 }
 
 impl<'a> Fields<'a> {
+    /// エラーメッセージに出す、この table の位置（`item` や `item.items[1]` など）。
+    pub(super) fn path(&self) -> &str {
+        self.path
+    }
+
     pub(super) fn of(value: &'a Value, path: &'a str) -> Result<Self, String> {
         match value {
             Value::Table(table) => Ok(Self { table, path }),

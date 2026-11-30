@@ -47,7 +47,6 @@ pub(super) fn parse_item(value: &Value) -> Result<ChatItem, String> {
             summary: fields.optional_string("summary")?,
             status: choice(
                 &fields,
-                path,
                 "status",
                 &[
                     ("running", ToolStatus::Running),
@@ -57,14 +56,14 @@ pub(super) fn parse_item(value: &Value) -> Result<ChatItem, String> {
             )?
             .unwrap_or(ToolStatus::Running),
             output: fields.optional_string("output")?,
-            links: links(&fields, path)?,
+            links: links(&fields)?,
         }),
         "diff" => ChatItem::Diff(DiffItem {
             path: fields.string("path")?,
             old: fields.string("old")?,
             new: fields.string("new")?,
-            line: line(&fields, path)?,
-            links: links(&fields, path)?,
+            line: line(&fields)?,
+            links: links(&fields)?,
         }),
         _ => ChatItem::Todo(todo_items(&fields.required("items")?)?),
     })
@@ -83,7 +82,6 @@ fn todo_items(value: &Value) -> Result<Vec<TodoItem>, String> {
                 text: fields.string("text")?,
                 status: choice(
                     &fields,
-                    &path,
                     "status",
                     &[
                         ("pending", TodoStatus::Pending),
@@ -100,10 +98,10 @@ fn todo_items(value: &Value) -> Result<Vec<TodoItem>, String> {
 /// `choices` の名前のどれかの文字列。無ければ `None`。
 fn choice<T: Copy>(
     fields: &Fields,
-    path: &str,
     name: &str,
     choices: &[(&str, T)],
 ) -> Result<Option<T>, String> {
+    let path = fields.path();
     let Some(given) = fields.optional_string(name)? else {
         return Ok(None);
     };
@@ -125,7 +123,8 @@ fn choice<T: Copy>(
 }
 
 /// リンクのラベル。空の文字列と重複はエラー（`on_link` はラベルで見分ける）。
-fn links(fields: &Fields, path: &str) -> Result<Vec<String>, String> {
+fn links(fields: &Fields) -> Result<Vec<String>, String> {
+    let path = fields.path();
     let links = fields.optional_strings("links")?.unwrap_or_default();
     for (index, link) in links.iter().enumerate() {
         if link.is_empty() {
@@ -139,22 +138,23 @@ fn links(fields: &Fields, path: &str) -> Result<Vec<String>, String> {
 }
 
 /// diff の `line`。既定は 1。
-fn line(fields: &Fields, path: &str) -> Result<u32, String> {
-    let invalid = || {
-        Ok::<_, String>(format!(
-            "{path}.line: expected an integer from 1 to {}, got {}",
-            u32::MAX,
-            value_text(&fields.get("line")?)
-        ))
-    };
-    match fields.get("line")? {
-        Value::Nil => Ok(1),
-        Value::Integer(i) => match u32::try_from(i) {
-            Ok(line) if line >= 1 => Ok(line),
-            _ => Err(invalid()?),
-        },
-        _ => Err(invalid()?),
+fn line(fields: &Fields) -> Result<u32, String> {
+    let value = fields.get("line")?;
+    match value {
+        Value::Nil => return Ok(1),
+        Value::Integer(i) => {
+            if let Ok(line @ 1..) = u32::try_from(i) {
+                return Ok(line);
+            }
+        }
+        _ => {}
     }
+    Err(format!(
+        "{}.line: expected an integer from 1 to {}, got {}",
+        fields.path(),
+        u32::MAX,
+        value_text(&value)
+    ))
 }
 
 /// `view:set_header(header)` の見出し。`nil` なら消す。
@@ -179,7 +179,7 @@ pub(super) fn parse_header(value: &Value) -> Result<Option<Header>, String> {
         directory: fields.optional_string("directory")?,
         branch: fields.optional_string("branch")?,
         context,
-        links: links(&fields, path)?,
+        links: links(&fields)?,
     }))
 }
 

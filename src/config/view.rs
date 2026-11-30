@@ -9,14 +9,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Value};
+use mlua::{Function, Lua, Table, Value};
 
 use super::chat::{parse_ask, parse_header, parse_item, parse_working};
 use super::fields::value_text;
 use super::lua_type_name;
 use super::process::expand_home;
 use super::system;
-use crate::chat::{AskId, ChatChange, ChatEvent, ItemId};
+use crate::chat::{AskId, ChatChange, ChatEvent, ChatItem, ItemId};
 use crate::icons::Icon;
 
 /// `kugutsu.view.open` で開いたビューの番号。Lua state ごとに 0 から振る。
@@ -69,9 +69,6 @@ pub enum ViewKind {
 /// プラグインが `icon` に指定できる名前。UI の内部のアイコンは公開しない。
 const ICONS: &[(&str, Icon)] = &[("chat", Icon::Chat), ("terminal", Icon::Terminal)];
 
-/// チャットビューでだけ指定できるコールバック。
-const CHAT_CALLBACKS: [&str; 3] = ["on_submit", "on_interrupt", "on_link"];
-
 /// Lua state の app data に置く、`kugutsu.view.open` で開いたビュー。
 #[derive(Default)]
 struct Views {
@@ -94,17 +91,45 @@ struct ActiveView {
 #[derive(Default)]
 struct Callbacks {
     on_close: Option<Function>,
+    chat: ChatCallbacks,
+}
+
+/// チャットビューでだけ指定できるコールバック。
+#[derive(Default)]
+struct ChatCallbacks {
     on_submit: Option<Function>,
     on_interrupt: Option<Function>,
     on_link: Option<Function>,
 }
 
+impl ChatCallbacks {
+    /// 名前 `name` のコールバックを入れる場所。チャットのコールバックでなければ `None`。
+    fn slot(&mut self, name: &str) -> Option<&mut Option<Function>> {
+        match name {
+            "on_submit" => Some(&mut self.on_submit),
+            "on_interrupt" => Some(&mut self.on_interrupt),
+            "on_link" => Some(&mut self.on_link),
+            _ => None,
+        }
+    }
+
+    /// 指定されたコールバックのうち、最初のものの名前。
+    fn first_given(&self) -> Option<&'static str> {
+        [
+            ("on_submit", &self.on_submit),
+            ("on_interrupt", &self.on_interrupt),
+            ("on_link", &self.on_link),
+        ]
+        .into_iter()
+        .find(|(_, function)| function.is_some())
+        .map(|(name, _)| name)
+    }
+}
+
 /// チャットビューのコールバックと、Lua 側で覚えておく中身。
 #[derive(Default)]
 struct ChatState {
-    on_submit: Option<Function>,
-    on_interrupt: Option<Function>,
-    on_link: Option<Function>,
+    callbacks: ChatCallbacks,
     next_item: ItemId,
     next_ask: AskId,
     /// 項目ごとの、検証済みのフィールドの写し（浅いコピー）。`view:update` でここに重ねて
@@ -156,7 +181,10 @@ fn chat_functions(lua: &Lua, functions: &Table) -> mlua::Result<()> {
     let append = lua.create_function(|lua, (id, item): (ViewId, Value)| {
         Ok(split(with_chat(lua, id, "append", |chat, requests| {
             let parsed = parse_item(&item)?;
-            let copy = shallow_copy(lua, &item)?;
+            let Value::Table(table) = &item else {
+                unreachable!("parse_item accepts only tables");
+            };
+            let copy = shallow_copy(lua, table)?;
             let item_id = chat.next_item;
             chat.next_item += 1;
             chat.items.insert(item_id, copy);
@@ -200,16 +228,7 @@ fn chat_functions(lua: &Lua, functions: &Table) -> mlua::Result<()> {
             let Some((item_id, stored)) = stored else {
                 return Err(format!("unknown item {}", value_text(&item)));
             };
-            let merged = shallow_copy(lua, &Value::Table(stored.clone()))?;
-            for pair in fields.pairs::<Value, Value>() {
-                let (key, value) = pair.map_err(|err| err.to_string())?;
-                merged.raw_set(key, value).map_err(|err| err.to_string())?;
-            }
-            let merged = Value::Table(merged);
-            let parsed = parse_item(&merged)?;
-            let Value::Table(merged) = merged else {
-                unreachable!("merged is a table");
-            };
+            let (merged, parsed) = merge_item(lua, stored, &fields)?;
             chat.items.insert(item_id, merged);
             requests.push(ViewRequest::Chat {
                 id,
@@ -332,15 +351,24 @@ fn split<T>(result: Result<Option<T>, String>) -> (Option<T>, Option<String>) {
     }
 }
 
+/// エラーメッセージだけを Lua に返す。
 fn error_of(result: Result<Option<()>, String>) -> Option<String> {
     result.err()
 }
 
+/// 項目の写し `stored` に `fields` を重ね、項目として検証する。`stored` は変えない。
+fn merge_item(lua: &Lua, stored: &Table, fields: &Table) -> Result<(Table, ChatItem), String> {
+    let merged = shallow_copy(lua, stored)?;
+    for pair in fields.pairs::<Value, Value>() {
+        let (key, value) = pair.map_err(|err| err.to_string())?;
+        merged.raw_set(key, value).map_err(|err| err.to_string())?;
+    }
+    let parsed = parse_item(&Value::Table(merged.clone()))?;
+    Ok((merged, parsed))
+}
+
 /// table の浅いコピー（プラグインが後から書き換えても、覚えた写しは変わらない）。
-fn shallow_copy(lua: &Lua, value: &Value) -> Result<Table, String> {
-    let Value::Table(table) = value else {
-        unreachable!("validated as a table");
-    };
+fn shallow_copy(lua: &Lua, table: &Table) -> Result<Table, String> {
     let copy = lua.create_table().map_err(|err| err.to_string())?;
     for pair in table.pairs::<Value, Value>() {
         let (key, value) = pair.map_err(|err| err.to_string())?;
@@ -382,9 +410,9 @@ fn parse(opts: &Value, home: Option<&Path>) -> Result<(ViewSpec, Callbacks), Str
             ("title", Value::String(text)) => title = Some(text.to_string_lossy()),
             ("icon", Value::String(text)) => icon = Some(icon_named(&text.to_string_lossy())?),
             ("on_close", Value::Function(function)) => callbacks.on_close = Some(function),
-            ("on_submit", Value::Function(function)) => callbacks.on_submit = Some(function),
-            ("on_interrupt", Value::Function(function)) => callbacks.on_interrupt = Some(function),
-            ("on_link", Value::Function(function)) => callbacks.on_link = Some(function),
+            (name, Value::Function(function)) if callbacks.chat.slot(name).is_some() => {
+                *callbacks.chat.slot(name).expect("checked by the guard") = Some(function);
+            }
             ("cmd", value) => cmd = Some(value),
             ("cwd", Value::String(dir)) => {
                 // ターミナルの `$PWD` に入れるので、UTF-8 の文字列でなければならない
@@ -420,12 +448,7 @@ fn parse(opts: &Value, home: Option<&Path>) -> Result<(ViewSpec, Callbacks), Str
             ViewKind::Chat
         }
         Value::String(kind) if kind.as_bytes() == b"terminal" => {
-            let given = [
-                callbacks.on_submit.is_some(),
-                callbacks.on_interrupt.is_some(),
-                callbacks.on_link.is_some(),
-            ];
-            if let Some((name, _)) = CHAT_CALLBACKS.iter().zip(given).find(|(_, given)| *given) {
+            if let Some(name) = callbacks.chat.first_given() {
                 return Err(format!("opts.{name}: only allowed with kind = \"chat\""));
             }
             ViewKind::Terminal {
@@ -486,9 +509,7 @@ fn register(lua: &Lua, spec: ViewSpec, callbacks: Callbacks) -> ViewId {
     let id = views.next_id;
     views.next_id += 1;
     let chat = (spec.kind == ViewKind::Chat).then(|| ChatState {
-        on_submit: callbacks.on_submit,
-        on_interrupt: callbacks.on_interrupt,
-        on_link: callbacks.on_link,
+        callbacks: callbacks.chat,
         ..ChatState::default()
     });
     views.active.insert(
@@ -528,7 +549,8 @@ pub fn dispatch_close(lua: &Lua, id: ViewId) -> mlua::Result<()> {
 /// チャットビュー `id` での操作を、そのコールバックに渡す。コールバックが無い・閉じたビュー・
 /// 答え済みや取り消し済みのリクエストなら何もしない。
 pub fn dispatch_chat_event(lua: &Lua, id: ViewId, event: ChatEvent) -> mlua::Result<()> {
-    let call: Option<(Function, MultiValue)> = {
+    // 借用している間は関数を取り出すだけにし、Lua の値は作らない
+    let callback = {
         let Some(mut views) = lua.app_data_mut::<Views>() else {
             return Ok(());
         };
@@ -539,33 +561,25 @@ pub fn dispatch_chat_event(lua: &Lua, id: ViewId, event: ChatEvent) -> mlua::Res
         else {
             return Ok(());
         };
-        match event {
-            ChatEvent::Submit(text) => chat
-                .on_submit
-                .clone()
-                .map(|f| Ok::<_, mlua::Error>((f, text.into_lua_multi(lua)?)))
-                .transpose()?,
-            ChatEvent::Interrupt => chat.on_interrupt.clone().map(|f| (f, MultiValue::new())),
-            ChatEvent::Link { item, label } => chat
-                .on_link
-                .clone()
-                .map(|f| Ok::<_, mlua::Error>((f, (item, label).into_lua_multi(lua)?)))
-                .transpose()?,
+        let callbacks = &chat.callbacks;
+        match &event {
+            ChatEvent::Submit(_) => callbacks.on_submit.clone(),
+            ChatEvent::Interrupt => callbacks.on_interrupt.clone(),
+            ChatEvent::Link { .. } => callbacks.on_link.clone(),
             // 取り除いてから呼ぶので、callback は 1 回だけ
-            ChatEvent::Answer {
-                ask,
-                option,
-                message,
-            } => chat
-                .asks
-                .remove(&ask)
-                .map(|f| Ok::<_, mlua::Error>((f, (option, message).into_lua_multi(lua)?)))
-                .transpose()?,
+            ChatEvent::Answer { ask, .. } => chat.asks.remove(ask),
         }
     };
+    let Some(callback) = callback else {
+        return Ok(());
+    };
     // 関数の中で view API を呼べるよう、app data の借用を外してから呼ぶ
-    match call {
-        Some((function, args)) => function.call(args),
-        None => Ok(()),
+    match event {
+        ChatEvent::Submit(text) => callback.call(text),
+        ChatEvent::Interrupt => callback.call(()),
+        ChatEvent::Link { item, label } => callback.call((item, label)),
+        ChatEvent::Answer {
+            option, message, ..
+        } => callback.call((option, message)),
     }
 }

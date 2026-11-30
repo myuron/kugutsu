@@ -160,7 +160,9 @@ impl Pane {
             PaneContent::Terminal(view) => {
                 view.update(cx, |view, cx| view.apply_config(config, window, cx))
             }
-            PaneContent::Chat(view) => view.update(cx, |view, cx| view.apply_config(config, cx)),
+            PaneContent::Chat(view) => {
+                view.update(cx, |view, cx| view.apply_config(config, window, cx))
+            }
         }
     }
 
@@ -497,7 +499,7 @@ impl WorkspaceView {
         let pane = match spec.kind {
             ViewKind::Chat => {
                 let config = &self.config;
-                let view = cx.new(|cx| ChatView::new(config, cx));
+                let view = cx.new(|cx| ChatView::new(config, window, cx));
                 Ok(Pane::new(PaneContent::Chat(view), None))
             }
             ViewKind::Terminal { program, cwd } => {

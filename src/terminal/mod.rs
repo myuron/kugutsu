@@ -61,7 +61,8 @@ pub struct Terminal {
     notifier: Notifier,
     size: GridSize,
     /// フォアグラウンドのプロセスを調べるために複製した PTY の master 側。
-    master: File,
+    /// [`Terminal::cwd_reader`] は `Weak` でしか持たないので、`Terminal` を落とせば閉じる。
+    master: Arc<File>,
 }
 
 impl Terminal {
@@ -89,7 +90,7 @@ impl Terminal {
             env,
         };
         let pty = tty::new(&pty_options, size.window_size(), 0)?;
-        let master = pty.file().try_clone()?;
+        let master = Arc::new(pty.file().try_clone()?);
 
         let (sender, events) = mpsc::unbounded();
         let listener = Listener::new(sender);
@@ -264,6 +265,15 @@ impl Terminal {
     /// PTY のフォアグラウンドで動いているプロセス。
     pub fn foreground_process(&self) -> Option<ProcessInfo> {
         process::foreground_process(&self.master)
+    }
+
+    /// フォアグラウンドのプロセスの作業ディレクトリを、呼ぶたびに読み直す関数。
+    ///
+    /// PTY の master は弱参照でしか持たない（`Terminal` を落とした後は `None` を返す）。master の
+    /// 複製が残ると、最後の master が閉じたときのカーネルの hangup が起きず、PTY も残り続けるため。
+    pub fn cwd_reader(&self) -> impl Fn() -> Option<PathBuf> + 'static {
+        let master = Arc::downgrade(&self.master);
+        move || process::foreground_cwd(&*master.upgrade()?)
     }
 }
 
@@ -662,6 +672,93 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// `reader` が `expected` を返すまで待つ。期限までに返さなければ panic。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wait_for_cwd(reader: impl Fn() -> Option<PathBuf>, expected: &std::path::Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last = None;
+        loop {
+            let cwd = reader();
+            if cwd.as_deref() == Some(expected) {
+                return;
+            }
+            last = cwd.or(last);
+            assert!(
+                Instant::now() < deadline,
+                "cwd never became {expected:?} (last seen: {last:?})"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn reports_foreground_cwd() {
+        let dir = fresh_dir("foreground-cwd");
+        let options = SpawnOptions {
+            cwd: Some(dir.clone()),
+            ..sh("exec sleep 30")
+        };
+        let (terminal, _events) = Terminal::spawn(options, SIZE).unwrap();
+        wait_for_cwd(terminal.cwd_reader(), &dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn foreground_cwd_follows_the_foreground_job() {
+        // ジョブ制御で、シェルは `shell` に残したまま、別のプロセスグループの子だけを `job` に移す。
+        // 前面のプロセスグループではなく PTY の子（シェル）を読むと `shell` になる
+        let shell = fresh_dir("job-shell");
+        let job = fresh_dir("job-child");
+        let options = SpawnOptions {
+            cwd: Some(shell),
+            ..sh(&format!(
+                "set -m; (cd '{}' && exec sleep 30); :",
+                job.display()
+            ))
+        };
+        let (terminal, _events) = Terminal::spawn(options, SIZE).unwrap();
+        wait_for_cwd(terminal.cwd_reader(), &job);
+    }
+
+    /// macOS の `proc_pidinfo` が消えたディレクトリで何を返すかは保証しないので Linux だけ。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn foreground_cwd_of_a_removed_directory_is_none() {
+        let dir = fresh_dir("removed");
+        let options = sh(&format!(
+            "cd '{0}' && rmdir '{0}' && exec sleep 30",
+            dir.display()
+        ));
+        let (terminal, _events) = Terminal::spawn(options, SIZE).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while terminal
+            .foreground_process()
+            .is_none_or(|process| process.comm != "sleep")
+        {
+            assert!(Instant::now() < deadline, "sleep never became foreground");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(terminal.cwd_reader()(), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn cwd_reader_does_not_keep_the_terminal_alive() {
+        // 子は SIGHUP を無視して、ターミナルを落とした後も同じディレクトリで動き続ける
+        // （watcher スレッドは子が終わるまで待つので、sleep は短くしておく）
+        let dir = fresh_dir("reader-after-drop");
+        let options = SpawnOptions {
+            cwd: Some(dir.clone()),
+            ..sh("trap '' HUP; exec sleep 8")
+        };
+        let (terminal, _events) = Terminal::spawn(options, SIZE).unwrap();
+        let reader = terminal.cwd_reader();
+        wait_for_cwd(&reader, &dir);
+        drop(terminal);
+        assert_eq!(reader(), None);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! PTY のフォアグラウンドで動いているプロセスを調べる。
 
 use std::fs::File;
+use std::path::PathBuf;
 
 /// フォアグラウンドのプロセスグループのリーダー。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,16 +12,20 @@ pub struct ProcessInfo {
     pub argv: Vec<String>,
 }
 
-/// PTY の master 側からフォアグラウンドのプロセスを得る。
-#[cfg(target_os = "linux")]
-pub fn foreground_process(master: &File) -> Option<ProcessInfo> {
+/// PTY のフォアグラウンドのプロセスグループの ID（リーダーの pid）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn foreground_pgid(master: &File) -> Option<libc::pid_t> {
     use std::os::fd::AsRawFd;
 
     // SAFETY: master は開いている PTY の fd で、tcgetpgrp は fd を読むだけ
     let pgid = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
-    if pgid <= 0 {
-        return None;
-    }
+    (pgid > 0).then_some(pgid)
+}
+
+/// PTY の master 側からフォアグラウンドのプロセスを得る。
+#[cfg(target_os = "linux")]
+pub fn foreground_process(master: &File) -> Option<ProcessInfo> {
+    let pgid = foreground_pgid(master)?;
     let comm = std::fs::read_to_string(format!("/proc/{pgid}/comm")).ok()?;
     let cmdline = std::fs::read(format!("/proc/{pgid}/cmdline")).ok()?;
     Some(ProcessInfo {
@@ -32,13 +37,7 @@ pub fn foreground_process(master: &File) -> Option<ProcessInfo> {
 /// PTY の master 側からフォアグラウンドのプロセスを得る。
 #[cfg(target_os = "macos")]
 pub fn foreground_process(master: &File) -> Option<ProcessInfo> {
-    use std::os::fd::AsRawFd;
-
-    // SAFETY: master は開いている PTY の fd で、tcgetpgrp は fd を読むだけ
-    let pgid = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
-    if pgid <= 0 {
-        return None;
-    }
+    let pgid = foreground_pgid(master)?;
 
     let mut name = [0u8; 2 * libc::MAXCOMLEN + 1];
     // SAFETY: name は buffersize バイトの書き込める領域
@@ -88,6 +87,73 @@ pub fn foreground_process(master: &File) -> Option<ProcessInfo> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn foreground_process(_master: &File) -> Option<ProcessInfo> {
     None
+}
+
+/// PTY の master 側からフォアグラウンドのプロセスの作業ディレクトリ（絶対パス）を得る。
+///
+/// ファイルシステムには触れない（応答の無いネットワークのファイルシステムに `cd` していても
+/// 固まらない）。そのため、ディレクトリが今もあるかは確かめない。
+#[cfg(target_os = "linux")]
+pub fn foreground_cwd(master: &File) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let pgid = foreground_pgid(master)?;
+    let cwd = std::fs::read_link(format!("/proc/{pgid}/cwd")).ok()?;
+    // 消えたディレクトリは末尾に " (deleted)" が付く（本当にこの名前で終わるディレクトリも落ちる）
+    if cwd.as_os_str().as_bytes().ends_with(b" (deleted)") {
+        return None;
+    }
+    absolute(cwd)
+}
+
+/// PTY の master 側からフォアグラウンドのプロセスの作業ディレクトリ（絶対パス）を得る。
+///
+/// ファイルシステムには触れない（応答の無いネットワークのファイルシステムに `cd` していても
+/// 固まらない）。
+#[cfg(target_os = "macos")]
+pub fn foreground_cwd(master: &File) -> Option<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::mem::{MaybeUninit, size_of};
+    use std::os::unix::ffi::OsStrExt;
+
+    let pgid = foreground_pgid(master)?;
+    let size = size_of::<libc::proc_vnodepathinfo>();
+    let mut info = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    // SAFETY: info は size バイトの書き込める領域で、proc_pidinfo は書いたバイト数を返す
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pgid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            libc::c_int::try_from(size).ok()?,
+        )
+    };
+    if usize::try_from(written).ok()? != size {
+        return None;
+    }
+    // SAFETY: zeroed で初期化してあり、proc_pidinfo が全体を書いた
+    let info = unsafe { info.assume_init() };
+    let bytes: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .as_flattened()
+        .iter()
+        .map(|&c| c as u8)
+        .collect();
+    let path = CStr::from_bytes_until_nul(&bytes).ok()?;
+    absolute(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn foreground_cwd(_master: &File) -> Option<PathBuf> {
+    None
+}
+
+/// 絶対パスだけを残す。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn absolute(path: PathBuf) -> Option<PathBuf> {
+    path.is_absolute().then_some(path)
 }
 
 /// NUL 区切りのコマンドラインを引数に分ける。

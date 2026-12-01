@@ -347,7 +347,10 @@ impl ChatView {
         match self.message_option {
             Some(option) => self.answer(option, (!blank).then_some(text), cx),
             None => {
-                cx.emit(ChatEvent::Submit(text));
+                cx.emit(ChatEvent::Submit {
+                    text,
+                    attachments: Vec::new(),
+                });
                 cx.notify();
             }
         }
@@ -1234,7 +1237,13 @@ mod tests {
         type_text(cx, "ctrl-a->a cmd-a->a");
         view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "hi\nx"));
         type_text(cx, "enter");
-        assert_eq!(*events.borrow(), [ChatEvent::Submit("hi\nx".into())]);
+        assert_eq!(
+            *events.borrow(),
+            [ChatEvent::Submit {
+                text: "hi\nx".into(),
+                attachments: vec![]
+            }]
+        );
         view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
         // 空や空白だけなら送らない
         type_text(cx, "enter space enter");
@@ -1606,7 +1615,13 @@ mod tests {
         type_text(cx, "a b shift-enter c d up x");
         view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "abx\ncd"));
         type_text(cx, "secondary-a backspace o k enter");
-        assert_eq!(*events.borrow(), [ChatEvent::Submit("ok".into())]);
+        assert_eq!(
+            *events.borrow(),
+            [ChatEvent::Submit {
+                text: "ok".into(),
+                attachments: vec![]
+            }]
+        );
         view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
     }
 
@@ -1800,7 +1815,13 @@ mod tests {
             assert_eq!(composer(&view, cx), "/compact ");
             assert!(events.borrow().is_empty());
             type_text(cx, "enter");
-            assert_eq!(*events.borrow(), [ChatEvent::Submit("/compact ".into())]);
+            assert_eq!(
+                *events.borrow(),
+                [ChatEvent::Submit {
+                    text: "/compact ".into(),
+                    attachments: vec![]
+                }]
+            );
         }
 
         #[gpui::test]

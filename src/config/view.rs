@@ -146,7 +146,7 @@ impl ChatCallbacks {
     /// 操作 `event` を受け取るコールバック（ask の答えは除く）。
     fn for_event(&self, event: &ChatEvent) -> Option<Function> {
         let name = match event {
-            ChatEvent::Submit(_) => "on_submit",
+            ChatEvent::Submit { .. } => "on_submit",
             ChatEvent::Interrupt => "on_interrupt",
             ChatEvent::Link { .. } => "on_link",
             ChatEvent::Answer { .. } => return None,
@@ -699,7 +699,7 @@ pub fn dispatch_chat_event(lua: &Lua, id: ViewId, event: ChatEvent) -> mlua::Res
     };
     // 関数の中で view API を呼べるよう、app data の借用を外してから呼ぶ
     match event {
-        ChatEvent::Submit(text) => callback.call(text),
+        ChatEvent::Submit { text, .. } => callback.call(text),
         ChatEvent::Interrupt => callback.call(()),
         ChatEvent::Link { item, label } => callback.call((item, label)),
         ChatEvent::Answer {

@@ -186,11 +186,26 @@ pub enum ChatChange {
     },
 }
 
+/// 入力欄のチップ（`view:attach` や `@` の補完で足す）。送ると `on_submit` に渡る。
+///
+/// transcript の [`UserMessage::attachments`] は表示するだけの名前で、プラグインが
+/// `on_submit` で受け取った `label` を `view:append` に渡して出す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    /// チップに出す名前。空でなく、改行を含まない。
+    pub label: String,
+    /// プラグインが使う値（ファイルのパスなど）。チップの重複はこれで見分ける。
+    pub value: String,
+}
+
 /// チャットビューでのユーザーの操作。Lua のコールバックに渡す。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatEvent {
-    /// 入力欄で Enter（`on_submit`）。
-    Submit(String),
+    /// 入力欄で Enter（`on_submit`）。`attachments` は送った時点のチップ。
+    Submit {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     /// Esc（`on_interrupt`）。
     Interrupt,
     /// リンクのクリック（`on_link`）。`item` は項目の番号で、見出しなら `None`。

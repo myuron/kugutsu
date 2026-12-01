@@ -3043,7 +3043,14 @@ mod tests {
                 })
                 kugutsu.view.open({ kind = "chat" })"#,
             );
-            dispatch(&runtime, 0, ChatEvent::Submit("hi".into()));
+            dispatch(
+                &runtime,
+                0,
+                ChatEvent::Submit {
+                    text: "hi".into(),
+                    attachments: vec![],
+                },
+            );
             dispatch(&runtime, 0, ChatEvent::Interrupt);
             let link = |item| ChatEvent::Link {
                 item,
@@ -3102,7 +3109,14 @@ mod tests {
                   end)
                 end })"#,
             );
-            dispatch(&runtime, 0, ChatEvent::Submit("hi".into()));
+            dispatch(
+                &runtime,
+                0,
+                ChatEvent::Submit {
+                    text: "hi".into(),
+                    attachments: vec![],
+                },
+            );
             let changes = changes_of(runtime.take_view_requests());
             assert!(matches!(changes[0], ChatChange::Append { item_id: 0, .. }));
             assert!(matches!(changes[1], ChatChange::Ask { ask_id: 0, .. }));

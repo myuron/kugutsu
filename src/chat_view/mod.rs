@@ -5,9 +5,9 @@
 //! [`ChatEvent`] として emit し、ワークスペースが Lua のコールバックに渡す。
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Pixels,
-    KeyDownEvent, ListAlignment, ListState, MouseButton, Render, SharedString, Subscription,
-    Window, div, list, prelude::*, px, relative, rgb, svg,
+    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, ListAlignment, ListState, MouseButton, Pixels, Render, SharedString,
+    Subscription, Window, div, list, prelude::*, px, relative, rgb, svg,
 };
 
 use crate::chat::transcript::{ListSplice, Transcript};
@@ -2145,7 +2145,7 @@ mod tests {
             assert!(frame.left() <= chip.left() && chip.right() <= frame.right());
             // 枠は上へ伸び、本文（と IME の候補窓）の位置は動かない（チップの行の高さが端数のとき、
             // レイアウトの丸めで 1px 未満ずれることはある）
-            let near = |a: gpui::Pixels, b: gpui::Pixels| (a - b).abs() < gpui::px(1.0);
+            let near = |a: Pixels, b: Pixels| (a - b).abs() < px(1.0);
             assert!(near(text_after.bottom(), text_before.bottom()));
             assert!(near(frame.bottom(), frame_before.bottom()));
             assert!(frame.top() < frame_before.top());

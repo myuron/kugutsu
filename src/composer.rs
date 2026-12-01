@@ -3,6 +3,7 @@
 //! 位置はすべて `text` のバイトオフセット。表示行（折り返し）に依る移動はレイアウトを知る
 //! ビュー（`composer_view`）が受け持つ。
 
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use gpui::Keystroke;
@@ -50,7 +51,7 @@ struct Snapshot {
 /// undo・redo の履歴。
 #[derive(Debug, Default)]
 struct History {
-    undo: Vec<Snapshot>,
+    undo: VecDeque<Snapshot>,
     redo: Vec<Snapshot>,
     /// 続けている編集の種類。次の同じ種類の編集はまとめる（積まない）。カーソルを動かすと忘れる。
     group: Option<EditKind>,
@@ -59,13 +60,18 @@ struct History {
 }
 
 impl History {
-    /// 編集の前の状態を積み、redo を捨てる。古いものは上限を超えたら捨てる。
+    /// 新しい編集の前の状態を積み、redo を捨てる。
     fn push(&mut self, snapshot: Snapshot) {
-        self.undo.push(snapshot);
-        if self.undo.len() > HISTORY_LIMIT {
-            self.undo.remove(0);
-        }
+        self.push_undo(snapshot);
         self.redo.clear();
+    }
+
+    /// undo に積む（redo は残す）。上限を超えたら古いものから捨てる。
+    fn push_undo(&mut self, snapshot: Snapshot) {
+        self.undo.push_back(snapshot);
+        if self.undo.len() > HISTORY_LIMIT {
+            self.undo.pop_front();
+        }
     }
 }
 
@@ -113,6 +119,12 @@ impl TextBuffer {
         self.edit(range, text, kind);
     }
 
+    /// 選択を貼り付ける文字列で置き換える。1 文字でも前後の入力とまとめず、1 回の undo にする。
+    pub fn paste(&mut self, text: &str) {
+        let range = self.marked.clone().unwrap_or_else(|| self.selection());
+        self.edit(range, text, EditKind::Other);
+    }
+
     /// `range` を `text` で置き換え、カーソルをその後ろに置く。変換は終える。
     pub fn replace(&mut self, range: Range<usize>, text: &str) {
         self.edit(range, text, EditKind::Other);
@@ -132,7 +144,7 @@ impl TextBuffer {
         if self.marked.is_some() {
             return false;
         }
-        let Some(snapshot) = self.history.undo.pop() else {
+        let Some(snapshot) = self.history.undo.pop_back() else {
             return false;
         };
         let current = self.snapshot();
@@ -149,8 +161,9 @@ impl TextBuffer {
         let Some(snapshot) = self.history.redo.pop() else {
             return false;
         };
+        // やり直しを続けられるよう、redo は捨てずに undo へ戻す
         let current = self.snapshot();
-        self.history.undo.push(current);
+        self.history.push_undo(current);
         self.restore(snapshot);
         true
     }
@@ -179,9 +192,9 @@ impl TextBuffer {
         if self.marked.is_some() {
             return;
         }
-        let group =
+        let continues =
             kind != EditKind::Other && self.history.group == Some(kind) && self.anchor == self.head;
-        if !group {
+        if !continues {
             let snapshot = self.snapshot();
             self.history.push(snapshot);
         }
@@ -202,9 +215,9 @@ impl TextBuffer {
         }
     }
 
-    /// `range` を `text` で置き換え、カーソルをその後ろに置く。変換は終える。履歴には積まない。
+    /// `range`（文字境界に丸めたもの）を `text` で置き換え、カーソルをその後ろに置く。変換は終える。
+    /// 履歴には積まない。
     fn splice(&mut self, range: Range<usize>, text: &str) {
-        let range = self.clamp_range(range);
         self.text.replace_range(range.clone(), text);
         self.collapse_to(range.start + text.len());
         self.marked = None;
@@ -236,8 +249,9 @@ impl TextBuffer {
     ) {
         // 変換を始めるとき、続けている入力があればまとめ、無ければ始める前の状態を持っておく
         if self.marked.is_none() {
-            let group = self.history.group == Some(EditKind::Typing) && self.anchor == self.head;
-            if !group {
+            let continues =
+                self.history.group == Some(EditKind::Typing) && self.anchor == self.head;
+            if !continues {
                 self.history.pending = Some(self.snapshot());
             }
         }
@@ -532,16 +546,16 @@ pub fn edit_key(keystroke: &Keystroke) -> Option<EditKey> {
 /// 受け取る）。
 pub fn edit_key_for(keystroke: &Keystroke, mac: bool) -> Option<EditKey> {
     let m = &keystroke.modifiers;
-    // `only(a, b)` は修飾キーが a（必須）と b（任意）だけか。shift は b に入れたときだけ許す
-    let only = |required: bool, optional_shift: bool| {
-        let pressed = [m.control, m.alt, m.platform, m.function]
-            .into_iter()
-            .filter(|&pressed| pressed)
-            .count();
-        required && pressed == 1 && (optional_shift || !m.shift)
-    };
-    let plain = !(m.control || m.platform || m.shift || m.alt || m.function);
-    let shift_only = m.shift && !(m.control || m.platform || m.alt || m.function);
+    // shift 以外に押されている修飾キーの数
+    let others = [m.control, m.alt, m.platform, m.function]
+        .into_iter()
+        .filter(|&pressed| pressed)
+        .count();
+    // 押されている修飾キーが `modifier` だけか（`allow_shift` なら shift も許す）
+    let exactly =
+        |modifier: bool, allow_shift: bool| modifier && others == 1 && (allow_shift || !m.shift);
+    let plain = others == 0 && !m.shift;
+    let shift_only = others == 0 && m.shift;
     // gpui の `Modifiers::secondary()` と同じく、macOS は cmd、それ以外は ctrl。
     // 単語の移動・削除は macOS は alt（option）、それ以外は ctrl
     let (secondary, word) = if mac {
@@ -551,7 +565,7 @@ pub fn edit_key_for(keystroke: &Keystroke, mac: bool) -> Option<EditKey> {
     };
     let key = keystroke.key.as_str();
     let extend = m.shift;
-    if only(word, true) {
+    if exactly(word, true) {
         let edit = match key {
             "left" => Some(EditKey::WordLeft { extend }),
             "right" => Some(EditKey::WordRight { extend }),
@@ -563,7 +577,7 @@ pub fn edit_key_for(keystroke: &Keystroke, mac: bool) -> Option<EditKey> {
             return edit;
         }
     }
-    if mac && only(m.platform, true) {
+    if mac && exactly(m.platform, true) {
         let edit = match key {
             "left" => Some(EditKey::Home { extend }),
             "right" => Some(EditKey::End { extend }),
@@ -576,13 +590,13 @@ pub fn edit_key_for(keystroke: &Keystroke, mac: bool) -> Option<EditKey> {
             return edit;
         }
     }
-    if only(secondary, true) && extend {
+    if exactly(secondary, true) && extend {
         return match key {
             "z" => Some(EditKey::Redo),
             _ => None,
         };
     }
-    if only(secondary, false) {
+    if exactly(secondary, false) {
         return match key {
             "a" => Some(EditKey::SelectAll),
             "c" => Some(EditKey::Copy),
@@ -718,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn select_all_selected_text_and_clear() {
+    fn select_all_selected_text_and_set_text() {
         let mut b = buffer("one\ntwo");
         b.select_all();
         assert_eq!(b.selected_text(), "one\ntwo");
@@ -954,6 +968,7 @@ mod tests {
         b.backspace();
         assert!(b.redo());
         assert_eq!(b.text(), "hello there");
+        assert_eq!(b.selection(), 11..11);
         assert!(!b.redo());
         // 新しい編集で redo は消える
         assert!(b.undo());
@@ -1051,6 +1066,12 @@ mod tests {
         b.replace(marked, "");
         assert_eq!((b.text(), b.marked()), ("x", None));
         assert!(!b.undo());
+        // その後の確定を undo しても、変換中だった文字は出ない
+        b.mark(None, "ほ", None);
+        b.insert("本");
+        assert!(b.undo());
+        assert_eq!(b.text(), "x");
+        assert!(!b.undo());
         // 捨てても履歴は変わらない
         b.mark(None, "に", None);
         b.discard_marked();
@@ -1081,6 +1102,23 @@ mod tests {
         assert_eq!(b.text(), "にa");
         assert!(b.undo());
         assert_eq!(b.text(), "a");
+    }
+
+    #[test]
+    fn a_paste_is_its_own_undo_step() {
+        // 1 文字の貼り付けも、前後の入力とまとめない
+        let mut b = TextBuffer::default();
+        b.insert("a");
+        b.paste("b");
+        b.insert("c");
+        assert!(b.undo());
+        assert_eq!(b.text(), "ab");
+        assert!(b.undo());
+        assert_eq!(b.text(), "a");
+        // 選択を置き換える
+        b.select_all();
+        b.paste("xy");
+        assert_eq!((b.text(), b.cursor()), ("xy", 2));
     }
 
     #[test]
@@ -1152,9 +1190,9 @@ mod tests {
         assert_eq!(key("shift-a"), None);
         assert_eq!(key("ctrl-b"), None);
         assert_eq!(key("secondary-b"), None);
-        // 単語・プラットフォームのキーは edit_key_for_maps_platform_keys で確かめる
         assert_eq!(key("secondary-z"), Some(EditKey::Undo));
         assert_eq!(key("secondary-shift-z"), Some(EditKey::Redo));
+        // 単語の移動・削除と macOS の cmd の割り当ては edit_key_for_maps_platform_keys で確かめる
     }
 
     #[test]
@@ -1198,6 +1236,7 @@ mod tests {
         assert_eq!(mac("cmd-z"), Some(Undo));
         assert_eq!(mac("cmd-shift-z"), Some(Redo));
         assert_eq!(mac("cmd-y"), None);
+        assert_eq!(mac("ctrl-y"), None);
         assert_eq!(mac("ctrl-z"), None);
         assert_eq!(linux("cmd-z"), None);
         // macOS の cmd と矢印・backspace

@@ -809,7 +809,7 @@ impl ComposerView {
             }
             EditKey::Paste => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.buffer.insert(&normalize_newlines(&text));
+                    self.buffer.paste(&normalize_newlines(&text));
                     self.edited(cx);
                 }
             }
@@ -1923,6 +1923,8 @@ mod tests {
         // 消した単語は 1 回ずつ戻る（間でカーソルを動かした）
         keys(cx, "secondary-z");
         assert_eq!(text(&composer, cx), "foo bar.baz ");
+        keys(cx, "secondary-z");
+        assert_eq!(text(&composer, cx), "foo bar.baz qux");
     }
 
     #[gpui::test]
@@ -1952,6 +1954,16 @@ mod tests {
         cx.simulate_keystrokes("secondary-z");
         assert_eq!(text(&composer, cx), "draft");
         assert_eq!(cursor(&composer, cx), 5);
+        // 1 文字の貼り付けも、前後に打った文字とは別に戻る
+        composer.update(cx, |composer, cx| composer.set_text(String::new(), cx));
+        cx.write_to_clipboard(ClipboardItem::new_string("b".into()));
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("secondary-v");
+        cx.simulate_input("c");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(&composer, cx), "ab");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(&composer, cx), "a");
     }
 
     #[gpui::test]
@@ -2056,16 +2068,16 @@ mod tests {
         type_text(&composer, cx, "a");
         assert_eq!(*events.borrow(), [ComposerEvent::TextInput]);
         set_preedit(&composer, cx, "に");
-        assert_eq!(events.borrow().len(), 2);
+        assert_eq!(*events.borrow(), vec![ComposerEvent::TextInput; 2]);
         // キーの編集やプログラムからの書き換えでは知らせない
         composer.update(cx, |composer, cx| composer.set_text("xy".into(), cx));
         cx.simulate_keystrokes("backspace left secondary-z");
-        assert_eq!(events.borrow().len(), 2);
+        assert_eq!(*events.borrow(), vec![ComposerEvent::TextInput; 2]);
         // 使えないときも知らせる（書き込みはしない）
         composer.update(cx, |composer, cx| composer.set_enabled(false, cx));
         type_text(&composer, cx, "b");
         set_preedit(&composer, cx, "に");
-        assert_eq!(events.borrow().len(), 4);
+        assert_eq!(*events.borrow(), vec![ComposerEvent::TextInput; 4]);
         assert_eq!(text(&composer, cx), "xy");
     }
 

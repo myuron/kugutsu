@@ -35,7 +35,7 @@ pub(super) struct OpenMenu {
 
 /// メニューの行 `index` が見えるスクロール量（上へ隠れている高さ。0 以上）。今の `scrolled` から
 /// 必要なだけ動かす。行の上下には余白（`MENU_PADDING`）があり、見える高さは枠の内側。
-fn menu_scroll(scrolled: Pixels, index: usize, row_height: Pixels) -> Pixels {
+fn scroll_to_show_row(scrolled: Pixels, index: usize, row_height: Pixels) -> Pixels {
     let padding = px(MENU_PADDING);
     let visible = row_height * VISIBLE_ROWS as f32 + padding * 2.0 - px(MENU_BORDER * 2.0);
     let top = padding + row_height * index as f32;
@@ -69,7 +69,7 @@ impl ChatView {
                     highlighted: if kept {
                         menu.highlighted
                     } else {
-                        dropdown.options[dropdown.selected].value.clone()
+                        dropdown.selected_value().to_string()
                     },
                     id: menu.id,
                 }
@@ -85,7 +85,7 @@ impl ChatView {
         let Some(dropdown) = self.dropdown(id) else {
             return;
         };
-        let highlighted = dropdown.options[dropdown.selected].value.clone();
+        let highlighted = dropdown.selected_value().to_string();
         self.menu = match &self.menu {
             Some(open) if open.id == id => None,
             _ => Some(OpenMenu {
@@ -191,7 +191,7 @@ impl ChatView {
         } else {
             -self.menu_scroll.offset().y
         };
-        let scrolled = menu_scroll(scrolled, index, self.control_height());
+        let scrolled = scroll_to_show_row(scrolled, index, self.control_height());
         self.menu_scroll.set_offset(point(px(0.0), -scrolled));
     }
 
@@ -216,7 +216,7 @@ impl ChatView {
     ///
     /// - 変換中: メニューを閉じるだけで、キーは IME（入力欄）へ（Esc も止めない）
     /// - ドロップダウンの `key`: そのメニューを開閉する。`cycle_key`: 次の option を選ぶ
-    /// - メニューが開いているとき: ↑↓ で行を選び、Enter で決め、Esc で閉じる。ほかのキーはメニューを
+    /// - メニューが開いているとき: ↑↓ で行を選び、Enter で決め、Esc・Tab で閉じる。ほかのキーはメニューを
     ///   閉じて伝播させる（文字は入力欄へ、数字はリクエストの option へ）
     ///
     /// prefix などワークスペースが先に止めるキーはここに届かないが、タブやペインを移ると入力欄の
@@ -249,7 +249,8 @@ impl ChatView {
         };
         let plain = !keystroke.modifiers.modified();
         match keystroke.key.as_str() {
-            "escape" => self.close_dropdown(cx),
+            // Tab も閉じるだけ（メニューの間は補完のポップアップを隠しているので、見えていない候補を入れない）
+            "escape" | "tab" => self.close_dropdown(cx),
             "up" if plain => self.move_highlight(-1, cx),
             "down" if plain => self.move_highlight(1, cx),
             "enter" if plain => {

@@ -205,6 +205,13 @@ pub struct Dropdown {
     pub cycle_key: Option<String>,
 }
 
+impl Dropdown {
+    /// 選ばれている option の value。
+    pub fn selected_value(&self) -> &str {
+        &self.options[self.selected].value
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropdownOption {
     /// `on_select` に渡す値。空でなく、改行を含まない。

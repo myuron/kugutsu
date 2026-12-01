@@ -4756,14 +4756,15 @@ mod tests {
 
         #[gpui::test]
         fn the_keymap_help_is_drawn_over_chat_popups(cx: &mut TestAppContext) {
+            use crate::chat::{ChatChange, Trigger};
             let (workspace, cx) =
                 open_workspace_with_init_lua(cx, &open_on_o(r#"{ kind = "chat" }"#));
             cx.simulate_keystrokes("ctrl-b o");
             let chat = chat_at(&workspace, cx, 1).expect("chat view");
             chat.update(cx, |chat, cx| {
                 chat.apply_change(
-                    crate::chat::ChatChange::Completions {
-                        trigger: crate::chat::Trigger::Command,
+                    ChatChange::Completions {
+                        trigger: Trigger::Command,
                         items: vec!["compact".into()],
                     },
                     cx,

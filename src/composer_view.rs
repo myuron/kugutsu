@@ -119,19 +119,37 @@ struct Layout {
     bounds: Bounds<Pixels>,
 }
 
+/// シェイプする中身（[`TextBuffer`] のうちレイアウトに要るものだけ。計測のために複製する）。
+#[derive(Clone)]
+struct Content {
+    text: SharedString,
+    marked: Option<Range<usize>>,
+    version: u64,
+}
+
+impl Content {
+    fn of(buffer: &TextBuffer) -> Self {
+        Self {
+            text: SharedString::from(buffer.text().to_string()),
+            marked: buffer.marked(),
+            version: buffer.version(),
+        }
+    }
+}
+
 impl Layout {
     /// 計測・描画・取り直しのすべてがこれでシェイプする（折り返しを一致させるため）。
     fn build(
-        buffer: &TextBuffer,
+        content: &Content,
         style: ShapeStyle,
         width: Option<Pixels>,
         bounds: Bounds<Pixels>,
         window: &Window,
     ) -> Self {
-        let lines = shape(buffer.text(), buffer.marked(), &style, width, window);
+        let lines = shape(&content.text, content.marked.clone(), &style, width, window);
         let rows = rows_of(&lines);
         Self {
-            version: buffer.version(),
+            version: content.version,
             style,
             width,
             lines,
@@ -232,7 +250,7 @@ impl Layout {
 
 /// テキストを論理行ごとにシェイプして折り返す。変換中の範囲には下線を引く。
 fn shape(
-    text: &str,
+    text: &SharedString,
     marked: Option<Range<usize>>,
     style: &ShapeStyle,
     width: Option<Pixels>,
@@ -264,7 +282,7 @@ fn shape(
     window
         .text_system()
         .shape_text(
-            SharedString::from(text.to_string()),
+            text.clone(),
             style.font_size,
             &runs,
             width,
@@ -419,8 +437,7 @@ impl ComposerView {
 
     /// 中身を置き換え、カーソルを末尾に置く。変換中の文字は捨てる。
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
-        self.buffer.clear();
-        self.buffer.insert(&text);
+        self.buffer.set_text(&text);
         self.dragging = false;
         self.edited(cx);
         // 戻した下書きでは勝手に開かない（使えるか・補完が有効かに関係なく閉じた扱いにする）
@@ -683,7 +700,7 @@ impl ComposerView {
         let layout = self.layout.as_mut()?;
         if layout.version != self.buffer.version() {
             *layout = Layout::build(
-                &self.buffer,
+                &Content::of(&self.buffer),
                 layout.style.clone(),
                 layout.width,
                 layout.bounds,
@@ -798,6 +815,7 @@ impl ComposerView {
                 }
             }
             EditKey::Tab | EditKey::Ignore => {}
+            _ => {}
         }
     }
 
@@ -942,7 +960,7 @@ impl ComposerView {
         style: ShapeStyle,
         window: &mut Window,
     ) -> TextPaint {
-        let layout = Layout::build(&self.buffer, style, Some(bounds.size.width), bounds, window);
+        let layout = Layout::build(&Content::of(&self.buffer), style, Some(bounds.size.width), bounds, window);
         let line_height = layout.line_height();
         if self.autoscroll {
             self.autoscroll = false;
@@ -1279,7 +1297,7 @@ impl Element for ComposerText {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let view = self.view.read(cx);
-        let buffer = view.buffer.clone();
+        let content = Content::of(&view.buffer);
         let shape_style = Self::style(view, window);
         let mut style = Style::default();
         style.size.width = relative(1.).into();
@@ -1291,7 +1309,7 @@ impl Element for ComposerText {
                     _ => None,
                 });
                 let bounds = Bounds::default();
-                let layout = Layout::build(&buffer, shape_style.clone(), width, bounds, window);
+                let layout = Layout::build(&content, shape_style.clone(), width, bounds, window);
                 let rows = layout.rows.len().clamp(1, MAX_LINES);
                 size(
                     width.unwrap_or_default(),

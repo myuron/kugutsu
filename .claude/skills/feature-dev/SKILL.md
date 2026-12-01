@@ -22,7 +22,7 @@ issue・PR・CI はこのリポジトリの upstream（フォークならフォ�
 gh repo view --json nameWithOwner,parent --jq 'if .parent then .parent.owner.login + "/" + .parent.name else .nameWithOwner end'
 ```
 
-upstream のチェックアウトでは自分自身（例: `myuron/kugutsu`）、フォークでは直接の親が出る。以降の `gh` コマンドには必ず `-R <upstream>` を付ける。付けないと、フォークでは issue が無効なフォーク自身や、CI の走らないフォーク側を見てしまう。
+upstream のチェックアウトでは自分自身（例: `myuron/kugutsu`）、フォークでは直接の親が出る。以降、issue・PR・CI を扱う `gh` コマンド（`gh issue` / `gh pr` / `gh run`）には必ず `-R <upstream>` を付ける。付けないと、フォークでは issue が無効なフォーク自身や、CI の走らないフォーク側を見てしまう。
 
 ### issue を読む
 
@@ -32,7 +32,7 @@ gh issue view -R <upstream> <番号> --json number,title,state,body,comments
 
 - 本文だけでなくコメントも読む。後から仕様が変わっていることがある
 - `--comments` オプションは使わない。stdout が端末でないとコメントだけを出力するので、コメントの無い issue では本文ごと何も出ない
-- 本文に `Part of #74` のような親 issue や関連 issue があれば、それも同じ `gh issue view -R <upstream> <番号> --json number,title,state,body,comments` で読み、この issue が全体のどの部分を受け持つかを把握する
+- 本文に `Part of #74` のような親 issue や関連 issue があれば、それも上と同じコマンドで読み、この issue が全体のどの部分を受け持つかを把握する
 - 受け入れ条件（何ができれば完了か）を箇条書きで書き出す。issue に明記がなければ本文から読み取って作る。これが後の計画とレビューの基準になる
 
 ## 2. 作業ディレクトリを用意し、影響範囲を調べる
@@ -147,14 +147,25 @@ nix develop --command cargo test --all-targets --locked
 nix flake check
 ```
 
-すべて通ったら push して PR を作る。
+すべて通ったら push する。
 
 ```bash
 git push -u origin <branch>
-gh pr create -R <upstream> --head "$(gh repo view "$(git remote get-url origin)" --json owner --jq .owner.login):<branch>" --title "<Conventional Commits 形式の英語の件名> (#<issue番号>)" --body-file <本文ファイル>
 ```
 
-`--head` の owner は push 先の `origin` から求める（フォークなら自分のアカウント、upstream のチェックアウトなら upstream の owner）。引数無しの `gh repo view` は `upstream` リモートや `gh repo set-default` があると upstream を返し、push 先と食い違う。gh の `--head <owner>:<branch>` は organization 所有のフォークを扱えない。
+PR の head に使う push 先の owner を `origin` から求め、`<push-owner>` とする（フォークなら自分のアカウント、upstream のチェックアウトなら upstream の owner）。引数無しの `gh repo view` は、`upstream` という名前の git リモートや `gh repo set-default` があると upstream を返し、push 先と食い違うので使わない。何も出なければ（認証切れ、origin が GitHub でない、など）進めずに原因を調べる。
+
+```bash
+gh repo view "$(git remote get-url origin)" --json owner --jq .owner.login
+```
+
+PR を作る。
+
+```bash
+gh pr create -R <upstream> --head <push-owner>:<branch> --title "<Conventional Commits 形式の英語の件名> (#<issue番号>)" --body-file <本文ファイル>
+```
+
+gh の `--head <owner>:<branch>` は organization 所有のフォークを扱えない。そのために失敗したら、進めずにユーザーに相談する。
 
 PR 本文は英語で、次の形にする。
 
@@ -183,7 +194,8 @@ gh pr checks -R <upstream> <PR番号> --watch
 
 - **失敗したジョブがある**: `gh run view -R <upstream> <run-id> --log-failed` でログを読み、原因を調べる
   - 変更が原因なら、ローカルで直して手順 7 のチェックを通してから push し、再び監視する
-  - 不安定なテストや CI 側の一時的な問題など変更と関係のない失敗なら、そう判断した根拠をユーザーに伝える（再実行は `gh run rerun -R <upstream> <run-id> --failed`。upstream への書き込み権限が無く再実行できなければ、再実行はせず、その旨も伝える）
+  - 不安定なテストや CI 側の一時的な問題など変更と関係のない失敗なら、そう判断した根拠をユーザーに伝える（再実行は `gh run rerun -R <upstream> <run-id> --failed`）
+  - upstream への書き込み権限が無く再実行できなければ、再実行はせず、そのことも伝える
 - **すべて green**: 完了。ユーザーに次を報告する
   - PR の URL
   - 受け入れ条件ごとの対応状況

@@ -540,9 +540,7 @@ impl ComposerView {
         let generation = self.completions.generation(token.trigger);
         if let Some(menu) = &mut self.completion_menu
             && menu.generation() == generation
-            && menu.token().trigger == token.trigger
-            && menu.token().range.start == token.range.start
-            && menu.token().query == token.query
+            && menu.token().same_query(&token)
         {
             // 語の後ろが変わっても、置き換える範囲は今の語にする
             menu.set_token(token);
@@ -854,7 +852,6 @@ impl ComposerView {
         // 前に送る UnmarkText と同じ）。残したままだと次の変換が離れた位置を置き換える
         self.buffer.unmark();
         let Some((offset, affinity)) = self.hit(event.position, window) else {
-            self.refresh_completion();
             cx.notify();
             return;
         };

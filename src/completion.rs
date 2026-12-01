@@ -22,6 +22,16 @@ pub struct Token {
     pub query: String,
 }
 
+impl Token {
+    /// 同じ trigger・同じ語の先頭・同じ query か（語の後ろだけが違ってもよい）。同じなら絞り込みは
+    /// 変わらない。
+    pub fn same_query(&self, other: &Token) -> bool {
+        self.trigger == other.trigger
+            && self.range.start == other.range.start
+            && self.query == other.query
+    }
+}
+
 /// カーソル `cursor` を含む語。カーソルが語の先頭（trigger の前）にあるときや、語が trigger で
 /// 始まらないときは `None`。`/` は入力の先頭の語だけ。
 pub fn token_at(text: &str, cursor: usize) -> Option<Token> {

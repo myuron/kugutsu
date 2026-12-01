@@ -1821,7 +1821,8 @@ mod tests {
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             completions(&view, cx, Trigger::File, &names);
             input(cx, "@");
-            // 表示の先頭をずらしてから、見えている行をクリックする
+            // 表示の先頭をずらしてから、見えている行をクリックする（ずれていなければ行 8 は描かれず、
+            // click が見つけられずに落ちる）
             for _ in 0..9 {
                 type_text(cx, "down");
             }

@@ -6,13 +6,13 @@
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, ListAlignment, ListState, Render, SharedString, Subscription, Window, div, list,
-    prelude::*, px, relative, rgb, svg,
+    KeyDownEvent, ListAlignment, ListState, MouseButton, Render, SharedString, Subscription,
+    Window, div, list, prelude::*, px, relative, rgb, svg,
 };
 
 use crate::chat::transcript::{ListSplice, Transcript};
 use crate::chat::{Ask, AskId, ChatChange, ChatEvent, Header, ItemId};
-use crate::composer_view::{ComposerEvent, ComposerView};
+use crate::composer_view::{CompletionRow, ComposerEvent, ComposerView};
 use crate::config::Config;
 use crate::font::resolve_family;
 use crate::icons::Icon;
@@ -150,6 +150,14 @@ impl ChatView {
 
     /// Lua から頼まれた変更を当てる。
     pub fn apply_change(&mut self, change: ChatChange, cx: &mut Context<Self>) {
+        // 補完の候補は入力欄のもの（transcript もリクエストも変わらない）
+        if let ChatChange::Completions { trigger, items } = change {
+            self.composer.update(cx, |composer, cx| {
+                composer.set_completions(trigger, items, cx)
+            });
+            cx.notify();
+            return;
+        }
         let now = cx.background_executor().now();
         let shown_ask = self.transcript.front_ask().map(|(id, _)| id);
         if let Some(splice) = self.transcript.apply(change, now) {
@@ -222,6 +230,8 @@ impl ChatView {
                 (Detached, _) => {}
             }
             composer.set_enabled(mode.enabled(), cx);
+            // 補完は本文を書いているときだけ（リクエストへのメッセージには使わない）
+            composer.set_completion_enabled(mode == Normal, cx);
             composer.set_placeholder(mode.placeholder().into(), cx);
         });
     }
@@ -590,10 +600,28 @@ impl ChatView {
     }
 
     /// 入力欄の枠と案内の行。`text` は入力欄（案内のプレースホルダは入力欄が出す）。
-    fn render_composer(&self, text: impl IntoElement) -> impl IntoElement {
+    /// `completions` は補完のポップアップの行で、枠のすぐ上に重ねる。
+    fn render_composer(
+        &self,
+        text: impl IntoElement,
+        completions: Option<Vec<CompletionRow>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let ui = &self.colors;
         let small = px(self.font_size * SMALL);
         let state = self.composer_mode.marker();
+        let (hint, hint_name) = if completions.is_some() {
+            (
+                "↑↓ to choose · Tab or Enter to insert · Esc to close",
+                "completion",
+            )
+        } else {
+            (
+                "Enter to send · Shift+Enter for a new line · Esc to interrupt",
+                "normal",
+            )
+        };
+        let popup = completions.map(|rows| self.render_completions(rows, cx));
         div()
             .flex_none()
             .px(px(TRANSCRIPT_PADDING))
@@ -601,6 +629,8 @@ impl ChatView {
             .child(tagged(
                 div()
                     .debug_selector(|| "chat-composer".into())
+                    // ポップアップを枠の上端・枠の幅にそろえる
+                    .relative()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -608,6 +638,7 @@ impl ChatView {
                     .rounded(px(10.0))
                     .border_1()
                     .border_color(rgb(ui.strong_border))
+                    .children(popup)
                     .child(text)
                     .child(
                         div()
@@ -615,10 +646,79 @@ impl ChatView {
                             .text_size(small)
                             .text_color(rgb(ui.inactive_foreground))
                             .child(div().flex_1())
-                            .child("Enter to send · Shift+Enter for a new line · Esc to interrupt"),
+                            .child(tagged(
+                                div().child(hint),
+                                format!("chat-composer-hint:{hint_name}"),
+                            )),
                     ),
                 state.to_string(),
             ))
+            .into_any_element()
+    }
+
+    /// 補完のポップアップ。transcript の上に重なるので、クリックとホイールを下へ通さない。
+    fn render_completions(&self, rows: Vec<CompletionRow>, cx: &mut Context<Self>) -> AnyElement {
+        let ui = &self.colors;
+        let small = px(self.font_size * SMALL);
+        let rows = rows.into_iter().map(|row| {
+            let index = row.index;
+            let name = format!("chat-completion-row:{index}:{}", row.label);
+            let element = div()
+                .id(("chat-completion", index))
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(12.0))
+                .py(px(4.0))
+                .cursor_pointer()
+                .when(row.selected, |row| row.bg(rgb(ui.raised_background)))
+                // クリックで入れる（入力欄のフォーカスは動かさない）
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.composer
+                            .update(cx, |composer, cx| composer.accept_completion(index, cx));
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(self.mono.clone())
+                        .child(row.label),
+                )
+                .children(row.detail.map(|detail| {
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(small)
+                        .text_color(rgb(ui.inactive_foreground))
+                        .child(detail)
+                }));
+            // debug_selector は 1 つしか持てないので、選択の印は空の子に付ける
+            tagged(element, name).when(row.selected, |element| {
+                element.child(tagged(div(), format!("chat-completion-selected:{index}")))
+            })
+        });
+        tagged(
+            div()
+                .id("chat-completions")
+                .occlude()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_full()
+                .flex()
+                .flex_col()
+                .py(px(4.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgb(ui.strong_border))
+                .bg(rgb(ui.overlay_background))
+                .children(rows),
+            "chat-completions".into(),
+        )
+        .into_any_element()
     }
 }
 
@@ -666,7 +766,8 @@ impl Render for ChatView {
                 tagged(text, format!("chat-composer-text:{content}"))
             }
         };
-        let composer = self.render_composer(text);
+        let completions = self.composer.read(cx).completion_rows();
+        let composer = self.render_composer(text, completions, cx);
         // 背景はペイン領域が塗る。キーは入力欄（フォーカスの持ち主）から bubble で届く
         let root = div()
             .id("chat-view")
@@ -1630,5 +1731,219 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(gap(cx, "chat-item-0-assistant", "chat-item-1-assistant") > before);
+    }
+
+    mod completion {
+        use super::*;
+        use crate::chat::{CompletionItem, Trigger};
+
+        fn completions(
+            view: &Entity<ChatView>,
+            cx: &mut VisualTestContext,
+            trigger: Trigger,
+            labels: &[&str],
+        ) {
+            let items = labels
+                .iter()
+                .map(|label| CompletionItem {
+                    label: label.to_string(),
+                    detail: None,
+                })
+                .collect();
+            apply(view, cx, ChatChange::Completions { trigger, items });
+        }
+
+        fn input(cx: &mut VisualTestContext, text: &str) {
+            cx.simulate_input(text);
+            cx.run_until_parked();
+        }
+
+        fn composer(view: &Entity<ChatView>, cx: &mut VisualTestContext) -> String {
+            view.read_with(cx, |view, cx| view.composer(cx))
+        }
+
+        /// コマンドの候補を渡したチャットビュー。
+        fn open_with_commands(
+            cx: &mut TestAppContext,
+        ) -> (Entity<ChatView>, Events, &mut VisualTestContext) {
+            let (view, events, cx) = open_chat(cx);
+            completions(&view, cx, Trigger::Command, &["compact", "review"]);
+            (view, events, cx)
+        }
+
+        #[gpui::test]
+        fn the_popup_shows_the_candidates_and_the_selection(cx: &mut TestAppContext) {
+            let (_view, _, cx) = open_with_commands(cx);
+            assert!(!rendered(cx, "chat-completions".into()));
+            input(cx, "/");
+            assert!(drawn(cx, "chat-completions".into()));
+            assert!(drawn(cx, "chat-completion-row:0:compact".into()));
+            assert!(drawn(cx, "chat-completion-row:1:review".into()));
+            assert!(drawn(cx, "chat-completion-selected:0".into()));
+            type_text(cx, "down");
+            assert!(rendered(cx, "chat-completion-selected:1".into()));
+            assert!(!rendered(cx, "chat-completion-selected:0".into()));
+        }
+
+        #[gpui::test]
+        fn escape_closes_the_popup_without_interrupting(cx: &mut TestAppContext) {
+            let (_view, events, cx) = open_with_commands(cx);
+            input(cx, "/");
+            type_text(cx, "escape");
+            assert!(events.borrow().is_empty());
+            assert!(!rendered(cx, "chat-completions".into()));
+            type_text(cx, "escape");
+            assert_eq!(*events.borrow(), [ChatEvent::Interrupt]);
+        }
+
+        #[gpui::test]
+        fn enter_inserts_the_candidate_without_submitting(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_with_commands(cx);
+            input(cx, "/co");
+            type_text(cx, "enter");
+            assert_eq!(composer(&view, cx), "/compact ");
+            assert!(events.borrow().is_empty());
+            type_text(cx, "enter");
+            assert_eq!(*events.borrow(), [ChatEvent::Submit("/compact ".into())]);
+        }
+
+        #[gpui::test]
+        fn the_hint_changes_while_the_popup_is_open(cx: &mut TestAppContext) {
+            let (_view, _, cx) = open_with_commands(cx);
+            assert!(drawn(cx, "chat-composer-hint:normal".into()));
+            input(cx, "/");
+            assert!(rendered(cx, "chat-composer-hint:completion".into()));
+            assert!(!rendered(cx, "chat-composer-hint:normal".into()));
+            type_text(cx, "escape");
+            assert!(rendered(cx, "chat-composer-hint:normal".into()));
+        }
+
+        #[gpui::test]
+        fn clicking_a_row_inserts_it_and_keeps_typing(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_chat(cx);
+            let names: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            completions(&view, cx, Trigger::File, &names);
+            input(cx, "@");
+            // 表示の先頭をずらしてから、見えている行をクリックする
+            for _ in 0..9 {
+                type_text(cx, "down");
+            }
+            assert!(!drawn_now(cx, "chat-completion-row:0:f0"));
+            click(cx, "chat-completion-row:8:f8".into());
+            assert_eq!(composer(&view, cx), "@f8 ");
+            input(cx, "x");
+            assert_eq!(composer(&view, cx), "@f8 x");
+        }
+
+        /// 今のフレームに描いたか（`drawn` は前に描いた要素も見つけるので、窓の外へ出た行に使う）。
+        fn drawn_now(cx: &mut VisualTestContext, text: &str) -> bool {
+            rendered(cx, text.to_string())
+        }
+
+        #[gpui::test]
+        fn the_popup_sits_on_the_composer_without_moving_the_transcript(cx: &mut TestAppContext) {
+            let (_view, _, cx) = open_with_commands(cx);
+            let transcript = bounds(cx, "chat-transcript".into());
+            input(cx, "/");
+            let popup = bounds(cx, "chat-completions".into());
+            let frame = bounds(cx, "chat-composer-enabled".into());
+            assert_eq!(bounds(cx, "chat-transcript".into()), transcript);
+            // absolute の子が枠の border の内側を基準にしても 1px の差に収まる
+            assert!(
+                (popup.bottom() - frame.top()).abs() <= px(1.0),
+                "{popup:?} {frame:?}"
+            );
+            assert!((popup.size.width - frame.size.width).abs() <= px(2.0));
+            assert!((popup.left() - frame.left()).abs() <= px(1.0));
+        }
+
+        #[gpui::test]
+        fn the_popup_takes_clicks_over_the_transcript(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            for id in 0..12 {
+                append(&view, cx, id, tool(Some("output")));
+            }
+            completions(&view, cx, Trigger::Command, &["a", "b", "c", "d", "e", "f"]);
+            input(cx, "/");
+            // ポップアップの行の下にある tool 行を探す
+            let mut covered = None;
+            'rows: for (index, label) in ["a", "b", "c", "d", "e", "f"].iter().enumerate() {
+                let row = bounds(cx, format!("chat-completion-row:{index}:{label}"));
+                for id in 0..12 {
+                    if let Some(tool) = cx.debug_bounds(selector(format!("chat-item-{id}-tool")))
+                        && tool.contains(&row.center())
+                    {
+                        covered = Some((index, *label, id));
+                        break 'rows;
+                    }
+                }
+            }
+            let (index, label, id) = covered.expect("a row covers a tool row");
+            click(cx, format!("chat-completion-row:{index}:{label}"));
+            assert_eq!(composer(&view, cx), format!("/{label} "));
+            assert!(!rendered(cx, format!("chat-item-{id}-output:1")));
+            assert!(events.borrow().is_empty());
+        }
+
+        #[gpui::test]
+        fn the_wheel_over_the_popup_does_not_scroll_the_transcript(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_with_commands(cx);
+            overflow(&view, cx, 30);
+            input(cx, "/");
+            let popup = bounds(cx, "chat-completions".into());
+            assert!(bounds(cx, "chat-transcript".into()).contains(&popup.center()));
+            cx.simulate_event(ScrollWheelEvent {
+                position: popup.center(),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(400.0))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert!(following(&view, cx));
+        }
+
+        #[gpui::test]
+        fn a_request_hides_the_popup_and_the_draft_comes_back_closed(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_with_commands(cx);
+            input(cx, "/co");
+            apply(&view, cx, ask_change(0, &[("Allow", false)]));
+            assert!(!rendered(cx, "chat-completions".into()));
+            type_text(cx, "1");
+            assert_eq!(composer(&view, cx), "/co");
+            assert!(!rendered(cx, "chat-completions".into()));
+            // 語の外へ出て戻ると出る
+            type_text(cx, "home end");
+            assert!(rendered(cx, "chat-completions".into()));
+        }
+
+        #[gpui::test]
+        fn a_message_for_a_request_has_no_popup(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_with_commands(cx);
+            apply(&view, cx, ask_change(0, &[("Deny", true)]));
+            type_text(cx, "1");
+            input(cx, "/");
+            assert!(!rendered(cx, "chat-completions".into()));
+            // 候補を変えても、書きかけのメッセージは消えない
+            completions(&view, cx, Trigger::Command, &["compact"]);
+            assert!(rendered(cx, "chat-ask-0-message:1".into()));
+            assert_eq!(composer(&view, cx), "/");
+        }
+
+        #[gpui::test]
+        fn detaching_hides_the_popup(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_with_commands(cx);
+            input(cx, "/");
+            view.update(cx, |view, cx| view.detach(cx));
+            cx.run_until_parked();
+            assert!(!rendered(cx, "chat-completions".into()));
+        }
+
+        #[gpui::test]
+        fn removing_the_candidates_hides_the_popup(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_with_commands(cx);
+            input(cx, "/");
+            completions(&view, cx, Trigger::Command, &[]);
+            assert!(!rendered(cx, "chat-completions".into()));
+        }
     }
 }

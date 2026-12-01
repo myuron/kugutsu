@@ -666,7 +666,7 @@ A chat view is drawn by Kugutsu, and the plugin fills it through the handle. Not
 local view = kugutsu.view.open({
   kind = "chat",
   title = "Claude Code",
-  on_submit = function(text) end,      -- Enter in the input box
+  on_submit = function(text, attachments) end, -- Enter in the input box
   on_interrupt = function() end,       -- Esc (when no completion popup is open)
   on_link = function(item, label) end, -- a link was clicked
 })
@@ -690,9 +690,25 @@ view:ask({
 view:set_completions("/", { { label = "compact", detail = "Clear history but keep a summary" },
                             "review" })
 view:set_completions("@", { "src/main.rs", "src/scroll.rs" })
+view:attach({ label = "scroll.rs:120-140", value = "src/scroll.rs#L120-140" })
+```
+
+A plugin that sends the chips to its agent, and shows them on the message in the transcript:
+
+```lua
+on_submit = function(text, attachments)
+  local labels, mentions = {}, {}
+  for _, attachment in ipairs(attachments) do
+    table.insert(labels, attachment.label)
+    table.insert(mentions, "@" .. attachment.value)
+  end
+  view:append({ type = "user", text = text, attachments = labels })
+  send(table.concat(mentions, " ") .. "\n" .. text) -- `send` is the plugin's own
+end,
 ```
 
 - `on_submit`, `on_interrupt` and `on_link` are only allowed with `kind = "chat"`. `on_link(item, label)` gets the item's id, or `nil` for a link in the header.
+- `on_submit(text, attachments)` gets the input box's text as written and its chips, a list of `{ label = ..., value = ... }` in the order shown (an empty table when there are none). With chips, `text` may be empty or only whitespace.
 - `view:append(item)` adds an item at the end and returns its id. Items by `type`:
   - `user`: `text`, and optional `attachments` (a list of names shown as chips). Drawn as a bubble on the right.
   - `assistant`: `text` in Markdown. Paragraphs, headings, lists, quotes, inline code and code blocks are drawn; tables, images and HTML are shown as written, and links as their text. There is no syntax highlighting.
@@ -702,14 +718,16 @@ view:set_completions("@", { "src/main.rs", "src/scroll.rs" })
 - `links` are labels of buttons on the item; they must not be empty or repeat within an item.
 - Outputs and diffs show at most 200 lines.
 - `view:update(id, fields)` changes the given fields of an item; `type` cannot change. The result is checked like `append`. Fields cannot be removed, and an unknown id is an error.
-- `view:clear()` removes all items. Their ids stop working; new items get new ids. Permission requests stay.
+- `view:clear()` removes all items. Their ids stop working; new items get new ids. Permission requests and the input box's chips stay.
 - `view:set_header(header)` replaces the header row: `title`, and optional `directory`, `branch`, `context` (the context usage from 0 to 1, drawn as a meter) and `links`. `nil` removes it.
 - `view:set_working(working)` shows a spinner row with `label`, an optional `detail`, the elapsed time and "Esc to interrupt". Calling it again while it is shown changes the text and keeps counting; `elapsed` (seconds, 0 to 604800) restarts the count from that value. `nil` hides it.
 - `view:ask(request, callback)` shows a permission request card with `title`, and optional `tool`, `input` (a command or input, drawn as code) and `description`, and 1 to 9 `options`, each with a `label`. An option is picked with its number key or a click, and `callback(option, message)` is called once with the option's number. For an option with `message = true`, the input box asks for a message first: Enter answers with it (`nil` when empty or only whitespace), and Esc goes back to the options. Requests queue and are shown one at a time; the input box is disabled until the shown one is answered. `view:ask` returns an id, and `view:cancel_ask(id)` removes the request without calling its callback; cancelling an answered or unknown request does nothing.
 - `view:set_completions(trigger, items)` gives the candidates of the input box's completion popup. `trigger` is `"/"` (e.g. commands) or `"@"` (e.g. files). `items` is a list whose entries are a label string or `{ label = "compact", detail = "..." }`, where `detail` is only shown next to the label; a label must not be empty or contain a newline, and should not include the trigger itself (`"compact"`, not `"/compact"`). Each call replaces the candidates of that trigger, and `nil` or `{}` removes them. Without candidates, the trigger is typed as usual.
+- `view:attach(attachment)` adds a chip above the text of the input box. `attachment` is a label string, or `{ label = "scroll.rs:120-140", value = "src/scroll.rs#L120-140" }`. The label is what the chip shows and must not be empty or contain a newline; the value is any string for the plugin (a path, a line range, the output of another pane, ...), defaults to the label, and is how chips are told apart: attaching a value that is already there does nothing. Kugutsu does not read the value.
+- Chips: they are shown above the text while writing a message, and the × on a chip removes it. Enter sends them with the text to `on_submit` and clears them; with chips, a message with only whitespace is sent too. While a request waits for an answer the chips are hidden and kept, and they are not sent with a request's message. After `reload_config` they are dropped.
 - The transcript scrolls, and follows new content while it is at the bottom.
-- The input box is multi-line: it grows up to 8 lines and then scrolls. Enter sends (while a completion popup is open, Enter and Tab insert the candidate and Esc closes the popup; see below) and Shift+Enter inserts a new line; text with only whitespace is not sent. The arrow keys move by character and by visual line (wrapped lines included), Home and End go to the ends of the visual line, Backspace and Delete remove a character or the selection, Shift extends the selection, and Ctrl+A / C / X / V (Cmd on macOS) select all, copy, cut and paste. The mouse places the cursor, selects by dragging and extends the selection with Shift+click. Input methods (IME) work as in a terminal: while text is being composed, Enter, Esc and the editing keys belong to the input method. While a request waits for an answer, what you were writing is put aside and comes back after the answer.
-- Completion: typing `/` at the very start of the input, or `@` at the start of a word (at the start or after a space or a new line), opens a popup above the input box with the candidates from `view:set_completions`. Typing on filters them, ignoring case: exact matches first, then labels that start with what you typed, then the others, each in the order given, up to 100. Up and Down choose a candidate, Tab or Enter replaces the word with the trigger and the candidate followed by a space, and a click on a candidate does the same. When the word already is the chosen candidate (e.g. `/compact` fully typed), Enter sends instead. Esc closes the popup without interrupting; it stays closed for that word until the cursor leaves the word. Moving out of the word, selecting text, switching the focus or the window, and a pending request also close it. Full-width `＠` and `／` do not open it. Shift+Tab does nothing, and neither does Tab without a popup. The popup is only offered while writing a message, not while writing the message for a request's option.
+- The input box is multi-line: it grows up to 8 lines and then scrolls. Enter sends (while a completion popup is open, Enter and Tab pick the candidate and Esc closes the popup; see below) and Shift+Enter inserts a new line; text with only whitespace is not sent unless there are chips. The arrow keys move by character and by visual line (wrapped lines included), Home and End go to the ends of the visual line, Backspace and Delete remove a character or the selection, Shift extends the selection, and Ctrl+A / C / X / V (Cmd on macOS) select all, copy, cut and paste. The mouse places the cursor, selects by dragging and extends the selection with Shift+click. Input methods (IME) work as in a terminal: while text is being composed, Enter, Esc and the editing keys belong to the input method. While a request waits for an answer, what you were writing is put aside and comes back after the answer.
+- Completion: typing `/` at the very start of the input, or `@` at the start of a word (at the start or after a space or a new line), opens a popup above the input box with the candidates from `view:set_completions`. Typing on filters them, ignoring case: exact matches first, then labels that start with what you typed, then the others, each in the order given, up to 100. Up and Down choose a candidate, and Tab, Enter or a click picks it. For `/`, picking replaces the word with `/` and the candidate followed by a space; when the word already is the chosen candidate (e.g. `/compact` fully typed), Enter sends instead. For `@`, picking removes the word (and one space after it) and adds the candidate as a chip whose label and value are the candidate's label, even when the word is fully typed; nothing of it stays in the text, so a plugin that offers `@` candidates should read `attachments` in `on_submit`. Esc closes the popup without interrupting; it stays closed for that word until the cursor leaves the word. Moving out of the word, selecting text, switching the focus or the window, and a pending request also close it. Full-width `＠` and `／` do not open it. Shift+Tab does nothing, and neither does Tab without a popup. The popup is only offered while writing a message, not while writing the message for a request's option.
 - The text uses `font_size` and code uses `font_family`, like the terminal. The colors come from the theme, with `diff_added` and `diff_removed` for diffs.
 - Once the view is closed, these methods do nothing, `append` and `ask` return `nil`, and pending `ask` callbacks are not called; clean up in `on_close`. They raise an error on a terminal view.
 - After `reload_config`, a detached chat view keeps its items, but its permission requests and working row go away and its input box is disabled.

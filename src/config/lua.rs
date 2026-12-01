@@ -3096,6 +3096,18 @@ mod tests {
                     attachments: vec![],
                 },
             );
+            // 引数 1 つの on_submit は、チップがあっても今まで通り本文だけを受け取る
+            dispatch(
+                &runtime,
+                0,
+                ChatEvent::Submit {
+                    text: "yo".into(),
+                    attachments: vec![Attachment {
+                        label: "a".into(),
+                        value: "a".into(),
+                    }],
+                },
+            );
             dispatch(&runtime, 0, ChatEvent::Interrupt);
             let link = |item| ChatEvent::Link {
                 item,
@@ -3108,7 +3120,7 @@ mod tests {
             dispatch(&runtime, 9, ChatEvent::Interrupt);
             assert_eq!(
                 text(&runtime, "log"),
-                "submit:hi;interrupt;link:3:Open;link:nil:Open;"
+                "submit:hi;submit:yo;interrupt;link:3:Open;link:nil:Open;"
             );
         }
 

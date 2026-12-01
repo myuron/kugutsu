@@ -95,7 +95,7 @@ pub(super) fn parse_attachment(value: &Value) -> Result<Attachment, String> {
     }
 }
 
-/// 候補の label。空と改行（入れると複数行になる）はエラー。
+/// 1 行の label（補完の候補・チップ）。空と改行（入れると複数行になる）はエラー。
 fn one_line_label(label: String, path: &str) -> Result<String, String> {
     if label.is_empty() {
         Err(format!("{path}: must not be empty"))

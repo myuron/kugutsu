@@ -713,10 +713,10 @@ pub fn dispatch_chat_event(lua: &Lua, id: ViewId, event: ChatEvent) -> mlua::Res
                 attachments
                     .into_iter()
                     .map(|attachment| {
-                        let table = lua.create_table()?;
-                        table.set("label", attachment.label)?;
-                        table.set("value", attachment.value)?;
-                        Ok(table)
+                        lua.create_table_from([
+                            ("label", attachment.label),
+                            ("value", attachment.value),
+                        ])
                     })
                     .collect::<mlua::Result<Vec<_>>>()?,
             )?;

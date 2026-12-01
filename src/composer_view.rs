@@ -2321,6 +2321,7 @@ mod tests {
             assert_eq!(*picked.borrow(), ["src/main.rs"]);
             assert_eq!(text(&composer, cx), "fix now");
             assert_eq!(cursor(&composer, cx), 4);
+            assert!(!bubbled(cx).iter().any(|key| key == "enter"));
             // 全角スペースの前でも、カーソルは文字の境界に置かれる
             composer.update(cx, |composer, cx| composer.set_text(String::new(), cx));
             type_text(&composer, cx, "@sr\u{3000}x");
@@ -2352,6 +2353,7 @@ mod tests {
             assert!(submitted.borrow().is_empty());
             assert_eq!(*picked.borrow(), ["src/main.rs"]);
             assert_eq!(text(&composer, cx), "");
+            assert!(!bubbled(cx).iter().any(|key| key == "enter"));
             // Esc で閉じた後の Enter は本文のまま送る
             type_text(&composer, cx, "@src/main.rs");
             keys(cx, "escape enter");

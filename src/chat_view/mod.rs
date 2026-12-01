@@ -5,7 +5,7 @@
 //! [`ChatEvent`] として emit し、ワークスペースが Lua のコールバックに渡す。
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Pixels,
     KeyDownEvent, ListAlignment, ListState, MouseButton, Render, SharedString, Subscription,
     Window, div, list, prelude::*, px, relative, rgb, svg,
 };
@@ -170,7 +170,10 @@ impl ChatView {
                 cx.notify();
                 return;
             }
-            ChatChange::Attach(attachment) => return self.attach(attachment, cx),
+            ChatChange::Attach(attachment) => {
+                self.attach(attachment, cx);
+                return;
+            }
             change => change,
         };
         let now = cx.background_executor().now();
@@ -219,21 +222,20 @@ impl ChatView {
         use ComposerMode::*;
         let mode = self.current_composer_mode();
         let from = std::mem::replace(&mut self.composer_mode, mode);
-        // 切り離したらチップも捨てる（それ以外は本文の退避と違い、隠すだけで持ち続ける）
-        if mode == Detached {
-            self.attachments.clear();
-        }
         let draft = &mut self.draft;
+        // チップは本文と違い入力欄から取り出さず、Normal でないときは隠すだけ
+        let attachments = &mut self.attachments;
         self.composer.update(cx, |composer, cx| {
             match (from, mode) {
                 (Normal, Normal)
                 | (Waiting, Waiting)
                 | (Message, Message)
                 | (Detached, Detached) => {}
-                // 切り離したら本文もメッセージも捨てる
+                // 切り離したら本文もメッセージもチップも捨てる
                 (_, Detached) => {
                     composer.take(cx);
                     draft.clear();
+                    attachments.clear();
                 }
                 // 答えるのを待つ間は本文を退避する
                 (Normal, Waiting | Message) => *draft = composer.take(cx),
@@ -378,21 +380,25 @@ impl ChatView {
     }
 
     /// チップを末尾に足す。同じ value のチップがあれば何もしない。
+    /// 切り離した後は何もしない（送れないので持たない）。
     fn attach(&mut self, attachment: Attachment, cx: &mut Context<Self>) {
-        if self
+        let exists = self
             .attachments
             .iter()
-            .all(|existing| existing.value != attachment.value)
-        {
+            .any(|existing| existing.value == attachment.value);
+        if !self.detached && !exists {
             self.attachments.push(attachment);
             cx.notify();
         }
     }
 
-    /// `index` 番目（0 始まり）のチップを外す。範囲外なら何もしない（描いた後に変わった場合）。
-    fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.attachments.len() {
-            self.attachments.remove(index);
+    /// value が `value` のチップを外す。無ければ何もしない。番号ではなく value で探すので、
+    /// 描き直す前にクリックが続けて届いても、ほかのチップは外さない。
+    fn remove_attachment(&mut self, value: &str, cx: &mut Context<Self>) {
+        let before = self.attachments.len();
+        self.attachments
+            .retain(|attachment| attachment.value != value);
+        if self.attachments.len() != before {
             cx.notify();
         }
     }
@@ -671,7 +677,7 @@ impl ChatView {
         };
         let popup = completions.map(|(_, rows)| self.render_completions(rows, cx));
         let chips = (self.composer_mode == ComposerMode::Normal && !self.attachments.is_empty())
-            .then(|| self.render_attachments(cx));
+            .then(|| self.render_chips(cx));
         div()
             .flex_none()
             .px(px(TRANSCRIPT_PADDING))
@@ -714,19 +720,25 @@ impl ChatView {
             .rounded(px(4.0))
             .bg(rgb(self.colors.raised_background))
             .font_family(self.mono.clone())
-            .text_size(px(self.font_size * SMALL))
+            .text_size(self.chip_text_size())
             .text_color(rgb(self.colors.inactive_foreground))
     }
 
+    /// チップの文字の大きさ（× のアイコンもこれにそろえる）。
+    fn chip_text_size(&self) -> Pixels {
+        px(self.font_size * SMALL)
+    }
+
     /// 入力欄のチップの行。label は枠の幅で切り、右の × で外す。
-    fn render_attachments(&self, cx: &mut Context<Self>) -> AnyElement {
-        let icon_size = px(self.font_size * SMALL);
+    fn render_chips(&self, cx: &mut Context<Self>) -> AnyElement {
+        let icon_size = self.chip_text_size();
         let chips = self
             .attachments
             .iter()
             .enumerate()
             .map(|(index, attachment)| {
                 let number = index + 1;
+                let value = attachment.value.clone();
                 let remove = tagged(
                     div()
                         .id(("chat-composer-chip-remove", index))
@@ -740,7 +752,7 @@ impl ChatView {
                         )
                         // 伝播は止めない（外側のペインのクリックで、ペインと入力欄にフォーカスが入る）
                         .on_click(
-                            cx.listener(move |this, _, _, cx| this.remove_attachment(index, cx)),
+                            cx.listener(move |this, _, _, cx| this.remove_attachment(&value, cx)),
                         ),
                     format!("chat-composer-chip-{number}-remove"),
                 );
@@ -1859,9 +1871,18 @@ mod tests {
         assert!(gap(cx, "chat-item-0-assistant", "chat-item-1-assistant") > before);
     }
 
+    /// 入力ハンドラに文字を入れる（IME の確定と同じ経路）。
+    fn input(cx: &mut VisualTestContext, text: &str) {
+        cx.simulate_input(text);
+        cx.run_until_parked();
+    }
+
+    fn composer(view: &Entity<ChatView>, cx: &mut VisualTestContext) -> String {
+        view.read_with(cx, |view, cx| view.composer(cx))
+    }
+
     mod completion {
         use super::*;
-        use crate::chat::Trigger;
 
         fn completions(
             view: &Entity<ChatView>,
@@ -1871,15 +1892,6 @@ mod tests {
         ) {
             let items = labels.iter().map(|&label| label.into()).collect();
             apply(view, cx, ChatChange::Completions { trigger, items });
-        }
-
-        fn input(cx: &mut VisualTestContext, text: &str) {
-            cx.simulate_input(text);
-            cx.run_until_parked();
-        }
-
-        fn composer(view: &Entity<ChatView>, cx: &mut VisualTestContext) -> String {
-            view.read_with(cx, |view, cx| view.composer(cx))
         }
 
         /// コマンドの候補を渡したチャットビュー。
@@ -1977,6 +1989,7 @@ mod tests {
             input(cx, "@ma");
             type_text(cx, "tab");
             assert_eq!(composer(&view, cx), "see ");
+            assert!(rendered(cx, "chat-composer-chip-1:src/main.rs".into()));
             assert!(!rendered(cx, "chat-composer-chip-2:src/main.rs".into()));
             // value は label そのまま
             type_text(cx, "enter");
@@ -2100,7 +2113,6 @@ mod tests {
 
     mod attachments {
         use super::*;
-        use crate::chat::Trigger;
 
         fn attachment(label: &str, value: &str) -> Attachment {
             Attachment {
@@ -2111,15 +2123,6 @@ mod tests {
 
         fn attach(view: &Entity<ChatView>, cx: &mut VisualTestContext, label: &str, value: &str) {
             apply(view, cx, ChatChange::Attach(attachment(label, value)));
-        }
-
-        fn input(cx: &mut VisualTestContext, text: &str) {
-            cx.simulate_input(text);
-            cx.run_until_parked();
-        }
-
-        fn composer(view: &Entity<ChatView>, cx: &mut VisualTestContext) -> String {
-            view.read_with(cx, |view, cx| view.composer(cx))
         }
 
         fn chip(index: usize, label: &str) -> String {
@@ -2138,11 +2141,13 @@ mod tests {
             let frame = bounds(cx, "chat-composer-enabled".into());
             let text_after = bounds(cx, text);
             assert!(chip.bottom() <= text_after.top());
-            assert!(frame.top() <= chip.top() && chip.right() <= frame.right());
+            assert!(frame.top() <= chip.top());
+            assert!(frame.left() <= chip.left() && chip.right() <= frame.right());
             // 枠は上へ伸び、本文（と IME の候補窓）の位置は動かない（チップの行の高さが端数のとき、
             // レイアウトの丸めで 1px 未満ずれることはある）
-            assert!((text_after.bottom() - text_before.bottom()).abs() < gpui::px(1.0));
-            assert_eq!(frame.bottom(), frame_before.bottom());
+            let near = |a: gpui::Pixels, b: gpui::Pixels| (a - b).abs() < gpui::px(1.0);
+            assert!(near(text_after.bottom(), text_before.bottom()));
+            assert!(near(frame.bottom(), frame_before.bottom()));
             assert!(frame.top() < frame_before.top());
             assert!(drawn(cx, "chat-composer-chip-1-remove".into()));
         }
@@ -2275,12 +2280,53 @@ mod tests {
         }
 
         #[gpui::test]
+        fn the_draft_and_the_chips_come_back_together(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            input(cx, "hi");
+            attach(&view, cx, "a", "src/a");
+            apply(&view, cx, ask_change(0, &[("Allow", false)]));
+            assert_eq!(composer(&view, cx), "");
+            assert!(!rendered(cx, chip(1, "a")));
+            type_text(cx, "1");
+            assert_eq!(composer(&view, cx), "hi");
+            assert!(rendered(cx, chip(1, "a")));
+            type_text(cx, "enter");
+            assert_eq!(
+                events.borrow().last(),
+                Some(&ChatEvent::Submit {
+                    text: "hi".into(),
+                    attachments: vec![attachment("a", "src/a")],
+                })
+            );
+        }
+
+        #[gpui::test]
+        fn removing_goes_by_value(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_chat(cx);
+            for label in ["a", "b", "c"] {
+                attach(&view, cx, label, label);
+            }
+            // 描き直す前に同じ × のクリックが 2 回届いても、外れるのはそのチップだけ
+            view.update(cx, |view, cx| {
+                view.remove_attachment("b", cx);
+                view.remove_attachment("b", cx);
+            });
+            cx.run_until_parked();
+            assert!(rendered(cx, chip(1, "a")));
+            assert!(rendered(cx, chip(2, "c")));
+        }
+
+        #[gpui::test]
         fn detaching_drops_the_chips(cx: &mut TestAppContext) {
             let (view, _, cx) = open_chat(cx);
             attach(&view, cx, "a", "a");
             view.update(cx, |view, cx| view.detach(cx));
             cx.run_until_parked();
             assert!(!rendered(cx, chip(1, "a")));
+            // 切り離した後は元の状態に戻らず、描画では「隠れた」と「捨てた」を区別できないので中を見る
+            assert!(view.read_with(cx, |view, _| view.attachments.is_empty()));
+            // 切り離した後に届いたチップも持たない
+            attach(&view, cx, "b", "b");
             assert!(view.read_with(cx, |view, _| view.attachments.is_empty()));
         }
 

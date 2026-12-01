@@ -112,6 +112,8 @@ pub struct AskOption {
     pub label: String,
     /// 選んだら、答えにメッセージを書いてもらう。
     pub message: bool,
+    /// label の下に小さく添える説明。空ではない。
+    pub description: Option<String>,
 }
 
 /// 入力欄の補完を始める文字。

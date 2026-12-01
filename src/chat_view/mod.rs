@@ -1036,7 +1036,8 @@ mod tests {
         })
     }
 
-    fn ask(options: &[(&str, bool)]) -> Ask {
+    /// 選択肢は (label, message, description)。
+    fn described_ask(options: &[(&str, bool, Option<&str>)]) -> Ask {
         Ask {
             title: "Run this command?".into(),
             tool: Some("Bash".into()),
@@ -1044,18 +1045,34 @@ mod tests {
             description: Some("Runs the tests".into()),
             options: options
                 .iter()
-                .map(|&(label, message)| AskOption {
+                .map(|&(label, message, description)| AskOption {
                     label: label.into(),
                     message,
+                    description: description.map(Into::into),
                 })
                 .collect(),
         }
+    }
+
+    fn ask(options: &[(&str, bool)]) -> Ask {
+        let options: Vec<_> = options
+            .iter()
+            .map(|&(label, message)| (label, message, None))
+            .collect();
+        described_ask(&options)
     }
 
     fn ask_change(ask_id: u64, options: &[(&str, bool)]) -> ChatChange {
         ChatChange::Ask {
             ask_id,
             ask: ask(options),
+        }
+    }
+
+    fn described_ask_change(ask_id: u64, options: &[(&str, bool, Option<&str>)]) -> ChatChange {
+        ChatChange::Ask {
+            ask_id,
+            ask: described_ask(options),
         }
     }
 

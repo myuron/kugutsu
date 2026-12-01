@@ -451,10 +451,20 @@ pub(super) fn parse_ask(value: &Value) -> Result<Ask, String> {
         .map(|(index, option)| {
             let path = format!("{options_path}[{}]", index + 1);
             let fields = Fields::of(option, &path)?;
-            fields.only(&["label", "message"])?;
+            fields.only(&["label", "message", "description"])?;
+            let label = fields.string("label")?;
+            let message = fields.optional_bool("message")?.unwrap_or(false);
+            // 選択肢の説明は答えに直結するので、空はプラグインの間違いとして知らせる
+            let description = match fields.optional_string("description")? {
+                Some(description) if description.is_empty() => {
+                    return Err(format!("{path}.description: must not be empty"));
+                }
+                description => description,
+            };
             Ok(AskOption {
-                label: fields.string("label")?,
-                message: fields.optional_bool("message")?.unwrap_or(false),
+                label,
+                message,
+                description,
             })
         })
         .collect::<Result<_, String>>()?;
@@ -796,7 +806,9 @@ mod tests {
             with(
                 r#"{ title = "Run this command?", tool = "Bash", input = "cargo test",
                      description = "Runs the tests",
-                     options = { { label = "Allow" }, { label = "Deny", message = true } } }"#,
+                     options = { { label = "Allow", description = "Run it once" },
+                                 { label = "Deny", message = true },
+                                 { label = "Edit", description = "Change it\nthen run" } } }"#,
                 parse_ask
             )
             .unwrap(),
@@ -809,10 +821,17 @@ mod tests {
                     AskOption {
                         label: "Allow".into(),
                         message: false,
+                        description: Some("Run it once".into()),
                     },
                     AskOption {
                         label: "Deny".into(),
                         message: true,
+                        description: None,
+                    },
+                    AskOption {
+                        label: "Edit".into(),
+                        message: false,
+                        description: Some("Change it\nthen run".into()),
                     },
                 ],
             }
@@ -848,6 +867,28 @@ mod tests {
                 parse_ask,
             ),
             "request.options[1].message: expected boolean, got number",
+        );
+        assert_err(
+            with(
+                r#"{ title = "t", options = { { label = "a", description = 1 } } }"#,
+                parse_ask,
+            ),
+            "request.options[1].description: expected string, got number",
+        );
+        assert_err(
+            with(
+                r#"{ title = "t", options = { { label = "a" }, { label = "b", description = "" } } }"#,
+                parse_ask,
+            ),
+            "request.options[2].description: must not be empty",
+        );
+        // 選択肢ごとの preview はまだ無い
+        assert_err(
+            with(
+                r#"{ title = "t", options = { { label = "a", preview = "x" } } }"#,
+                parse_ask,
+            ),
+            "request.options[1]: unknown key 'preview'",
         );
         assert_err(
             with(r#"{ options = { { label = "a" } } }"#, parse_ask),

@@ -127,6 +127,7 @@ impl ChatView {
                 },
                 cx,
             ),
+            ComposerEvent::TextInput => {}
         });
         let composer_focus = composer.focus_handle(cx);
         let composer_blur = cx.on_blur(&composer_focus, window, |this, _, cx| {

@@ -6,6 +6,7 @@ pub mod keys;
 mod listener;
 pub mod osc7;
 pub mod process;
+mod pty;
 pub mod scroll;
 pub mod scroll_mode;
 pub mod size;
@@ -31,6 +32,7 @@ pub use alacritty_terminal::grid::Scroll;
 use content::{Cursor, Snapshot};
 use listener::Listener;
 use process::ProcessInfo;
+use pty::ScanningPty;
 use scroll::WheelMode;
 use scroll_mode::Anchor;
 use size::GridSize;
@@ -52,8 +54,19 @@ pub enum TerminalEvent {
     Wakeup,
     Title(String),
     ResetTitle,
+    /// シェルが OSC 7 で作業ディレクトリを知らせた。
+    Directory(PathBuf),
     /// プロセスが終了したか、PTY の I/O スレッドが止まった。
     Exit,
+}
+
+/// [`Terminal::spawn`] が返すチャネルに届くイベント。[`Terminal::handle_event`] に渡す。
+#[derive(Debug)]
+pub enum PtyEvent {
+    /// alacritty からのイベント。
+    Term(Event),
+    /// 出力に OSC 7 があった（alacritty はイベントにしないので PTY の読み取りで拾う）。
+    Directory(PathBuf),
 }
 
 /// PTY と接続されたターミナル。
@@ -72,7 +85,7 @@ impl Terminal {
     pub fn spawn(
         options: SpawnOptions,
         size: GridSize,
-    ) -> io::Result<(Self, UnboundedReceiver<Event>)> {
+    ) -> io::Result<(Self, UnboundedReceiver<PtyEvent>)> {
         let cwd = options.cwd.map(working_directory).transpose()?;
         // `$PWD` を信じるシェルやツールがずれないよう、作業ディレクトリに合わせる。alacritty は
         // 環境変数を文字列でしか受け取らないので、UTF-8 でないパスでは設定しない（`kugutsu.view` は
@@ -94,12 +107,13 @@ impl Terminal {
         let master = Arc::new(pty.file().try_clone()?);
 
         let (sender, events) = mpsc::unbounded();
-        let listener = Listener::new(sender);
+        let listener = Listener::new(sender.clone());
         let term = Arc::new(FairMutex::new(Term::new(
             Config::default(),
             &size,
             listener.clone(),
         )));
+        let pty = ScanningPty::new(pty, sender);
         let event_loop = EventLoop::new(term.clone(), listener.clone(), pty, true, false)?;
         let notifier = Notifier(event_loop.channel());
         let io_thread = event_loop.spawn();
@@ -109,7 +123,8 @@ impl Terminal {
         let watcher = thread::Builder::new()
             .name("PTY watcher".into())
             .spawn(move || {
-                // join の戻り値（EventLoop と Pty）を破棄すると Pty の Drop が子プロセスの終了を待つため、
+                // join の戻り値（EventLoop と ScanningPty が持つ Pty）を破棄すると Pty の Drop が
+                // 子プロセスの終了を待つため、
                 // 先に Exit を通知してから破棄する
                 let stopped = io_thread.join();
                 listener.send_event(Event::Exit);
@@ -131,9 +146,13 @@ impl Terminal {
         ))
     }
 
-    /// alacritty からのイベントを処理する。PTY への応答が必要なもの（端末への問い合わせ）は
-    /// ここで書き戻し、ビューが反応すべきものだけを返す。
-    pub fn handle_event(&self, event: Event, theme: &TerminalColors) -> Option<TerminalEvent> {
+    /// [`Terminal::spawn`] のチャネルに届いたイベントを処理する。PTY への応答が必要なもの
+    /// （端末への問い合わせ）はここで書き戻し、ビューが反応すべきものだけを返す。
+    pub fn handle_event(&self, event: PtyEvent, theme: &TerminalColors) -> Option<TerminalEvent> {
+        let event = match event {
+            PtyEvent::Term(event) => event,
+            PtyEvent::Directory(path) => return Some(TerminalEvent::Directory(path)),
+        };
         match event {
             Event::Wakeup => Some(TerminalEvent::Wakeup),
             Event::Title(title) => Some(TerminalEvent::Title(title)),
@@ -345,7 +364,7 @@ mod tests {
     }
 
     /// 次のイベントを待つ。チャネルが閉じたか期限切れなら panic。
-    fn next_event(events: &mut UnboundedReceiver<Event>, deadline: Instant) -> Event {
+    fn next_event(events: &mut UnboundedReceiver<PtyEvent>, deadline: Instant) -> PtyEvent {
         loop {
             match events.try_recv() {
                 Ok(event) => return event,
@@ -364,7 +383,7 @@ mod tests {
 
     fn run_until_exit(
         terminal: &Terminal,
-        events: &mut UnboundedReceiver<Event>,
+        events: &mut UnboundedReceiver<PtyEvent>,
     ) -> Vec<TerminalEvent> {
         run_until_exit_with(terminal, events, &dark())
     }
@@ -372,7 +391,7 @@ mod tests {
     /// ビューと同じように `handle_event` でイベントを処理し、`Exit` まで進める。
     fn run_until_exit_with(
         terminal: &Terminal,
-        events: &mut UnboundedReceiver<Event>,
+        events: &mut UnboundedReceiver<PtyEvent>,
         colors: &TerminalColors,
     ) -> Vec<TerminalEvent> {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -499,6 +518,43 @@ mod tests {
             Terminal::spawn(sh("printf '\\033]2;hello\\007'"), SIZE).unwrap();
         let handled = run_until_exit(&terminal, &mut events);
         assert!(handled.contains(&TerminalEvent::Title("hello".into())));
+    }
+
+    #[test]
+    fn reports_osc7_directories() {
+        let (terminal, mut events) =
+            Terminal::spawn(sh("printf '\\033]7;file://host/tmp/a%%20b\\007'"), SIZE).unwrap();
+        let handled = run_until_exit(&terminal, &mut events);
+        assert!(
+            handled.contains(&TerminalEvent::Directory("/tmp/a b".into())),
+            "{handled:?}"
+        );
+    }
+
+    /// 2 回の read に分かれることは保証できない（分かれ方によらないことは
+    /// `osc7::tests::scanner_keeps_its_state_across_chunks` が確かめる）。本物の PTY でも
+    /// 途中で間が空いた OSC 7 を拾えることを確かめる。
+    #[test]
+    fn reports_osc7_written_in_two_parts() {
+        let (terminal, mut events) = Terminal::spawn(
+            sh("printf '\\033]7;file://h/tm'; sleep 0.1; printf 'p/x\\007'"),
+            SIZE,
+        )
+        .unwrap();
+        let handled = run_until_exit(&terminal, &mut events);
+        assert!(
+            handled.contains(&TerminalEvent::Directory("/tmp/x".into())),
+            "{handled:?}"
+        );
+    }
+
+    #[test]
+    fn osc7_does_not_change_the_screen() {
+        let (terminal, mut events) =
+            Terminal::spawn(sh("printf 'before\\033]7;file:///x\\007after'"), SIZE).unwrap();
+        run_until_exit(&terminal, &mut events);
+        let text = screen_text(&terminal);
+        assert!(text.starts_with("beforeafter"), "{text:?}");
     }
 
     #[test]
@@ -636,7 +692,7 @@ mod tests {
     fn answering_queries_keeps_scroll_position() {
         let terminal = terminal_with_scrollback();
         terminal.scroll(Scroll::Delta(3));
-        terminal.handle_event(Event::PtyWrite("\x1b[0n".into()), &dark());
+        terminal.handle_event(PtyEvent::Term(Event::PtyWrite("\x1b[0n".into())), &dark());
         assert_eq!(terminal.display_offset(), 3);
     }
 
@@ -768,7 +824,10 @@ mod tests {
         let (terminal, mut events) = Terminal::spawn(sh("sleep 10"), SIZE).unwrap();
         drop(terminal);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !matches!(next_event(&mut events, deadline), Event::Exit) {}
+        while !matches!(
+            next_event(&mut events, deadline),
+            PtyEvent::Term(Event::Exit)
+        ) {}
     }
 
     #[test]
@@ -785,6 +844,9 @@ mod tests {
             terminal.handle_event(next_event(&mut events, deadline), &dark());
         }
         drop(terminal);
-        while !matches!(next_event(&mut events, deadline), Event::Exit) {}
+        while !matches!(
+            next_event(&mut events, deadline),
+            PtyEvent::Term(Event::Exit)
+        ) {}
     }
 }

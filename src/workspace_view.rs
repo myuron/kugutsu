@@ -1,7 +1,6 @@
 //! ウィンドウのルートビュー。複数のタブを持ち、各タブはターミナルを分割したペインを並べる。
 //! タブバーとアクティブなタブのペインを描画する。
 
-use alacritty_terminal::event::Event;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, BoxShadow, Context, ElementId, Entity, FocusHandle,
@@ -31,7 +30,7 @@ use crate::sidebar_view::render_section;
 use crate::tabs::Tabs;
 use crate::tabs::prefix::{Action, Command, KeyOutcome, PrefixKeymap};
 use crate::terminal::size::GridSize;
-use crate::terminal::{SpawnOptions, Terminal};
+use crate::terminal::{PtyEvent, SpawnOptions, Terminal};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme::{Theme, UiColors};
 use crate::ui::{spinning, with_alpha};
@@ -288,7 +287,7 @@ impl WorkspaceView {
     /// `config` は起動時に読み込んだ設定で、`reload_config` では `load_config` で読み込み直す。
     pub fn new(
         terminal: Terminal,
-        events: UnboundedReceiver<Event>,
+        events: UnboundedReceiver<PtyEvent>,
         spawn_options: SpawnOptions,
         config: Loaded,
         load_config: ConfigLoader,
@@ -710,7 +709,7 @@ impl WorkspaceView {
 
     fn create_pane(
         terminal: Terminal,
-        events: UnboundedReceiver<Event>,
+        events: UnboundedReceiver<PtyEvent>,
         config: &Config,
         window: &mut Window,
         cx: &mut Context<Self>,

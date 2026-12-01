@@ -1,6 +1,5 @@
 //! gpui でターミナルを描画・操作するビュー。
 
-use alacritty_terminal::event::Event;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use std::cell::Cell;
@@ -23,7 +22,7 @@ use crate::terminal::content::{Cursor, Snapshot, Style};
 use crate::terminal::scroll::{self, Wheel, WheelAccumulator, WheelMode};
 use crate::terminal::scroll_mode::{Anchor, ScrollModeAction, scroll_mode_action};
 use crate::terminal::size::GridSize;
-use crate::terminal::{Scroll, Terminal, TerminalEvent, keys};
+use crate::terminal::{PtyEvent, Scroll, Terminal, TerminalEvent, keys};
 use crate::theme::TerminalColors;
 use crate::utf16;
 
@@ -112,7 +111,7 @@ impl CellMetrics {
 impl TerminalView {
     pub fn new(
         terminal: Terminal,
-        events: UnboundedReceiver<Event>,
+        events: UnboundedReceiver<PtyEvent>,
         config: &Config,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -199,7 +198,7 @@ impl TerminalView {
     }
 
     fn handle_events(
-        mut events: UnboundedReceiver<Event>,
+        mut events: UnboundedReceiver<PtyEvent>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Task<()> {
@@ -219,6 +218,7 @@ impl TerminalView {
                     }
                     TerminalEvent::Title(title) => view.set_title(Some(title), cx),
                     TerminalEvent::ResetTitle => view.set_title(None, cx),
+                    TerminalEvent::Directory(_) => {}
                     TerminalEvent::Exit => cx.emit(TerminalViewEvent::Exited),
                 });
                 if exited || updated.is_err() {

@@ -3046,6 +3046,7 @@ dependencies = [
  "gpui",
  "libc",
  "mlua",
+ "polling",
  "pulldown-cmark",
  "serde",
  "serde_json",

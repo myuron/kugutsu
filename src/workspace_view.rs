@@ -2282,11 +2282,16 @@ fn workspace_name(dir: Option<&Path>) -> Option<String> {
     Some(dir?.file_name()?.to_string_lossy().into_owned())
 }
 
-/// workspace の名前。アクティブなペインが報告したディレクトリ `reported` があればそのベース名
-/// （ベース名の無い `/` ならそのまま）、無ければ kugutsu の作業ディレクトリの名前 `launch`。
+/// [`Workspace::name`] の決め方。アクティブなペインが報告したディレクトリ `reported` があれば
+/// そのベース名（ベース名の無い `/` などはパスそのもの。報告済みなら起動時の名前には戻さない）、
+/// 無ければ [`Workspace::launch_name`] の `launch`。
 fn display_name(reported: Option<&Path>, launch: Option<&str>) -> Option<String> {
     match reported {
-        Some(dir) => workspace_name(Some(dir)).or_else(|| Some(dir.to_string_lossy().into_owned())),
+        Some(dir) => Some(
+            dir.file_name()
+                .map_or_else(|| dir.to_string_lossy(), |name| name.to_string_lossy())
+                .into_owned(),
+        ),
         None => launch.map(String::from),
     }
 }
@@ -3206,10 +3211,17 @@ mod tests {
         assert_eq!(display_name(None, None), None);
     }
 
+    #[test]
+    fn display_name_replaces_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/a\xff"));
+        assert_eq!(display_name(Some(dir), None), Some("a\u{FFFD}".to_string()));
+    }
+
     /// `script` を `sh -c` で動かす。
-    fn sh(script: String) -> SpawnOptions {
+    fn sh(script: impl Into<String>) -> SpawnOptions {
         SpawnOptions {
-            program: Some(("sh".into(), vec!["-c".into(), script])),
+            program: Some(("sh".into(), vec!["-c".into(), script.into()])),
             cwd: None,
         }
     }
@@ -3240,26 +3252,18 @@ mod tests {
     }
 
     /// workspace のラベルが `expected` になるまで待つ（シェルは実時間で報告するため）。
+    ///
+    /// gpui のテストからは描いた文字を読めないので、workspace ライン・サイドバー・ステータス
+    /// ラインがどれも使う `workspace_label_at` の結果で確かめる。描き直すことは
+    /// `workspace_name_follows_a_new_directory` が notify で確かめる。
     fn wait_for_labels(
         workspace: &Entity<WorkspaceView>,
         cx: &mut VisualTestContext,
         expected: &[&str],
     ) {
-        let expected: Vec<String> = expected.iter().map(|label| label.to_string()).collect();
-        let start = std::time::Instant::now();
-        cx.executor().allow_parking();
-        loop {
-            cx.run_until_parked();
-            let labels = workspace.read_with(cx, |w, cx| w.workspace_labels(cx));
-            if labels == expected {
-                return;
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "labels stayed {labels:?}, expected {expected:?}"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until(cx, |cx| {
+            workspace.read_with(cx, |w, cx| w.workspace_labels(cx)) == expected
+        });
     }
 
     #[gpui::test]
@@ -3334,6 +3338,8 @@ mod tests {
         cx.simulate_keystrokes("ctrl-b shift-c");
         wait_for_labels(&workspace, cx, &["1: alpha", "2: beta"]);
         cx.simulate_keystrokes("ctrl-b shift-p");
+        // workspace 1 に戻っても、どちらも自分のペインの名前のまま
+        assert_eq!(active_position(&workspace, cx).0, 0);
         wait_for_labels(&workspace, cx, &["1: alpha", "2: beta"]);
     }
 

@@ -4,7 +4,7 @@ pub mod colors;
 pub mod content;
 pub mod keys;
 mod listener;
-pub mod osc7;
+mod osc7;
 pub mod process;
 mod pty;
 pub mod scroll;
@@ -123,9 +123,8 @@ impl Terminal {
         let watcher = thread::Builder::new()
             .name("PTY watcher".into())
             .spawn(move || {
-                // join の戻り値（EventLoop と ScanningPty が持つ Pty）を破棄すると Pty の Drop が
-                // 子プロセスの終了を待つため、
-                // 先に Exit を通知してから破棄する
+                // join の戻り値（EventLoop と、ScanningPty が持つ Pty）を破棄すると Pty の Drop が子プロセスの
+                // 終了を待つため、先に Exit を通知してから破棄する
                 let stopped = io_thread.join();
                 listener.send_event(Event::Exit);
                 drop(stopped);

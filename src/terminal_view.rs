@@ -1102,7 +1102,7 @@ mod tests {
         }
 
         /// `condition` が成り立つまで待つ（PTY の出力と Wakeup の到着は実時間で起きるため）。
-        fn wait_until(
+        pub(super) fn wait_until(
             view: &Entity<TerminalView>,
             cx: &mut VisualTestContext,
             what: &str,
@@ -1511,13 +1511,12 @@ mod tests {
     }
 
     mod directory {
+        use super::scroll_mode::wait_until;
         use super::*;
         use crate::terminal::{SpawnOptions, Terminal};
         use crate::workspace_view::INITIAL_SIZE;
         use gpui::TestAppContext;
-        use std::cell::Cell;
-        use std::rc::Rc;
-        use std::time::{Duration, Instant};
+        use std::cell::RefCell;
 
         #[gpui::test]
         fn records_reported_directories_and_emits_only_on_change(cx: &mut TestAppContext) {
@@ -1534,13 +1533,15 @@ mod tests {
             let (view, cx) = cx.add_window_view(|window, cx| {
                 TerminalView::new(terminal, events, &Config::default(), window, cx)
             });
-            let changes = Rc::new(Cell::new(0));
+            // DirectoryChanged を受けた時点のディレクトリを記録する
+            let seen = Rc::new(RefCell::new(Vec::new()));
             let _subscription = cx.update({
-                let changes = changes.clone();
+                let seen = seen.clone();
                 |_, cx| {
-                    cx.subscribe(&view, move |_, event, _| {
+                    cx.subscribe(&view, move |view, event, cx| {
                         if *event == TerminalViewEvent::DirectoryChanged {
-                            changes.set(changes.get() + 1);
+                            let dir = view.read(cx).reported_directory().map(Path::to_path_buf);
+                            seen.borrow_mut().push(dir);
                         }
                     })
                 }
@@ -1548,17 +1549,14 @@ mod tests {
             assert!(view.read_with(cx, |view, _| view.reported_directory().is_none()));
             view.read_with(cx, |view, _| view.terminal.write(b"\r".as_slice()));
 
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let b = std::path::Path::new("/tmp/b");
-            loop {
-                cx.run_until_parked();
-                if view.read_with(cx, |view, _| view.reported_directory() == Some(b)) {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "/tmp/b was never reported");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            assert_eq!(changes.get(), 2);
+            let b = Path::new("/tmp/b");
+            wait_until(&view, cx, "/tmp/b", |view| {
+                view.reported_directory() == Some(b)
+            });
+            assert_eq!(
+                *seen.borrow(),
+                vec![Some(PathBuf::from("/tmp/a")), Some(PathBuf::from("/tmp/b"))]
+            );
         }
     }
 }

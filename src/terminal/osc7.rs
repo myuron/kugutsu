@@ -15,13 +15,13 @@ const MAX_URL_LEN: usize = 4096;
 /// 終端（BEL/ST）や OSC の途中の ESC・CAN・SUB の扱いは、alacritty と同じ vte のパーサに任せる。
 /// vte は通常の文字を `memchr` で読み飛ばすので、出力が多くても負荷は小さい。
 #[derive(Default)]
-pub struct Osc7Scanner {
+pub(super) struct Osc7Scanner {
     parser: Parser,
 }
 
 impl Osc7Scanner {
     /// 出力の続きを読み、その中で終わった OSC 7 のパスを順に返す。
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<PathBuf> {
+    pub(super) fn feed(&mut self, bytes: &[u8]) -> Vec<PathBuf> {
         let mut found = Osc7Perform::default();
         self.parser.advance(&mut found, bytes);
         found.0
@@ -42,6 +42,11 @@ impl Perform for Osc7Perform {
         if url.is_empty() || params.len() >= MAX_OSC_PARAMS {
             return;
         }
+        // 長すぎるものはつなぎ直す前に捨てる（終端の無い長い出力を写さないため）
+        let len = url.iter().map(|part| part.len()).sum::<usize>() + url.len() - 1;
+        if len > MAX_URL_LEN {
+            return;
+        }
         // vte はパスの中の `;` でも区切るので、つなぎ直す
         if let Some(path) = parse_url(&url.join(&b';')) {
             self.0.push(path);
@@ -51,7 +56,7 @@ impl Perform for Osc7Perform {
 
 /// OSC 7 のペイロード（`file://<host>/<path>`）からパスを取り出す。パスは percent-encoding を
 /// デコードしたバイト列そのまま（UTF-8 でなくてもよい）。不正なら `None`。
-pub fn parse_url(payload: &[u8]) -> Option<PathBuf> {
+pub(super) fn parse_url(payload: &[u8]) -> Option<PathBuf> {
     const SCHEME: &[u8] = b"file://";
     if payload.len() > MAX_URL_LEN || payload.len() < SCHEME.len() {
         return None;
@@ -76,7 +81,7 @@ fn percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
     while let Some((&byte, tail)) = rest.split_first() {
         if byte == b'%' {
             let [high, low, ..] = *tail else { return None };
-            decoded.push(hex_digit(high)? << 4 | hex_digit(low)?);
+            decoded.push((hex_digit(high)? << 4) | hex_digit(low)?);
             rest = &tail[2..];
         } else {
             decoded.push(byte);

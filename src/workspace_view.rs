@@ -349,7 +349,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let result = self.with_active_pane(cx, || self.lua.as_ref().map(|runtime| runtime.call(f)));
+        let result = self.with_active_pane(cx, |runtime| runtime.map(|runtime| runtime.call(f)));
         if let Some(Err(err)) = result {
             self.push_lua_error(err);
         }
@@ -357,12 +357,14 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// `kugutsu.pane` がアクティブなペインを読めるようにして `f`（Lua の呼び出し）を呼ぶ。
-    /// Lua を呼ぶ入口（`run_lua` と `perform`）はすべてこれで包む。
-    fn with_active_pane<R>(&self, cx: &App, f: impl FnOnce() -> R) -> R {
+    /// `kugutsu.pane` がアクティブなペインを読めるようにして、今の Lua state を渡して `f`
+    /// （Lua の呼び出し）を呼ぶ。Lua を呼ぶ入口（`run_lua` と `perform`）はすべてこれで包む。
+    fn with_active_pane<R>(&self, cx: &App, f: impl FnOnce(Option<&Runtime>) -> R) -> R {
         match &self.lua {
-            Some(runtime) => runtime.with_active_pane(self.active_cwd_reader(cx), f),
-            None => f(),
+            Some(runtime) => {
+                runtime.with_active_pane(self.active_cwd_reader(cx), || f(Some(runtime)))
+            }
+            None => f(None),
         }
     }
 
@@ -858,7 +860,7 @@ impl WorkspaceView {
         cx.notify();
         // 割り当てた関数は `self.lua` と同じ Lua state で動く（`apply_config` でキーマップと
         // runtime を一緒に入れ替える）ので、`self.lua` に置いた読み出しが関数から見える
-        match self.with_active_pane(cx, || callback.call()) {
+        match self.with_active_pane(cx, |_| callback.call()) {
             // `kugutsu.action.*` を先に行い、その後で頼まれたビューを開く。
             // `kugutsu.action.new_workspace()` の後の `kugutsu.view.open` は新しい workspace に開く
             Ok(commands) => {
@@ -5737,14 +5739,14 @@ mod tests {
             }
 
             /// `keys` を押した後の Lua のグローバル `cwd`。
-            fn press(&mut self, keys: &str) -> String {
+            fn press_and_read_cwd(&mut self, keys: &str) -> String {
                 self.cx.simulate_keystrokes(keys);
                 self.cx.run_until_parked();
                 self.value("cwd")
             }
 
             /// 新しいペインはすぐに読めるはずだが、念のため `<prefix>w` を押し直しながら待つ。
-            fn wait_for_cwd(&mut self, expected: &str) {
+            fn press_until_cwd(&mut self, expected: &str) {
                 let workspace = self.workspace.clone();
                 wait_until(self.cx, |cx| {
                     cx.simulate_keystrokes("ctrl-b w");
@@ -5768,12 +5770,12 @@ mod tests {
                     kugutsu.keymap.set("<prefix>e", function() kugutsu.pane.cwd(); error("boom") end)"#
                 ),
             );
-            let first = s.first.clone();
-            assert_eq!(s.press("ctrl-b w"), first);
+            assert_eq!(s.press_and_read_cwd("ctrl-b w"), s.first);
             // 呼び終えた後は読み出しが残っていない
             assert_eq!(s.value("kugutsu.pane.cwd()"), "nil");
             // 関数がエラーで止まっても残らない
-            s.press("ctrl-b e");
+            s.cx.simulate_keystrokes("ctrl-b e");
+            s.cx.run_until_parked();
             assert!(s.error().is_some_and(|err| err.contains("boom")));
             assert_eq!(s.value("kugutsu.pane.cwd()"), "nil");
         }
@@ -5781,19 +5783,19 @@ mod tests {
         #[gpui::test]
         fn follows_the_active_tab_pane_and_workspace(cx: &mut TestAppContext) {
             let mut s = open(cx, "pane-follow", STORE_CWD_ON_W);
-            let (first, later) = (s.first.clone(), s.later.clone());
+            let later = s.later.clone();
             // タブ
             s.cx.simulate_keystrokes("ctrl-b c");
-            s.wait_for_cwd(&later);
-            assert_eq!(s.press("ctrl-b p ctrl-b w"), first);
+            s.press_until_cwd(&later);
+            assert_eq!(s.press_and_read_cwd("ctrl-b p ctrl-b w"), s.first);
             // タブの中の分割
             s.cx.simulate_keystrokes("ctrl-b v");
-            s.wait_for_cwd(&later);
-            assert_eq!(s.press("ctrl-b h ctrl-b w"), first);
+            s.press_until_cwd(&later);
+            assert_eq!(s.press_and_read_cwd("ctrl-b h ctrl-b w"), s.first);
             // workspace
             s.cx.simulate_keystrokes("ctrl-b shift-c");
-            s.wait_for_cwd(&later);
-            assert_eq!(s.press("ctrl-b shift-p ctrl-b w"), first);
+            s.press_until_cwd(&later);
+            assert_eq!(s.press_and_read_cwd("ctrl-b shift-p ctrl-b w"), s.first);
         }
 
         #[gpui::test]
@@ -5806,9 +5808,8 @@ mod tests {
                     kugutsu.keymap.set("<prefix>o", function() kugutsu.view.open({{ kind = "chat" }}) end)"#
                 ),
             );
-            let first = s.first.clone();
-            assert_eq!(s.press("ctrl-b w"), first);
-            assert_eq!(s.press("ctrl-b o ctrl-b w"), "nil");
+            assert_eq!(s.press_and_read_cwd("ctrl-b w"), s.first);
+            assert_eq!(s.press_and_read_cwd("ctrl-b o ctrl-b w"), "nil");
             assert_eq!(s.error(), None);
         }
 
@@ -5823,8 +5824,7 @@ mod tests {
                     cwd = kugutsu.pane.cwd()
                 end)"#,
             );
-            let first = s.first.clone();
-            assert_eq!(s.press("ctrl-b w"), first);
+            assert_eq!(s.press_and_read_cwd("ctrl-b w"), s.first);
             assert_eq!(active_tab_count(&s.workspace, s.cx), 2);
         }
 
@@ -5849,7 +5849,7 @@ mod tests {
         }
 
         #[gpui::test]
-        fn on_close_reads_the_pane_active_after_closing(cx: &mut TestAppContext) {
+        fn on_close_reads_the_pane_that_becomes_active(cx: &mut TestAppContext) {
             let s = open(
                 cx,
                 "pane-on-close",
@@ -5896,16 +5896,18 @@ mod tests {
             s.workspace.update_in(s.cx, |w, window, cx| {
                 w.on_chat_event(&chat, &event, window, cx)
             });
-            let first = s.first.clone();
-            assert_eq!(s.value("submit_cwd"), first);
+            assert_eq!(s.value("submit_cwd"), s.first);
         }
 
         #[gpui::test]
         fn works_after_reload(cx: &mut TestAppContext) {
             let mut s = open(cx, "pane-reload", STORE_CWD_ON_W);
+            let runtime = |s: &mut Setup| s.workspace.read_with(s.cx, |w, _| w.lua.clone());
+            let before = runtime(&mut s);
             s.cx.simulate_keystrokes("ctrl-b r");
-            let first = s.first.clone();
-            assert_eq!(s.press("ctrl-b w"), first);
+            // 新しい Lua state に入れ替わっている
+            assert_ne!(runtime(&mut s), before);
+            assert_eq!(s.press_and_read_cwd("ctrl-b w"), s.first);
         }
     }
 }

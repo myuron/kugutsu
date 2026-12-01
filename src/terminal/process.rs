@@ -109,11 +109,11 @@ pub fn foreground_cwd(master: &File) -> Option<PathBuf> {
 /// PTY の master 側からフォアグラウンドのプロセスの作業ディレクトリ（絶対パス）を得る。
 ///
 /// ファイルシステムには触れない（応答の無いネットワークのファイルシステムに `cd` していても
-/// 固まらない）。
+/// 固まらない）。そのため、ディレクトリが今もあるかは確かめない。
 #[cfg(target_os = "macos")]
 pub fn foreground_cwd(master: &File) -> Option<PathBuf> {
     use std::ffi::{CStr, OsStr};
-    use std::mem::{MaybeUninit, size_of};
+    use std::mem::MaybeUninit;
     use std::os::unix::ffi::OsStrExt;
 
     let pgid = foreground_pgid(master)?;

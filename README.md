@@ -758,7 +758,7 @@ end)
 - It returns an absolute path, or `nil` when the directory cannot be determined. Have a fallback ready, e.g. `opts.cwd or kugutsu.pane.cwd() or os.getenv("PWD")`.
 - In a terminal pane it is the directory of the program in the foreground: the shell, or a program started from it. The directory is read when you call `cwd()`. It is `nil` when that program cannot be inspected (e.g. it runs as another user) and, on Linux, when its directory has been removed. Symbolic links in the path are resolved.
 - In a chat view it is `nil`.
-- Call it from mapped functions and callbacks (timers, `kugutsu.system`, `kugutsu.process` and `kugutsu.view` callbacks). While `init.lua` and plugins are loading there is no active pane yet, and it returns `nil`.
+- Call it from mapped functions and callbacks (timers, `kugutsu.system`, `kugutsu.process` and `kugutsu.view` callbacks). While `init.lua` and plugins are loading, on startup and on `reload_config`, it returns `nil`.
 - It is the pane that is active while the function runs. In a mapped function, `kugutsu.action.*` runs after the function, so `kugutsu.action.new_tab()` followed by `kugutsu.pane.cwd()` still gives the directory of the pane where the key was pressed.
 - A directory whose name is not UTF-8 is returned as its raw bytes. `kugutsu.view.open` only takes a UTF-8 `cwd`, so such a directory cannot be passed to it.
 

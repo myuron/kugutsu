@@ -6,8 +6,8 @@ use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, BoxShadow, Context, ElementId, Entity, FocusHandle,
     Focusable, FontWeight, KeyDownEvent, MouseButton, Render, Rgba, ScrollHandle, SharedString,
-    Stateful, Subscription, Svg, Task, Window, div, point, prelude::*, pulsating_between, px, rgb,
-    rgba, svg,
+    Stateful, Subscription, Svg, Task, Window, deferred, div, point, prelude::*, pulsating_between,
+    px, rgb, rgba, svg,
 };
 
 use std::collections::HashMap;
@@ -80,6 +80,9 @@ const WHICH_KEY_ITEM_WIDTH: f32 = 220.0;
 const WHICH_KEY_KEY_WIDTH: f32 = 64.0;
 /// 浮いたパネルと画面の端・ステータスラインとの間隔。
 const OVERLAY_MARGIN: f32 = 8.0;
+/// which-key とキーマップ一覧を描く順。ペインの中で deferred にした補完のポップアップやメニュー
+/// （priority 0）より上に描き、クリックもこちらが受ける。
+const OVERLAY_PRIORITY: usize = 1;
 
 /// ペインの中身。
 enum PaneContent {
@@ -1940,10 +1943,10 @@ impl Render for WorkspaceView {
             )
             .child(self.render_status_line(cx))
             .when(self.keymap.is_armed(), |root| {
-                root.child(self.render_which_key())
+                root.child(deferred(self.render_which_key()).with_priority(OVERLAY_PRIORITY))
             })
             .when(self.keymap_help_visible, |root| {
-                root.child(self.render_keymap_help(cx))
+                root.child(deferred(self.render_keymap_help(cx)).with_priority(OVERLAY_PRIORITY))
             })
     }
 }
@@ -4749,6 +4752,36 @@ mod tests {
             // prefix を 2 回押すと prefix のキーがビューに届く
             cx.simulate_keystrokes("ctrl-b 2 ctrl-b ctrl-b");
             assert_eq!(chat_keys(&workspace, cx, 1), ["a", "ctrl-b"]);
+        }
+
+        #[gpui::test]
+        fn the_keymap_help_is_drawn_over_chat_popups(cx: &mut TestAppContext) {
+            let (workspace, cx) =
+                open_workspace_with_init_lua(cx, &open_on_o(r#"{ kind = "chat" }"#));
+            cx.simulate_keystrokes("ctrl-b o");
+            let chat = chat_at(&workspace, cx, 1).expect("chat view");
+            chat.update(cx, |chat, cx| {
+                chat.apply_change(
+                    crate::chat::ChatChange::Completions {
+                        trigger: crate::chat::Trigger::Command,
+                        items: vec!["compact".into()],
+                    },
+                    cx,
+                )
+            });
+            cx.simulate_input("/");
+            cx.run_until_parked();
+            // prefix はワークスペースが先に取るので、補完のポップアップは開いたまま
+            cx.simulate_keystrokes("ctrl-b ?");
+            cx.run_until_parked();
+            assert!(is_rendered(cx, "chat-completion-row:0:compact"));
+            let row = bounds(cx, "chat-completion-row:0:compact");
+            assert!(bounds(cx, "keymap-help-backdrop").contains(&row.center()));
+            assert!(!bounds(cx, "keymap-help").contains(&row.center()));
+            // ポップアップの上を押しても、背景が受けて閉じるだけで候補は入らない
+            cx.simulate_click(row.center(), gpui::Modifiers::none());
+            assert!(!keymap_help_visible(&workspace, cx));
+            assert_eq!(chat.read_with(cx, |chat, cx| chat.composer(cx)), "/");
         }
 
         #[gpui::test]

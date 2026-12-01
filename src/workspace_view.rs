@@ -2805,10 +2805,21 @@ mod tests {
     }
 
     /// macOS はシェバンのスクリプトをインタプリタの名前で報告するので、`sleep` 自体を
-    /// `claude` という名前でコピーする。
+    /// `claude` という名前でコピーする。コピーは Apple のプラットフォームバイナリの署名を
+    /// 持ったままで、システムの場所の外では実行時に kill されるので、ad-hoc で署名し直す。
     #[cfg(target_os = "macos")]
     fn write_fake_claude(path: &std::path::Path) -> Vec<String> {
         std::fs::copy("/bin/sleep", path).unwrap();
+        let output = std::process::Command::new("/usr/bin/codesign")
+            .args(["--sign", "-", "--force"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "codesign failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         vec!["30".to_string()]
     }
 

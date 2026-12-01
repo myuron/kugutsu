@@ -5305,6 +5305,7 @@ mod tests {
                 v:set_working({ label = "Bash" })
                 v:set_dropdowns({ { id = "mode", options = { "plan" } } })"#,
             );
+            assert!(is_rendered(cx, "chat-dropdown-1:plan"));
             cx.simulate_keystrokes("ctrl-b r");
             cx.run_until_parked();
             assert_eq!(

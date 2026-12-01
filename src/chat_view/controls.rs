@@ -2,17 +2,16 @@
 //! 案内、送信/停止ボタン。
 
 use gpui::{
-    AnyElement, Context, KeyDownEvent, MouseButton, Pixels, SharedString, Window, div, prelude::*,
-    px, rgb, svg,
+    AnyElement, Context, KeyDownEvent, MouseButton, Pixels, Window, div, prelude::*, px, rgb, svg,
 };
 
 use super::{ChatView, SMALL};
 use crate::chat::{ChatEvent, Dropdown};
+// メニューに一度に出す行の数は補完のポップアップと同じ。超えたらスクロールする
+use crate::completion::VISIBLE_ROWS;
 use crate::icons::Icon;
 use crate::ui::tagged;
 
-/// メニューに一度に出す行の数。超えたらスクロールする（補完のポップアップと同じ）。
-const MENU_ROWS: usize = 8;
 /// メニューの上下の余白。
 const MENU_PADDING: f32 = 4.0;
 /// ボタンの高さ（文字の大きさに対する割合）。行の高さもこれで決まる。
@@ -34,8 +33,12 @@ impl ChatView {
         cx.notify();
     }
 
-    /// ドロップダウン `id` のメニューを開く（開いていれば閉じる）。
-    fn toggle_dropdown(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// ドロップダウン `id` のメニューを開く（開いていれば閉じる）。描き直す前に置き換わってもう無い
+    /// ドロップダウンなら何もしない（描かれないメニューが開いたままにならないように）。
+    pub(super) fn toggle_dropdown(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.dropdowns.iter().any(|dropdown| dropdown.id == id) {
+            return;
+        }
         self.open_dropdown = match &self.open_dropdown {
             Some(open) if open == id => None,
             _ => Some(id.to_string()),
@@ -47,6 +50,12 @@ impl ChatView {
         if self.open_dropdown.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// ドロップダウンを消す（切り離したとき）。
+    pub(super) fn clear_dropdowns(&mut self) {
+        self.dropdowns.clear();
+        self.open_dropdown = None;
     }
 
     /// ドロップダウン `id` の、value が `value` の option を選ぶ。メニューは閉じる。今のドロップダウンから
@@ -79,7 +88,7 @@ impl ChatView {
     /// （文字は入力欄へ、数字はリクエストの option へ）。Esc は閉じるだけにして止める。ただし変換中の
     /// Esc は IME のものなので止めない。prefix などワークスペースが先に止めるキーはここに届かないが、
     /// タブやペインを移ると入力欄のフォーカスが外れて閉じる。
-    pub(super) fn capture_key_down_for_dropdown(
+    pub(super) fn close_dropdown_on_key(
         &mut self,
         event: &KeyDownEvent,
         _: &mut Window,
@@ -94,12 +103,14 @@ impl ChatView {
         }
     }
 
-    /// 送信/停止ボタン。作業中（`view:set_working` の行が出ている）は停止、それ以外は送信。
-    fn send_or_stop(&mut self, cx: &mut Context<Self>) {
-        if self.transcript.working().is_some() {
-            cx.emit(ChatEvent::Interrupt);
-        } else {
-            self.submit(cx);
+    /// 送信/停止ボタンを押した。`stop` は描いたときに停止ボタンだったか。クリックは離したときに届くので、
+    /// その間に作業中かどうかが変わったら何もしない（停止のつもりで送ったり、送るつもりで中断したり
+    /// しない）。
+    pub(super) fn send_or_stop(&mut self, stop: bool, cx: &mut Context<Self>) {
+        match (stop, self.transcript.working().is_some()) {
+            (true, true) => cx.emit(ChatEvent::Interrupt),
+            (false, false) => self.submit(cx),
+            _ => {}
         }
     }
 
@@ -252,14 +263,14 @@ impl ChatView {
         });
         tagged(
             div()
-                .id(SharedString::from(format!("chat-dropdown-menu-{number}")))
+                .id(("chat-dropdown-menu", number))
                 .occlude()
                 .absolute()
                 .left_0()
                 .bottom_full()
                 .mb(px(4.0))
                 .min_w_full()
-                .max_h(row_height * MENU_ROWS as f32 + px(MENU_PADDING * 2.0))
+                .max_h(row_height * VISIBLE_ROWS as f32 + px(MENU_PADDING * 2.0))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
@@ -311,7 +322,7 @@ impl ChatView {
                 .when(enabled, |button| {
                     button
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.send_or_stop(cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.send_or_stop(working, cx)))
                 }),
             name.to_string(),
         )

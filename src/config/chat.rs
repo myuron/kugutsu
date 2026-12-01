@@ -183,7 +183,8 @@ fn parse_dropdown_option(value: &Value, path: &str) -> Result<(DropdownOption, S
     }
 }
 
-/// 1 行の label（補完の候補・チップ）。空と改行（入れると複数行になる）はエラー。
+/// 1 行の名前（補完の候補とチップの label、ドロップダウンの id・value・label）。空と改行（入れると
+/// 複数行になる）はエラー。
 fn one_line_label(label: String, path: &str) -> Result<String, String> {
     if label.is_empty() {
         Err(format!("{path}: must not be empty"))
@@ -1024,6 +1025,10 @@ mod tests {
             (
                 r#"{ { id = "", options = { "x" } } }"#,
                 "dropdowns[1].id: must not be empty",
+            ),
+            (
+                r#"{ { id = "a\nb", options = { "x" } } }"#,
+                "dropdowns[1].id: must not contain a newline",
             ),
             (
                 r#"{ { id = "a", options = { "x" } }, { id = "a", options = { "y" } } }"#,

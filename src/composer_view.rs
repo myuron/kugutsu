@@ -353,6 +353,9 @@ pub struct ComposerView {
     /// 補完を使うか（親が、本文を書いているときだけ使う）。
     completion_enabled: bool,
     _blur: Subscription,
+    /// キーの処理に届いたキー（テスト用）。親が capture で止めたキーが届かないことを確かめる。
+    #[cfg(test)]
+    received_keys: Vec<String>,
 }
 
 impl ComposerView {
@@ -386,6 +389,8 @@ impl ComposerView {
             dismissed: None,
             completion_enabled: true,
             _blur: blur,
+            #[cfg(test)]
+            received_keys: Vec::new(),
         }
     }
 
@@ -627,6 +632,11 @@ impl ComposerView {
     }
 
     #[cfg(test)]
+    pub fn received_keys(&self) -> &[String] {
+        &self.received_keys
+    }
+
+    #[cfg(test)]
     fn cursor(&self) -> usize {
         self.buffer.cursor()
     }
@@ -707,6 +717,8 @@ impl ComposerView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        self.received_keys.push(event.keystroke.unparse());
         // 使えないときはキーを扱わずに親（チャットビュー）に任せる
         if !self.enabled {
             return;

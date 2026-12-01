@@ -219,8 +219,7 @@ impl ChatView {
         self.message_option = None;
         self.working = None;
         // 選んでも届かないので、ドロップダウンも消す
-        self.dropdowns.clear();
-        self.open_dropdown = None;
+        self.clear_dropdowns();
         self.sync_composer(cx);
         cx.notify();
     }
@@ -694,20 +693,23 @@ impl ChatView {
         // メニューが開いている間は補完のポップアップを描かない（入力欄の補完は閉じずに隠すだけ。
         // キーを押すとメニューが先に閉じるので、見えていない補完にキーが効くことはない）
         let completions = completions.filter(|_| self.open_dropdown.is_none());
-        let (hint, hint_name) = match &completions {
-            _ if self.open_dropdown.is_some() => ("Esc to close", "dropdown"),
-            Some((Trigger::Command, _)) => (
-                "↑↓ to choose · Tab or Enter to insert · Esc to close",
-                "completion",
-            ),
-            Some((Trigger::File, _)) => (
-                "↑↓ to choose · Tab or Enter to attach · Esc to close",
-                "attach",
-            ),
-            None => (
-                "Enter to send · Shift+Enter for a new line · Esc to interrupt",
-                "normal",
-            ),
+        let (hint, hint_name) = if self.open_dropdown.is_some() {
+            ("Esc to close", "dropdown")
+        } else {
+            match &completions {
+                Some((Trigger::Command, _)) => (
+                    "↑↓ to choose · Tab or Enter to insert · Esc to close",
+                    "completion",
+                ),
+                Some((Trigger::File, _)) => (
+                    "↑↓ to choose · Tab or Enter to attach · Esc to close",
+                    "attach",
+                ),
+                None => (
+                    "Enter to send · Shift+Enter for a new line · Esc to interrupt",
+                    "normal",
+                ),
+            }
         };
         let popup = completions.map(|(_, rows)| self.render_completions(rows, cx));
         let chips = (self.composer_mode == ComposerMode::Normal && !self.attachments.is_empty())
@@ -926,7 +928,7 @@ impl Render for ChatView {
         let root = root.capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
             this.received_keys.push(event.keystroke.unparse())
         }));
-        root.capture_key_down(cx.listener(Self::capture_key_down_for_dropdown))
+        root.capture_key_down(cx.listener(Self::close_dropdown_on_key))
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()
@@ -2565,6 +2567,34 @@ mod tests {
         }
 
         #[gpui::test]
+        fn the_send_button_works_without_focus(cx: &mut TestAppContext) {
+            let (_view, events, cx) = open_chat(cx);
+            input(cx, "hi");
+            cx.update(|window, _| window.blur());
+            cx.run_until_parked();
+            click(cx, SEND.into());
+            assert_eq!(*events.borrow(), [submit("hi")]);
+        }
+
+        #[gpui::test]
+        fn the_wheel_over_the_menu_does_not_scroll_the_transcript(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_chat(cx);
+            overflow(&view, cx, 30);
+            let labels = ["A", "B", "C", "D", "E", "F", "G", "H"];
+            set_dropdowns(&view, cx, vec![dropdown("mode", &labels, 0)]);
+            click(cx, button(1, "A"));
+            let menu = bounds(cx, menu("mode"));
+            assert!(bounds(cx, "chat-transcript".into()).contains(&menu.center()));
+            cx.simulate_event(ScrollWheelEvent {
+                position: menu.center(),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(400.0))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert!(following(&view, cx));
+        }
+
+        #[gpui::test]
         fn the_menu_takes_clicks_over_the_transcript(cx: &mut TestAppContext) {
             let (view, events, cx) = open_chat(cx);
             for id in 0..12 {
@@ -2607,9 +2637,8 @@ mod tests {
         }
 
         #[gpui::test]
-        fn the_menu_closes(cx: &mut TestAppContext) {
+        fn the_menu_closes_on_clicks_and_keys(cx: &mut TestAppContext) {
             let (view, events, cx) = open_with_dropdowns(cx);
-            activate(cx);
             // もう一度押すと閉じる
             click(cx, button(1, "Default"));
             click(cx, button(1, "Default"));
@@ -2634,6 +2663,11 @@ mod tests {
             type_text(cx, "a");
             assert!(!rendered(cx, menu("mode")));
             assert_eq!(composer(&view, cx), "a");
+        }
+
+        #[gpui::test]
+        fn the_menu_closes_when_its_dropdown_goes_away(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_with_dropdowns(cx);
             // 置き換えで id が残れば開いたまま、消えれば閉じる
             click(cx, button(1, "Default"));
             set_dropdowns(&view, cx, mode_and_model());
@@ -2642,18 +2676,32 @@ mod tests {
             assert!(!rendered(cx, menu("mode")));
             set_dropdowns(&view, cx, mode_and_model());
             assert!(!rendered(cx, menu("mode")));
-            // フォーカスが外れると閉じる
+        }
+
+        #[gpui::test]
+        fn the_menu_closes_when_the_focus_leaves(cx: &mut TestAppContext) {
+            let (_view, _, cx) = open_with_dropdowns(cx);
+            activate(cx);
             click(cx, button(1, "Default"));
             cx.update(|window, _| window.blur());
             cx.run_until_parked();
             assert!(!rendered(cx, menu("mode")));
-            // ウィンドウが非アクティブになっても閉じる
+        }
+
+        #[gpui::test]
+        fn the_menu_closes_when_the_window_is_deactivated(cx: &mut TestAppContext) {
+            let (_view, _, cx) = open_with_dropdowns(cx);
             activate(cx);
-            view.update_in(cx, |view, window, cx| window.focus(&view.focus_handle(cx)));
             click(cx, button(1, "Default"));
             cx.deactivate_window();
             cx.run_until_parked();
             assert!(!rendered(cx, menu("mode")));
+        }
+
+        /// 入力欄（ComposerView）に届いたキー。
+        fn composer_keys(view: &Entity<ChatView>, cx: &mut VisualTestContext) -> Vec<String> {
+            let composer = composer_entity(view, cx);
+            composer.read_with(cx, |composer, _| composer.received_keys().to_vec())
         }
 
         #[gpui::test]
@@ -2666,12 +2714,44 @@ mod tests {
             type_text(cx, "escape");
             // メニューは閉じ、Esc は IME（入力欄）へ届いて中断しない
             assert!(!rendered(cx, menu("mode")));
+            assert_eq!(composer_keys(&view, cx), ["escape"]);
             assert!(events.borrow().is_empty());
             assert!(composing(&view, cx));
             assert_eq!(composer(&view, cx), "に");
-            assert!(view.read_with(cx, |view, _| {
-                view.received_keys().contains(&"escape".into())
-            }));
+            // 変換中でなければ、メニューを閉じる Esc は入力欄に届かない
+            view.update_in(cx, |view, window, cx| {
+                view.composer
+                    .update(cx, |composer, cx| composer.unmark_text(window, cx))
+            });
+            click(cx, button(1, "Default"));
+            type_text(cx, "escape");
+            assert_eq!(composer_keys(&view, cx), ["escape"]);
+        }
+
+        #[gpui::test]
+        fn stale_clicks_do_not_open_a_removed_dropdown(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_with_dropdowns(cx);
+            // 描き直す前にドロップダウンが消えたあとの、古いボタンのクリック
+            set_dropdowns(&view, cx, vec![dropdown("model", &["Opus"], 0)]);
+            view.update(cx, |view, cx| view.toggle_dropdown("mode", cx));
+            cx.run_until_parked();
+            assert!(view.read_with(cx, |view, _| view.open_dropdown.is_none()));
+            assert!(rendered(cx, "chat-composer-hint:normal".into()));
+        }
+
+        #[gpui::test]
+        fn the_button_acts_only_as_it_was_drawn(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            input(cx, "hi");
+            // 停止ボタンを押している間に作業が終わっても、離したときに送らない
+            view.update(cx, |view, cx| view.send_or_stop(true, cx));
+            cx.run_until_parked();
+            // 送信ボタンを押している間に作業が始まっても、離したときに中断しない
+            apply(&view, cx, working("Bash", None));
+            view.update(cx, |view, cx| view.send_or_stop(false, cx));
+            cx.run_until_parked();
+            assert!(events.borrow().is_empty());
+            assert_eq!(composer(&view, cx), "hi");
         }
 
         #[gpui::test]
@@ -2820,15 +2900,26 @@ mod tests {
             let (view, events, cx) = open_with_dropdowns(cx);
             let frame = bounds(cx, FRAME.into()).size.height;
             input(cx, "next");
+            apply(
+                &view,
+                cx,
+                ChatChange::Attach(Attachment {
+                    label: "a".into(),
+                    value: "a".into(),
+                }),
+            );
+            let frame_with_chip = bounds(cx, FRAME.into()).size.height;
             apply(&view, cx, working("Bash", None));
             assert!(rendered(cx, STOP.into()));
             assert!(!rendered(cx, SEND.into()));
             // 行の高さは変わらない
-            assert_eq!(bounds(cx, FRAME.into()).size.height, frame);
+            assert!(frame_with_chip > frame);
+            assert_eq!(bounds(cx, FRAME.into()).size.height, frame_with_chip);
             click(cx, STOP.into());
             assert_eq!(*events.borrow(), [ChatEvent::Interrupt]);
-            // 書きかけは残る
+            // 書きかけとチップは残る
             assert_eq!(composer(&view, cx), "next");
+            assert!(rendered(cx, "chat-composer-chip-1:a".into()));
             // リクエスト待ちでもメッセージを書いていても中断する
             apply(&view, cx, ask_change(0, &[("Deny", true)]));
             click(cx, STOP.into());
@@ -2861,14 +2952,18 @@ mod tests {
                 ],
             );
             input(cx, "hi");
+            let full = bounds(cx, SEND.into()).size;
             cx.simulate_resize(size(px(320.0), px(480.0)));
             cx.run_until_parked();
             let frame = bounds(cx, FRAME.into());
             let send = bounds(cx, SEND.into());
             assert!(frame.left() <= send.left() && send.right() <= frame.right());
+            // ボタンは縮まない
+            assert_eq!(send.size, full);
+            // ドロップダウンは縮んでボタンに重ならない
             for index in [1, 2] {
                 let button = bounds(cx, button(index, &long));
-                assert!(button.right() <= frame.right(), "{button:?} {frame:?}");
+                assert!(button.right() <= send.left(), "{button:?} {send:?}");
             }
         }
 

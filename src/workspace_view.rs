@@ -5209,6 +5209,57 @@ mod tests {
         }
 
         #[gpui::test]
+        fn dropdowns_report_picks_and_the_stop_button_interrupts(cx: &mut TestAppContext) {
+            let (workspace, cx) = open_workspace_with_init_lua(
+                cx,
+                r#"log = ""
+                local options = { "default", { value = "plan", label = "Plan" } }
+                v = kugutsu.view.open({
+                  kind = "chat",
+                  on_interrupt = function() log = log .. "interrupt;" end,
+                  on_select = function(id, value)
+                    log = log .. "select:" .. id .. "=" .. value .. ";"
+                    -- プラグインが受け付けず、元の選択に戻す
+                    v:set_dropdowns({ { id = "mode", options = options, selected = "default" } })
+                  end,
+                })
+                v:set_dropdowns({ { id = "mode", options = options } })
+                v:set_working({ label = "Bash" })"#,
+            );
+            click(cx, "chat-dropdown-1:default");
+            click(cx, "chat-dropdown-option-2:Plan");
+            assert_eq!(lua_text(&workspace, cx, "log"), "select:mode=plan;");
+            assert!(is_rendered(cx, "chat-dropdown-1:default"));
+            assert!(!is_rendered(cx, "chat-dropdown-menu:mode"));
+            click(cx, "chat-composer-stop");
+            assert_eq!(
+                lua_text(&workspace, cx, "log"),
+                "select:mode=plan;interrupt;"
+            );
+        }
+
+        #[gpui::test]
+        fn moving_to_another_tab_closes_the_menu(cx: &mut TestAppContext) {
+            let (_workspace, cx) = open_workspace_with_init_lua(
+                cx,
+                r#"v = kugutsu.view.open({ kind = "chat" })
+                v:set_dropdowns({ { id = "mode", options = { "default" } } })"#,
+            );
+            // 非アクティブなウィンドウではフォーカスの変化が通知されない
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            click(cx, "chat-dropdown-1:default");
+            assert!(is_rendered(cx, "chat-dropdown-menu:mode"));
+            // prefix のキーはチャットビューに届かないが、タブを移ると入力欄のフォーカスが外れて閉じる
+            cx.simulate_keystrokes("ctrl-b 1");
+            cx.run_until_parked();
+            cx.simulate_keystrokes("ctrl-b 2");
+            cx.run_until_parked();
+            assert!(is_rendered(cx, "chat-dropdown-1:default"));
+            assert!(!is_rendered(cx, "chat-dropdown-menu:mode"));
+        }
+
+        #[gpui::test]
         fn asks_are_answered_from_the_keyboard(cx: &mut TestAppContext) {
             let (workspace, cx) = open_workspace_with_init_lua(
                 cx,
@@ -5251,7 +5302,8 @@ mod tests {
                 v:set_header({ title = "boot", links = { "Open" } })
                 v:ask({ title = "Run?", options = { { label = "Allow" } } },
                   function(option) log = log .. "ask:" .. option .. ";" end)
-                v:set_working({ label = "Bash" })"#,
+                v:set_working({ label = "Bash" })
+                v:set_dropdowns({ { id = "mode", options = { "plan" } } })"#,
             );
             cx.simulate_keystrokes("ctrl-b r");
             cx.run_until_parked();
@@ -5265,6 +5317,9 @@ mod tests {
             assert!(!is_rendered(cx, "chat-ask-0"));
             assert!(!is_rendered(cx, "chat-working"));
             assert!(is_rendered(cx, "chat-composer-detached"));
+            // ドロップダウンも消え、停止ボタンは送信ボタン（無効）に戻る
+            assert!(!is_rendered(cx, "chat-dropdown-1:plan"));
+            assert!(is_rendered(cx, "chat-composer-send:disabled"));
             cx.simulate_keystrokes("1 x enter");
             cx.run_until_parked();
             // リンクのクリックは切り離した後も emit されるが、Lua には渡さない

@@ -20,7 +20,7 @@ use super::lua_type_name;
 use super::process::expand_home;
 use super::system;
 use crate::agents::AgentState;
-use crate::chat::{AskId, ChatChange, ChatEvent, ChatItem, ItemId};
+use crate::chat::{AskChoice, AskId, ChatChange, ChatEvent, ChatItem, ItemId};
 use crate::icons::Icon;
 
 /// `kugutsu.view.open` で開いたビューの番号。Lua state ごとに 0 から振る。
@@ -739,8 +739,13 @@ pub fn dispatch_chat_event(lua: &Lua, id: ViewId, event: ChatEvent) -> mlua::Res
         ChatEvent::Interrupt => callback.call(()),
         ChatEvent::Link { item, label } => callback.call((item, label)),
         ChatEvent::Answer {
-            option, message, ..
-        } => callback.call((option, message)),
+            choice, message, ..
+        } => match choice {
+            AskChoice::One(option) => callback.call((option, message)),
+            AskChoice::Many(options) => {
+                callback.call((lua.create_sequence_from(options)?, message))
+            }
+        },
         ChatEvent::Select { dropdown, value } => callback.call((dropdown, value)),
     }
 }

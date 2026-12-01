@@ -103,8 +103,19 @@ pub struct Ask {
     /// 実行するコマンドや入力。
     pub input: Option<String>,
     pub description: Option<String>,
+    /// option をいくつでもチェックして答える（チェックリスト）。
+    pub multiple: bool,
     /// 1–9 個。
     pub options: Vec<AskOption>,
+}
+
+/// 許可のリクエストへの答えで選んだ option（1 始まり）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskChoice {
+    /// 1 つだけ選ぶリクエストで選んだ option。
+    One(usize),
+    /// `multiple` のリクエストでチェックした option。option の順で、空にはならない。
+    Many(Vec<usize>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -244,10 +255,10 @@ pub enum ChatEvent {
     Interrupt,
     /// リンクのクリック（`on_link`）。`item` は項目の番号で、見出しなら `None`。
     Link { item: Option<ItemId>, label: String },
-    /// 許可のリクエストへの答え（`view:ask` の callback）。`option` は 1 始まり。
+    /// 許可のリクエストへの答え（`view:ask` の callback）。
     Answer {
         ask: AskId,
-        option: usize,
+        choice: AskChoice,
         message: Option<String>,
     },
     /// ドロップダウンで今と違う option を選んだ（`on_select`）。`dropdown` はドロップダウンの id。

@@ -435,7 +435,14 @@ pub(super) fn parse_working(value: &Value) -> Result<Option<Working>, String> {
 pub(super) fn parse_ask(value: &Value) -> Result<Ask, String> {
     let path = "request";
     let fields = Fields::of(value, path)?;
-    fields.only(&["title", "tool", "input", "description", "options"])?;
+    fields.only(&[
+        "title",
+        "tool",
+        "input",
+        "description",
+        "multiple",
+        "options",
+    ])?;
     let title = fields.string("title")?;
     let options_path = format!("{path}.options");
     let options = list(&fields.required("options")?, &options_path, "tables")?;
@@ -463,6 +470,7 @@ pub(super) fn parse_ask(value: &Value) -> Result<Ask, String> {
         tool: fields.optional_string("tool")?,
         input: fields.optional_string("input")?,
         description: fields.optional_string("description")?,
+        multiple: fields.optional_bool("multiple")?.unwrap_or(false),
         options,
     })
 }
@@ -805,6 +813,7 @@ mod tests {
                 tool: Some("Bash".into()),
                 input: Some("cargo test".into()),
                 description: Some("Runs the tests".into()),
+                multiple: false,
                 options: vec![
                     AskOption {
                         label: "Allow".into(),
@@ -859,6 +868,27 @@ mod tests {
                 parse_ask,
             ),
             "request: unknown key 'x'",
+        );
+    }
+
+    #[test]
+    fn multiple_asks() {
+        let multiple = |source: &str| with(source, parse_ask).map(|ask| ask.multiple);
+        assert_eq!(
+            multiple(r#"{ title = "t", multiple = true, options = { { label = "a" } } }"#),
+            Ok(true)
+        );
+        assert_eq!(
+            multiple(r#"{ title = "t", multiple = false, options = { { label = "a" } } }"#),
+            Ok(false)
+        );
+        assert_eq!(
+            multiple(r#"{ title = "t", options = { { label = "a" } } }"#),
+            Ok(false)
+        );
+        assert_err(
+            multiple(r#"{ title = "t", multiple = 1, options = { { label = "a" } } }"#),
+            "request.multiple: expected boolean, got number",
         );
     }
 

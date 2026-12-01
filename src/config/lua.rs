@@ -2672,8 +2672,8 @@ mod tests {
     mod chat {
         use super::*;
         use crate::chat::{
-            Ask, AskOption, Attachment, ChatChange, ChatEvent, ChatItem, CompletionItem, Dropdown,
-            DropdownOption, Header, ToolCall, ToolStatus, Trigger, Working,
+            Ask, AskChoice, AskOption, Attachment, ChatChange, ChatEvent, ChatItem, CompletionItem,
+            Dropdown, DropdownOption, Header, ToolCall, ToolStatus, Trigger, Working,
         };
         use crate::config::view::{ViewId, dispatch_chat_event};
 
@@ -3053,6 +3053,7 @@ mod tests {
                             tool: None,
                             input: None,
                             description: None,
+                            multiple: false,
                             options: vec![AskOption {
                                 label: "Allow".into(),
                                 message: false,
@@ -3066,6 +3067,7 @@ mod tests {
                             tool: None,
                             input: None,
                             description: None,
+                            multiple: false,
                             options: vec![AskOption {
                                 label: "Deny".into(),
                                 message: true,
@@ -3266,7 +3268,7 @@ mod tests {
             ));
             let answer = |ask, option, message: Option<&str>| ChatEvent::Answer {
                 ask,
-                option,
+                choice: AskChoice::One(option),
                 message: message.map(Into::into),
             };
             dispatch(&runtime, 0, answer(0, 2, None));
@@ -3278,6 +3280,39 @@ mod tests {
             run(&runtime, "view:cancel_ask(third)");
             dispatch(&runtime, 0, answer(2, 1, None));
             assert_eq!(text(&runtime, "log"), "first:2:nil;second:1:why;");
+        }
+
+        #[test]
+        fn multiple_answers_pass_a_list_of_options() {
+            let (runtime, _) = view_requests(&format!(
+                r#"{OPEN}
+                log = ""
+                local function ask(name)
+                  return view:ask({{ title = name, multiple = true,
+                                     options = {{ {{ label = "a" }}, {{ label = "b" }}, {{ label = "c" }} }} }},
+                    function(options, message)
+                      local picked = {{}}
+                      for _, option in ipairs(options) do
+                        table.insert(picked, math.type(option) .. option)
+                      end
+                      log = log .. name .. ":" .. type(options) .. #options .. ":"
+                        .. table.concat(picked, ",") .. ":" .. tostring(message) .. ";"
+                    end)
+                end
+                ask("first")
+                ask("second")"#
+            ));
+            let answer = |ask, options: &[usize], message: Option<&str>| ChatEvent::Answer {
+                ask,
+                choice: AskChoice::Many(options.to_vec()),
+                message: message.map(Into::into),
+            };
+            dispatch(&runtime, 0, answer(0, &[1, 3], None));
+            dispatch(&runtime, 0, answer(1, &[2], Some("why")));
+            assert_eq!(
+                text(&runtime, "log"),
+                "first:table2:integer1,integer3:nil;second:table1:integer2:why;"
+            );
         }
 
         #[test]
@@ -3307,7 +3342,7 @@ mod tests {
                 0,
                 ChatEvent::Answer {
                     ask: 0,
-                    option: 1,
+                    choice: AskChoice::One(1),
                     message: None,
                 },
             );

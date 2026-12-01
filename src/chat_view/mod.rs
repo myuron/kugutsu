@@ -12,7 +12,7 @@ use gpui::{
 
 use crate::chat::transcript::{ListSplice, Transcript};
 use crate::chat::{
-    Ask, AskId, Attachment, ChatChange, ChatEvent, Dropdown, Header, ItemId, Trigger,
+    Ask, AskChoice, AskId, Attachment, ChatChange, ChatEvent, Dropdown, Header, ItemId, Trigger,
 };
 use crate::composer_view::{CompletionRow, ComposerEvent, ComposerView};
 use crate::config::Config;
@@ -361,15 +361,15 @@ impl ChatView {
             self.sync_composer(cx);
             cx.notify();
         } else {
-            self.answer(option, None, cx);
+            self.answer(AskChoice::One(option), None, cx);
         }
     }
 
-    fn answer(&mut self, option: usize, message: Option<String>, cx: &mut Context<Self>) {
+    fn answer(&mut self, choice: AskChoice, message: Option<String>, cx: &mut Context<Self>) {
         if let Some(ask) = self.transcript.answer() {
             cx.emit(ChatEvent::Answer {
                 ask,
-                option,
+                choice,
                 message,
             });
         }
@@ -404,7 +404,7 @@ impl ChatView {
         let text = self.composer.update(cx, |composer, cx| composer.take(cx));
         match self.message_option {
             // リクエストへのメッセージにはチップを付けない（本文と一緒に送るまで残す）
-            Some(option) => self.answer(option, (!blank).then_some(text), cx),
+            Some(option) => self.answer(AskChoice::One(option), (!blank).then_some(text), cx),
             None => {
                 cx.emit(ChatEvent::Submit {
                     text,
@@ -970,8 +970,8 @@ mod tests {
 
     use super::*;
     use crate::chat::{
-        Ask, AskOption, Attachment, ChatItem, DiffItem, Header, ItemId, TodoItem, TodoStatus,
-        ToolCall, ToolStatus, UserMessage, Working,
+        Ask, AskChoice, AskOption, Attachment, ChatItem, DiffItem, Header, ItemId, TodoItem,
+        TodoStatus, ToolCall, ToolStatus, UserMessage, Working,
     };
     use crate::test_support::{is_rendered, selector};
     use gpui::EntityInputHandler;
@@ -1042,6 +1042,7 @@ mod tests {
             tool: Some("Bash".into()),
             input: Some("cargo test".into()),
             description: Some("Runs the tests".into()),
+            multiple: false,
             options: options
                 .iter()
                 .map(|&(label, message)| AskOption {
@@ -1098,7 +1099,7 @@ mod tests {
     fn answer(ask: u64, option: usize, message: Option<&str>) -> ChatEvent {
         ChatEvent::Answer {
             ask,
-            option,
+            choice: AskChoice::One(option),
             message: message.map(Into::into),
         }
     }

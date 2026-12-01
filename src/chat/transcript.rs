@@ -232,6 +232,7 @@ mod tests {
             tool: None,
             input: None,
             description: None,
+            multiple: false,
             options: vec![AskOption {
                 label: "Allow".into(),
                 message: false,

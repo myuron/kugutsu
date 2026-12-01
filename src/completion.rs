@@ -376,6 +376,24 @@ mod tests {
     }
 
     #[test]
+    fn same_query_ignores_only_the_end_of_the_token() {
+        let token = |range: Range<usize>, query: &str| Token {
+            trigger: Trigger::File,
+            range,
+            query: query.into(),
+        };
+        assert!(token(0..3, "a").same_query(&token(0..5, "a")));
+        // `"@a @a"` で別の語へ移ったときは別のメニュー
+        assert!(!token(0..2, "a").same_query(&token(3..5, "a")));
+        assert!(!token(0..3, "a").same_query(&token(0..3, "ab")));
+        let command = Token {
+            trigger: Trigger::Command,
+            ..token(0..3, "a")
+        };
+        assert!(!command.same_query(&token(0..3, "a")));
+    }
+
+    #[test]
     fn a_menu_needs_a_match() {
         let token = Token {
             trigger: Trigger::File,

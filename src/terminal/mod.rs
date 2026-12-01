@@ -271,7 +271,7 @@ impl Terminal {
     ///
     /// PTY の master は弱参照でしか持たない（`Terminal` を落とした後は `None` を返す）。master の
     /// 複製が残ると、最後の master が閉じたときのカーネルの hangup が起きず、PTY も残り続けるため。
-    pub fn cwd_reader(&self) -> impl Fn() -> Option<PathBuf> + 'static {
+    pub fn cwd_reader(&self) -> impl Fn() -> Option<PathBuf> + use<> {
         let master = Arc::downgrade(&self.master);
         move || process::foreground_cwd(&*master.upgrade()?)
     }

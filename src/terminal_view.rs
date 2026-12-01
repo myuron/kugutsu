@@ -169,6 +169,12 @@ impl TerminalView {
         self.terminal.screen_lines().concat()
     }
 
+    /// フォアグラウンドのプロセスの作業ディレクトリを、呼ぶたびに読み直す関数
+    /// （[`Terminal::cwd_reader`]）。
+    pub fn cwd_reader(&self) -> impl Fn() -> Option<std::path::PathBuf> + use<> {
+        self.terminal.cwd_reader()
+    }
+
     /// フォアグラウンドで動いている Agent とその状態。
     pub fn agent(&self) -> Option<AgentTracker> {
         self.agent

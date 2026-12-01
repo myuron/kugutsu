@@ -162,7 +162,7 @@ mod tests {
         runtime
             .with_active_pane(Some(reader), || {
                 runtime.call(|lua| {
-                    let value: mlua::String = lua.load("return kugutsu.pane.cwd()").eval()?;
+                    let value: mlua::LuaString = lua.load("return kugutsu.pane.cwd()").eval()?;
                     bytes = value.as_bytes().to_vec();
                     Ok(())
                 })

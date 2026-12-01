@@ -22,7 +22,7 @@ use crate::agents::{self, AgentState, AgentTracker};
 use crate::chat::ChatEvent;
 use crate::chat_view::ChatView;
 use crate::config::{
-    Config, Loaded, ReportedAgent, Runtime, ViewId, ViewKind, ViewRequest, ViewSpec,
+    Config, CwdReader, Loaded, ReportedAgent, Runtime, ViewId, ViewKind, ViewRequest, ViewSpec,
     dispatch_chat_event, dispatch_process, dispatch_view_close, fire_timer, run_command,
 };
 use crate::icons::{Icon, state_icon};
@@ -349,11 +349,28 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(Err(err)) = self.lua.as_ref().map(|runtime| runtime.call(f)) {
+        let result = self.with_active_pane(cx, || self.lua.as_ref().map(|runtime| runtime.call(f)));
+        if let Some(Err(err)) = result {
             self.push_lua_error(err);
         }
         self.start_lua_tasks(window, cx);
         cx.notify();
+    }
+
+    /// `kugutsu.pane` がアクティブなペインを読めるようにして `f`（Lua の呼び出し）を呼ぶ。
+    /// Lua を呼ぶ入口（`run_lua` と `perform`）はすべてこれで包む。
+    fn with_active_pane<R>(&self, cx: &App, f: impl FnOnce() -> R) -> R {
+        match &self.lua {
+            Some(runtime) => runtime.with_active_pane(self.active_cwd_reader(cx), f),
+            None => f(),
+        }
+    }
+
+    /// アクティブなペインの作業ディレクトリを読む関数。ターミナルでなければ `None`。
+    /// `TerminalView` を `update` している最中に呼ぶと panic する（`read` するため）。
+    fn active_cwd_reader(&self, cx: &App) -> Option<CwdReader> {
+        let view = self.active_tab().and_then(Tab::active_terminal)?;
+        Some(Rc::new(view.read(cx).cwd_reader()))
     }
 
     /// Lua で起きたエラーをステータスラインに出す。失敗し続ける `kugutsu.timer.every` などで
@@ -839,7 +856,9 @@ impl WorkspaceView {
         };
         // 関数が Lua から書き換えた状態を描き直す
         cx.notify();
-        match callback.call() {
+        // 割り当てた関数は `self.lua` と同じ Lua state で動く（`apply_config` でキーマップと
+        // runtime を一緒に入れ替える）ので、`self.lua` に置いた読み出しが関数から見える
+        match self.with_active_pane(cx, || callback.call()) {
             // `kugutsu.action.*` を先に行い、その後で頼まれたビューを開く。
             // `kugutsu.action.new_workspace()` の後の `kugutsu.view.open` は新しい workspace に開く
             Ok(commands) => {
@@ -2365,6 +2384,13 @@ mod tests {
         }
     }
 
+    /// テスト用の空のディレクトリ（実パス）。
+    fn fresh_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("kugutsu-view-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(dir).unwrap()
+    }
+
     /// 最初のペインで `first` を動かし、以降のペインは `sleep` を動かすワークスペースを開く。
     fn open_workspace_with(
         cx: &mut TestAppContext,
@@ -2387,17 +2413,20 @@ mod tests {
         config: Loaded,
         load_config: ConfigLoader,
     ) -> (Entity<WorkspaceView>, &mut VisualTestContext) {
+        open_workspace_with_panes(cx, first, sleep_options(), config, load_config)
+    }
+
+    /// 最初のペインで `first` を、以降のペインで `later` を動かすワークスペースを開く。
+    fn open_workspace_with_panes(
+        cx: &mut TestAppContext,
+        first: SpawnOptions,
+        later: SpawnOptions,
+        config: Loaded,
+        load_config: ConfigLoader,
+    ) -> (Entity<WorkspaceView>, &mut VisualTestContext) {
         let (terminal, events) = Terminal::spawn(first, INITIAL_SIZE).unwrap();
         cx.add_window_view(|window, cx| {
-            WorkspaceView::new(
-                terminal,
-                events,
-                sleep_options(),
-                config,
-                load_config,
-                window,
-                cx,
-            )
+            WorkspaceView::new(terminal, events, later, config, load_config, window, cx)
         })
     }
 
@@ -4647,14 +4676,6 @@ mod tests {
             workspace.read_with(cx, |w, _| w.applied_window_title.borrow().clone())
         }
 
-        /// テスト用の空のディレクトリ（実パス）。
-        fn fresh_dir(name: &str) -> std::path::PathBuf {
-            let dir =
-                std::env::temp_dir().join(format!("kugutsu-view-{}-{name}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::canonicalize(dir).unwrap()
-        }
-
         fn active_screen_text(w: &WorkspaceView, cx: &App) -> String {
             let view = w.active_tab().and_then(Tab::active_terminal);
             view.map(|view| view.read(cx).screen_text())
@@ -5665,6 +5686,226 @@ mod tests {
                     [agent("Codex", AgentState::Working, "2: X · pane 1")]
                 );
             }
+        }
+    }
+
+    /// `kugutsu.pane.cwd()`: Lua を呼んでいる間のアクティブなペインの作業ディレクトリ。
+    mod pane_cwd {
+        use super::*;
+
+        /// `<prefix>w` で `cwd = kugutsu.pane.cwd()` を入れる割り当て。
+        const STORE_CWD_ON_W: &str =
+            r#"kugutsu.keymap.set("<prefix>w", function() cwd = kugutsu.pane.cwd() end)"#;
+
+        struct Setup<'a> {
+            workspace: Entity<WorkspaceView>,
+            cx: &'a mut VisualTestContext,
+            /// 最初のペインの作業ディレクトリ。
+            first: String,
+            /// 以降に開くペインの作業ディレクトリ。
+            later: String,
+        }
+
+        /// 最初のペインを `<name>-first`、以降のペインを `<name>-later` のディレクトリで動かし、
+        /// `init_lua` を読み込んだ（reload できる）ワークスペースを開く。最初のペインの
+        /// ディレクトリが読めるようになるまで待ってから返す。
+        fn open<'a>(cx: &'a mut TestAppContext, name: &str, init_lua: &str) -> Setup<'a> {
+            let first = fresh_dir(&format!("{name}-first"));
+            let later = fresh_dir(&format!("{name}-later"));
+            let in_dir = |dir: &std::path::Path| SpawnOptions {
+                cwd: Some(dir.to_path_buf()),
+                ..sleep_options()
+            };
+            let source = init_lua.to_string();
+            let load: ConfigLoader =
+                Rc::new(move || crate::config::evaluate(&source, crate::config::FILE_NAME));
+            let (workspace, cx) =
+                open_workspace_with_panes(cx, in_dir(&first), in_dir(&later), load(), load);
+            let reader = active_terminal_view(&workspace, cx).read_with(cx, |v, _| v.cwd_reader());
+            wait_until(cx, |_| reader().as_deref() == Some(first.as_path()));
+            Setup {
+                workspace,
+                cx,
+                first: first.display().to_string(),
+                later: later.display().to_string(),
+            }
+        }
+
+        impl Setup<'_> {
+            fn value(&mut self, expr: &str) -> String {
+                lua_value(&self.workspace, self.cx, expr)
+            }
+
+            /// `keys` を押した後の Lua のグローバル `cwd`。
+            fn press(&mut self, keys: &str) -> String {
+                self.cx.simulate_keystrokes(keys);
+                self.cx.run_until_parked();
+                self.value("cwd")
+            }
+
+            /// 新しいペインはすぐに読めるはずだが、念のため `<prefix>w` を押し直しながら待つ。
+            fn wait_for_cwd(&mut self, expected: &str) {
+                let workspace = self.workspace.clone();
+                wait_until(self.cx, |cx| {
+                    cx.simulate_keystrokes("ctrl-b w");
+                    lua_value(&workspace, cx, "cwd") == expected
+                });
+            }
+
+            fn error(&mut self) -> Option<String> {
+                self.workspace
+                    .read_with(self.cx, |workspace, _| workspace.config_error_message())
+            }
+        }
+
+        #[gpui::test]
+        fn returns_the_active_terminal_directory(cx: &mut TestAppContext) {
+            let mut s = open(
+                cx,
+                "pane-active",
+                &format!(
+                    r#"{STORE_CWD_ON_W}
+                    kugutsu.keymap.set("<prefix>e", function() kugutsu.pane.cwd(); error("boom") end)"#
+                ),
+            );
+            let first = s.first.clone();
+            assert_eq!(s.press("ctrl-b w"), first);
+            // 呼び終えた後は読み出しが残っていない
+            assert_eq!(s.value("kugutsu.pane.cwd()"), "nil");
+            // 関数がエラーで止まっても残らない
+            s.press("ctrl-b e");
+            assert!(s.error().is_some_and(|err| err.contains("boom")));
+            assert_eq!(s.value("kugutsu.pane.cwd()"), "nil");
+        }
+
+        #[gpui::test]
+        fn follows_the_active_tab_pane_and_workspace(cx: &mut TestAppContext) {
+            let mut s = open(cx, "pane-follow", STORE_CWD_ON_W);
+            let (first, later) = (s.first.clone(), s.later.clone());
+            // タブ
+            s.cx.simulate_keystrokes("ctrl-b c");
+            s.wait_for_cwd(&later);
+            assert_eq!(s.press("ctrl-b p ctrl-b w"), first);
+            // タブの中の分割
+            s.cx.simulate_keystrokes("ctrl-b v");
+            s.wait_for_cwd(&later);
+            assert_eq!(s.press("ctrl-b h ctrl-b w"), first);
+            // workspace
+            s.cx.simulate_keystrokes("ctrl-b shift-c");
+            s.wait_for_cwd(&later);
+            assert_eq!(s.press("ctrl-b shift-p ctrl-b w"), first);
+        }
+
+        #[gpui::test]
+        fn is_nil_in_a_chat_view(cx: &mut TestAppContext) {
+            let mut s = open(
+                cx,
+                "pane-chat",
+                &format!(
+                    r#"{STORE_CWD_ON_W}
+                    kugutsu.keymap.set("<prefix>o", function() kugutsu.view.open({{ kind = "chat" }}) end)"#
+                ),
+            );
+            let first = s.first.clone();
+            assert_eq!(s.press("ctrl-b w"), first);
+            assert_eq!(s.press("ctrl-b o ctrl-b w"), "nil");
+            assert_eq!(s.error(), None);
+        }
+
+        /// README に書いた振る舞いの確認（`kugutsu.action.*` は関数の後で行う）。
+        #[gpui::test]
+        fn is_read_before_the_mapping_actions_run(cx: &mut TestAppContext) {
+            let mut s = open(
+                cx,
+                "pane-actions",
+                r#"kugutsu.keymap.set("<prefix>w", function()
+                    kugutsu.action.new_tab()
+                    cwd = kugutsu.pane.cwd()
+                end)"#,
+            );
+            let first = s.first.clone();
+            assert_eq!(s.press("ctrl-b w"), first);
+            assert_eq!(active_tab_count(&s.workspace, s.cx), 2);
+        }
+
+        #[gpui::test]
+        fn works_in_timer_system_and_process_callbacks(cx: &mut TestAppContext) {
+            let s = open(
+                cx,
+                "pane-callbacks",
+                r#"kugutsu.timer.after(10, function() timer_cwd = kugutsu.pane.cwd() end)
+                kugutsu.system({ "true" }, function() system_cwd = kugutsu.pane.cwd() end)
+                kugutsu.process.spawn({ "sh", "-c", "echo hi" }, {
+                    on_stdout = function() process_cwd = kugutsu.pane.cwd() end,
+                })"#,
+            );
+            s.cx.executor().advance_clock(Duration::from_millis(10));
+            let (workspace, first) = (s.workspace.clone(), s.first.clone());
+            wait_until(s.cx, |cx| {
+                ["timer_cwd", "system_cwd", "process_cwd"]
+                    .iter()
+                    .all(|name| lua_value(&workspace, cx, name) == first)
+            });
+        }
+
+        #[gpui::test]
+        fn on_close_reads_the_pane_active_after_closing(cx: &mut TestAppContext) {
+            let s = open(
+                cx,
+                "pane-on-close",
+                r#"kugutsu.keymap.set("<prefix>o", function()
+                    kugutsu.view.open({
+                        kind = "chat",
+                        on_close = function() closed_cwd = kugutsu.pane.cwd() end,
+                    })
+                end)"#,
+            );
+            s.cx.simulate_keystrokes("ctrl-b o ctrl-b x");
+            let (workspace, first) = (s.workspace.clone(), s.first.clone());
+            wait_until(s.cx, |cx| lua_value(&workspace, cx, "closed_cwd") == first);
+        }
+
+        /// イベントを出したチャットではなく、アクティブなペインのディレクトリを返す。
+        #[gpui::test]
+        fn chat_events_read_the_active_pane(cx: &mut TestAppContext) {
+            let mut s = open(
+                cx,
+                "pane-chat-event",
+                r#"kugutsu.keymap.set("<prefix>o", function()
+                    kugutsu.view.open({
+                        kind = "chat",
+                        on_submit = function() submit_cwd = kugutsu.pane.cwd() end,
+                    })
+                end)"#,
+            );
+            s.cx.simulate_keystrokes("ctrl-b o");
+            s.cx.run_until_parked();
+            let chat = s.workspace.read_with(s.cx, |w, _| {
+                w.active_tab()
+                    .and_then(Tab::active_pane)
+                    .and_then(Pane::chat)
+                    .cloned()
+                    .expect("chat view")
+            });
+            // チャットのタブから最初のタブに戻ってから、チャットのイベントを送る
+            s.cx.simulate_keystrokes("ctrl-b p");
+            let event = ChatEvent::Submit {
+                text: "hi".into(),
+                attachments: Vec::new(),
+            };
+            s.workspace.update_in(s.cx, |w, window, cx| {
+                w.on_chat_event(&chat, &event, window, cx)
+            });
+            let first = s.first.clone();
+            assert_eq!(s.value("submit_cwd"), first);
+        }
+
+        #[gpui::test]
+        fn works_after_reload(cx: &mut TestAppContext) {
+            let mut s = open(cx, "pane-reload", STORE_CWD_ON_W);
+            s.cx.simulate_keystrokes("ctrl-b r");
+            let first = s.first.clone();
+            assert_eq!(s.press("ctrl-b w"), first);
         }
     }
 }

@@ -179,6 +179,13 @@ local view = {
             attach = function(_, attachment)
                 check(view_functions.attach(id, attachment))
             end,
+            set_dropdowns = function(self, dropdowns)
+                -- `view.set_dropdowns(dropdowns)` だと dropdowns が nil になり、黙って消えてしまう
+                if self ~= handle then
+                    check("kugutsu.view: set_dropdowns: call it as view:set_dropdowns(dropdowns)")
+                end
+                check(view_functions.set_dropdowns(id, dropdowns))
+            end,
         }
         return handle
     end,
@@ -2649,8 +2656,8 @@ mod tests {
     mod chat {
         use super::*;
         use crate::chat::{
-            Ask, AskOption, Attachment, ChatChange, ChatEvent, ChatItem, CompletionItem, Header,
-            ToolCall, ToolStatus, Trigger, Working,
+            Ask, AskOption, Attachment, ChatChange, ChatEvent, ChatItem, CompletionItem, Dropdown,
+            DropdownOption, Header, ToolCall, ToolStatus, Trigger, Working,
         };
         use crate::config::view::{ViewId, dispatch_chat_event};
 
@@ -2905,6 +2912,37 @@ mod tests {
         }
 
         #[test]
+        fn set_dropdowns_replaces_the_dropdowns() {
+            let (_, changes) = chat_changes(&format!(
+                r#"{OPEN}
+                view:set_dropdowns({{ {{ id = "mode", options = {{ "default", "plan" }}, selected = "plan" }} }})
+                view:set_dropdowns({{}})
+                view:set_dropdowns(nil)"#
+            ));
+            assert_eq!(
+                changes,
+                [
+                    ChatChange::Dropdowns(vec![Dropdown {
+                        id: "mode".into(),
+                        options: vec![
+                            DropdownOption {
+                                value: "default".into(),
+                                label: "default".into(),
+                            },
+                            DropdownOption {
+                                value: "plan".into(),
+                                label: "plan".into(),
+                            },
+                        ],
+                        selected: 1,
+                    }]),
+                    ChatChange::Dropdowns(vec![]),
+                    ChatChange::Dropdowns(vec![]),
+                ]
+            );
+        }
+
+        #[test]
         fn invalid_arguments_are_errors() {
             let prefix = "init.lua:2: kugutsu.view";
             let cases = [
@@ -2935,6 +2973,15 @@ mod tests {
                 (
                     r#"view:attach({ label = "" })"#,
                     format!("{prefix}: attach: attachment.label: must not be empty"),
+                ),
+                (
+                    r#"view:set_dropdowns({ { id = "mode", options = {} } })"#,
+                    format!("{prefix}: set_dropdowns: dropdowns[1].options: must not be empty"),
+                ),
+                // `view.set_dropdowns` だと dropdowns が nil になり、黙って消えてしまう
+                (
+                    r#"view.set_dropdowns({ { id = "mode", options = { "plan" } } })"#,
+                    format!("{prefix}: set_dropdowns: call it as view:set_dropdowns(dropdowns)"),
                 ),
                 (
                     r#"view:append({ type = "x" })"#,
@@ -3027,7 +3074,8 @@ mod tests {
                 assert(view:ask({ title = "t", options = { { label = "a" } } }, function() end) == nil)
                 view:cancel_ask(0)
                 view:set_completions("/", { "compact" })
-                view:attach("main.rs")"#,
+                view:attach("main.rs")
+                view:set_dropdowns({ { id = "mode", options = { "plan" } } })"#,
             );
             assert!(runtime.take_view_requests().is_empty());
         }
@@ -3052,11 +3100,17 @@ mod tests {
                 chat_error(source),
                 "init.lua:2: kugutsu.view: attach: not a chat view"
             );
+            let source = r#"view = kugutsu.view.open({ kind = "terminal" })
+            view:set_dropdowns({})"#;
+            assert_eq!(
+                chat_error(source),
+                "init.lua:2: kugutsu.view: set_dropdowns: not a chat view"
+            );
         }
 
         #[test]
         fn chat_callbacks_are_only_for_chat_views() {
-            for name in ["on_submit", "on_interrupt", "on_link"] {
+            for name in ["on_submit", "on_interrupt", "on_link", "on_select"] {
                 let source = format!(
                     r#"kugutsu.view.open({{ kind = "terminal", {name} = function() end }})"#
                 );
@@ -3085,9 +3139,14 @@ mod tests {
                   on_submit = function(text) log = log .. "submit:" .. text .. ";" end,
                   on_interrupt = function() log = log .. "interrupt;" end,
                   on_link = function(item, label) log = log .. "link:" .. tostring(item) .. ":" .. label .. ";" end,
+                  on_select = function(id, value) log = log .. "select:" .. id .. "=" .. value .. ";" end,
                 })
                 kugutsu.view.open({ kind = "chat" })"#,
             );
+            let select = || ChatEvent::Select {
+                dropdown: "mode".into(),
+                value: "plan".into(),
+            };
             dispatch(
                 &runtime,
                 0,
@@ -3115,12 +3174,14 @@ mod tests {
             };
             dispatch(&runtime, 0, link(Some(3)));
             dispatch(&runtime, 0, link(None));
+            dispatch(&runtime, 0, select());
             // コールバックの無いビュー・知らないビューは何もしない
             dispatch(&runtime, 1, ChatEvent::Interrupt);
+            dispatch(&runtime, 1, select());
             dispatch(&runtime, 9, ChatEvent::Interrupt);
             assert_eq!(
                 text(&runtime, "log"),
-                "submit:hi;submit:yo;interrupt;link:3:Open;link:nil:Open;"
+                "submit:hi;submit:yo;interrupt;link:3:Open;link:nil:Open;select:mode=plan;"
             );
         }
 

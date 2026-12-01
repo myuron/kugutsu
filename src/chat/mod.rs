@@ -186,6 +186,27 @@ pub enum ChatChange {
     },
     /// 入力欄にチップを足す（`view:attach`）。同じ value のチップがあれば何もしない。
     Attach(Attachment),
+    /// コントロールの行のドロップダウンを置き換える（`view:set_dropdowns`）。空なら消す。
+    Dropdowns(Vec<Dropdown>),
+}
+
+/// コントロールの行のドロップダウン（permission mode や model など。意味はプラグインが決める）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dropdown {
+    /// `on_select` で見分ける名前。ドロップダウンどうしで重複しない。
+    pub id: String,
+    /// 1 個以上。value は重複しない。
+    pub options: Vec<DropdownOption>,
+    /// 選ばれている option の位置。
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropdownOption {
+    /// `on_select` に渡す値。空でなく、改行を含まない。
+    pub value: String,
+    /// ボタンとメニューに出す名前。空でなく、改行を含まない。
+    pub label: String,
 }
 
 /// 入力欄のチップ（`view:attach` や `@` の補完で足す）。送ると `on_submit` に渡る。
@@ -218,4 +239,6 @@ pub enum ChatEvent {
         option: usize,
         message: Option<String>,
     },
+    /// ドロップダウンで今と違う option を選んだ（`on_select`）。`dropdown` はドロップダウンの id。
+    Select { dropdown: String, value: String },
 }

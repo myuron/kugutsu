@@ -125,8 +125,10 @@ impl Transcript {
                 self.asks.retain(|(id, _)| *id != ask_id);
                 None
             }
-            // 入力欄の候補とチップ。ChatView が先に取るので、ここには来ない
-            ChatChange::Completions { .. } | ChatChange::Attach(_) => None,
+            // 入力欄の候補・チップ・ドロップダウン。ChatView が先に取るので、ここには来ない
+            ChatChange::Completions { .. } | ChatChange::Attach(_) | ChatChange::Dropdowns(_) => {
+                None
+            }
         }
     }
 

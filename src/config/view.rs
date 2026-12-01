@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use mlua::{Function, Lua, Table, Value};
 
 use super::chat::{
-    parse_ask, parse_attachment, parse_completion_items, parse_header, parse_item, parse_trigger,
-    parse_working,
+    parse_ask, parse_attachment, parse_completion_items, parse_dropdowns, parse_header, parse_item,
+    parse_trigger, parse_working,
 };
 use super::fields::value_text;
 use super::lua_type_name;
@@ -121,11 +121,11 @@ struct Callbacks {
 
 /// チャットビューでだけ指定できるコールバック。[`ChatCallbacks::NAMES`] の順に持つ。
 #[derive(Default)]
-struct ChatCallbacks([Option<Function>; 3]);
+struct ChatCallbacks([Option<Function>; 4]);
 
 impl ChatCallbacks {
     /// コールバックの名前（`kugutsu.view.open` のキー）。
-    const NAMES: [&'static str; 3] = ["on_submit", "on_interrupt", "on_link"];
+    const NAMES: [&'static str; 4] = ["on_submit", "on_interrupt", "on_link", "on_select"];
 
     /// 名前 `name` のコールバックを入れる場所。チャットのコールバックでなければ `None`。
     fn slot(&mut self, name: &str) -> Option<&mut Option<Function>> {
@@ -151,6 +151,7 @@ impl ChatCallbacks {
             ChatEvent::Interrupt => "on_interrupt",
             ChatEvent::Link { .. } => "on_link",
             ChatEvent::Answer { .. } => return None,
+            ChatEvent::Select { .. } => "on_select",
         };
         // 位置ではなく名前で引くので、NAMES の並びを変えても取り違えない
         let index = Self::NAMES
@@ -375,6 +376,18 @@ fn chat_functions(lua: &Lua, functions: &Table) -> mlua::Result<()> {
             Ok(())
         })))
     })?;
+    let set_dropdowns = lua.create_function(|lua, (id, dropdowns): (ViewId, Value)| {
+        Ok(error_of(with_chat(
+            lua,
+            id,
+            "set_dropdowns",
+            |_, requests| {
+                let change = ChatChange::Dropdowns(parse_dropdowns(&dropdowns)?);
+                requests.push(ViewRequest::Chat { id, change });
+                Ok(())
+            },
+        )))
+    })?;
     functions.set("append", append)?;
     functions.set("update", update)?;
     functions.set("clear", clear)?;
@@ -384,6 +397,7 @@ fn chat_functions(lua: &Lua, functions: &Table) -> mlua::Result<()> {
     functions.set("cancel_ask", cancel_ask)?;
     functions.set("set_completions", set_completions)?;
     functions.set("attach", attach)?;
+    functions.set("set_dropdowns", set_dropdowns)?;
     Ok(())
 }
 
@@ -727,5 +741,6 @@ pub fn dispatch_chat_event(lua: &Lua, id: ViewId, event: ChatEvent) -> mlua::Res
         ChatEvent::Answer {
             option, message, ..
         } => callback.call((option, message)),
+        ChatEvent::Select { dropdown, value } => callback.call((dropdown, value)),
     }
 }

@@ -7,8 +7,8 @@ use mlua::Value;
 use super::fields::{Fields, list, value_text};
 use super::lua_type_name;
 use crate::chat::{
-    Ask, AskOption, Attachment, ChatItem, CompletionItem, DiffItem, Header, TodoItem, TodoStatus,
-    ToolCall, ToolStatus, Trigger, UserMessage, Working,
+    Ask, AskOption, Attachment, ChatItem, CompletionItem, DiffItem, Dropdown, DropdownOption,
+    Header, TodoItem, TodoStatus, ToolCall, ToolStatus, Trigger, UserMessage, Working,
 };
 
 /// 項目の種類（`type`）。
@@ -87,6 +87,94 @@ pub(super) fn parse_attachment(value: &Value) -> Result<Attachment, String> {
                 .optional_string("value")?
                 .unwrap_or_else(|| label.clone());
             Ok(Attachment { label, value })
+        }
+        other => Err(format!(
+            "{path}: expected a string or a table, got {}",
+            lua_type_name(other)
+        )),
+    }
+}
+
+/// `view:set_dropdowns(dropdowns)` のドロップダウン。`nil` は空。
+pub(super) fn parse_dropdowns(value: &Value) -> Result<Vec<Dropdown>, String> {
+    if value.is_nil() {
+        return Ok(Vec::new());
+    }
+    let mut dropdowns: Vec<Dropdown> = Vec::new();
+    for (index, entry) in list(value, "dropdowns", "tables")?.iter().enumerate() {
+        let path = format!("dropdowns[{}]", index + 1);
+        let dropdown = parse_dropdown(entry, &path)?;
+        if dropdowns.iter().any(|existing| existing.id == dropdown.id) {
+            return Err(format!("{path}.id: '{}' is already used", dropdown.id));
+        }
+        dropdowns.push(dropdown);
+    }
+    Ok(dropdowns)
+}
+
+/// ドロップダウン 1 つ（`{ id, options, selected }`）。
+fn parse_dropdown(value: &Value, path: &str) -> Result<Dropdown, String> {
+    let fields = Fields::of(value, path)?;
+    fields.only(&["id", "options", "selected"])?;
+    let id = one_line_label(fields.string("id")?, &format!("{path}.id"))?;
+    let options_path = format!("{path}.options");
+    let entries = list(
+        &fields.required("options")?,
+        &options_path,
+        "strings or tables",
+    )?;
+    if entries.is_empty() {
+        return Err(format!("{options_path}: must not be empty"));
+    }
+    let mut options: Vec<DropdownOption> = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let path = format!("{options_path}[{}]", index + 1);
+        let (option, value_path) = parse_dropdown_option(entry, &path)?;
+        if options
+            .iter()
+            .any(|existing| existing.value == option.value)
+        {
+            return Err(format!("{value_path}: '{}' is already used", option.value));
+        }
+        options.push(option);
+    }
+    let selected = match fields.optional_string("selected")? {
+        None => 0,
+        Some(selected) => options
+            .iter()
+            .position(|option| option.value == selected)
+            .ok_or_else(|| format!("{path}.selected: '{selected}' is not one of the options"))?,
+    };
+    Ok(Dropdown {
+        id,
+        options,
+        selected,
+    })
+}
+
+/// ドロップダウンの option。文字列なら value と label の両方になる。value の位置（重複のエラーに使う）も返す。
+fn parse_dropdown_option(value: &Value, path: &str) -> Result<(DropdownOption, String), String> {
+    match value {
+        Value::String(text) => {
+            let value = one_line_label(text.to_string_lossy(), path)?;
+            Ok((
+                DropdownOption {
+                    label: value.clone(),
+                    value,
+                },
+                path.to_string(),
+            ))
+        }
+        Value::Table(_) => {
+            let fields = Fields::of(value, path)?;
+            fields.only(&["value", "label"])?;
+            let value_path = format!("{path}.value");
+            let value = one_line_label(fields.string("value")?, &value_path)?;
+            let label = match fields.optional_string("label")? {
+                Some(label) => one_line_label(label, &format!("{path}.label"))?,
+                None => value.clone(),
+            };
+            Ok((DropdownOption { value, label }, value_path))
         }
         other => Err(format!(
             "{path}: expected a string or a table, got {}",
@@ -861,6 +949,146 @@ mod tests {
         ] {
             assert_eq!(
                 with(source, parse_attachment).unwrap_err(),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    fn dropdown(id: &str, options: &[(&str, &str)], selected: usize) -> Dropdown {
+        Dropdown {
+            id: id.into(),
+            options: options
+                .iter()
+                .map(|&(value, label)| DropdownOption {
+                    value: value.into(),
+                    label: label.into(),
+                })
+                .collect(),
+            selected,
+        }
+    }
+
+    #[test]
+    fn dropdowns_are_lists_of_options() {
+        assert_eq!(
+            with(
+                r#"{
+                  { id = "mode", selected = "acceptEdits", options = {
+                      { value = "default", label = "Ask before edits" },
+                      { value = "acceptEdits", label = "Edit automatically" },
+                      { value = "plan" },
+                      "bypass",
+                  } },
+                  { id = "model", options = { "opus", { value = "sonnet", label = "opus" } } },
+                }"#,
+                parse_dropdowns
+            ),
+            Ok(vec![
+                dropdown(
+                    "mode",
+                    &[
+                        ("default", "Ask before edits"),
+                        ("acceptEdits", "Edit automatically"),
+                        ("plan", "plan"),
+                        ("bypass", "bypass"),
+                    ],
+                    1
+                ),
+                // selected を省くと先頭。label は重複してよい
+                dropdown("model", &[("opus", "opus"), ("sonnet", "opus")], 0),
+            ])
+        );
+        assert_eq!(with("nil", parse_dropdowns), Ok(vec![]));
+        assert_eq!(with("{}", parse_dropdowns), Ok(vec![]));
+    }
+
+    #[test]
+    fn bad_dropdowns_are_errors() {
+        for (source, expected) in [
+            ("1", "dropdowns: expected a list of tables, got number"),
+            (
+                "{ x = 1 }",
+                "dropdowns: expected a list of tables, got a table with key 'x'",
+            ),
+            (r#"{ "a" }"#, "dropdowns[1]: expected a table, got string"),
+            (
+                r#"{ { id = "a", options = { "x" }, label = "A" } }"#,
+                "dropdowns[1]: unknown key 'label'",
+            ),
+            (r#"{ { options = { "x" } } }"#, "dropdowns[1].id: missing"),
+            (
+                r#"{ { id = 1, options = { "x" } } }"#,
+                "dropdowns[1].id: expected string, got number",
+            ),
+            (
+                r#"{ { id = "", options = { "x" } } }"#,
+                "dropdowns[1].id: must not be empty",
+            ),
+            (
+                r#"{ { id = "a", options = { "x" } }, { id = "a", options = { "y" } } }"#,
+                "dropdowns[2].id: 'a' is already used",
+            ),
+            (r#"{ { id = "a" } }"#, "dropdowns[1].options: missing"),
+            (
+                r#"{ { id = "a", options = {} } }"#,
+                "dropdowns[1].options: must not be empty",
+            ),
+            (
+                r#"{ { id = "a", options = "x" } }"#,
+                "dropdowns[1].options: expected a list of strings or tables, got string",
+            ),
+            (
+                r#"{ { id = "a", options = { y = "x" } } }"#,
+                "dropdowns[1].options: expected a list of strings or tables, got a table with key 'y'",
+            ),
+            (
+                r#"{ { id = "a", options = { 1 } } }"#,
+                "dropdowns[1].options[1]: expected a string or a table, got number",
+            ),
+            (
+                r#"{ { id = "a", options = { { value = "x", detail = "y" } } } }"#,
+                "dropdowns[1].options[1]: unknown key 'detail'",
+            ),
+            (
+                r#"{ { id = "a", options = { { label = "x" } } } }"#,
+                "dropdowns[1].options[1].value: missing",
+            ),
+            (
+                r#"{ { id = "a", options = { "" } } }"#,
+                "dropdowns[1].options[1]: must not be empty",
+            ),
+            (
+                r#"{ { id = "a", options = { "x\ny" } } }"#,
+                "dropdowns[1].options[1]: must not contain a newline",
+            ),
+            (
+                r#"{ { id = "a", options = { { value = "x\ry" } } } }"#,
+                "dropdowns[1].options[1].value: must not contain a newline",
+            ),
+            (
+                r#"{ { id = "a", options = { { value = "x", label = "" } } } }"#,
+                "dropdowns[1].options[1].label: must not be empty",
+            ),
+            (
+                r#"{ { id = "a", options = { { value = "x", label = "a\nb" } } } }"#,
+                "dropdowns[1].options[1].label: must not contain a newline",
+            ),
+            (
+                r#"{ { id = "a", options = { "x", { value = "x", label = "X" } } } }"#,
+                "dropdowns[1].options[2].value: 'x' is already used",
+            ),
+            (
+                r#"{ { id = "a", options = { "x" }, selected = 1 } }"#,
+                "dropdowns[1].selected: expected string, got number",
+            ),
+            (
+                r#"{ { id = "a", options = { "x" }, selected = "y" } }"#,
+                "dropdowns[1].selected: 'y' is not one of the options",
+            ),
+        ] {
+            assert_eq!(
+                with(source, parse_dropdowns).unwrap_err(),
                 expected,
                 "{source}"
             );

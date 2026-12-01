@@ -455,12 +455,10 @@ pub(super) fn parse_ask(value: &Value) -> Result<Ask, String> {
             let label = fields.string("label")?;
             let message = fields.optional_bool("message")?.unwrap_or(false);
             // 選択肢の説明は答えに直結するので、空はプラグインの間違いとして知らせる
-            let description = match fields.optional_string("description")? {
-                Some(description) if description.is_empty() => {
-                    return Err(format!("{path}.description: must not be empty"));
-                }
-                description => description,
-            };
+            let description = fields.optional_string("description")?;
+            if description.as_deref() == Some("") {
+                return Err(format!("{path}.description: must not be empty"));
+            }
             Ok(AskOption {
                 label,
                 message,

@@ -12,7 +12,7 @@ use gpui::{
 
 use crate::chat::transcript::{ListSplice, Transcript};
 use crate::chat::{
-    Ask, AskId, Attachment, ChatChange, ChatEvent, Dropdown, Header, ItemId, Trigger,
+    Ask, AskId, AskOption, Attachment, ChatChange, ChatEvent, Dropdown, Header, ItemId, Trigger,
 };
 use crate::composer_view::{CompletionRow, ComposerEvent, ComposerView};
 use crate::config::Config;
@@ -366,16 +366,9 @@ impl ChatView {
         if picked.message {
             // 既にメッセージを書いているなら option を切り替えるだけ（書きかけはそのまま）
             self.message_option = Some(option);
-            // 列の外へスクロールしていても、強調した枠が見えるようにする。メッセージ入力に
-            // 移ると入力欄が伸びて列が縮むが、gpui は前のフレームの列の大きさで合わせるので、
-            // 縮んだ後のフレームでもう一度合わせる
-            self.ask_scroll.scroll_to_item(option - 1);
-            cx.on_next_frame(window, move |this, _, cx| {
-                if this.message_option == Some(option) {
-                    this.ask_scroll.scroll_to_item(option - 1);
-                    cx.notify();
-                }
-            });
+            if stacks_options(ask) {
+                self.scroll_to_ask_option(option, window, cx);
+            }
             self.sync_composer(cx);
             cx.notify();
         } else {
@@ -394,6 +387,25 @@ impl ChatView {
         self.reset_ask_scroll();
         self.leave_message(cx);
         cx.notify();
+    }
+
+    /// 縦に並べた選択肢の列を、`option`（1 始まり）の枠の上端（label と番号）が見えるまで
+    /// スクロールする。
+    fn scroll_to_ask_option(&self, option: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let index = option - 1;
+        self.ask_scroll.scroll_to_top_of_item(index);
+        // gpui は列の位置を前のフレームの値で合わせる。メッセージ入力に移ると入力欄が伸びて
+        // 列が動くので、動いた後のフレームでもう一度合わせる。次のフレームの callback は
+        // そのフレームを描く前に呼ばれるため、もう 1 フレーム待つ（テストのプラットフォームは
+        // この callback を呼ばないので、テストでは最初のフレームまでを確かめる）
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |this, _, cx| {
+                if this.message_option == Some(option) {
+                    this.ask_scroll.scroll_to_top_of_item(index);
+                    cx.notify();
+                }
+            });
+        });
     }
 
     /// 次に出すリクエストの選択肢を先頭から見せる。
@@ -615,100 +627,107 @@ impl ChatView {
             .collect()
     }
 
+    /// 許可のリクエストの選択肢 1 つ分のボタン。1 段目に label と番号、2 段目に説明。
+    fn render_ask_option(
+        &self,
+        prefix: &str,
+        number: usize,
+        option: &AskOption,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let ui = &self.colors;
+        let selected = self.message_option == Some(number);
+        let name = format!("{prefix}-option-{number}");
+        let label = tagged(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(option.label.clone())
+                .child(
+                    div()
+                        .font_family(self.mono.clone())
+                        .text_color(rgb(ui.inactive_foreground))
+                        .child(number.to_string()),
+                ),
+            format!("{name}-label"),
+        );
+        let description = option.description.clone().map(|description| {
+            let color = ui.inactive_foreground;
+            tagged(
+                div()
+                    .text_size(px(self.font_size * SMALLER))
+                    .text_color(rgb(color))
+                    .child(description),
+                // テストで色を確かめるための目印を兼ねる
+                format!("{name}-description:#{color:06x}"),
+            )
+        });
+        let border = if selected {
+            ui.agent_blocked
+        } else {
+            ui.strong_border
+        };
+        tagged(
+            div()
+                .id(SharedString::from(name.clone()))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .flex_none()
+                .min_h(px(30.0))
+                .py(px(4.0))
+                .px(px(12.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(border))
+                .bg(rgb(ui.raised_background))
+                .text_size(px(self.font_size * SMALL))
+                .cursor_pointer()
+                .child(label)
+                .children(description)
+                .on_click(cx.listener(move |this, _, window, cx| this.pick(number, window, cx))),
+            name,
+        )
+    }
+
     fn render_ask(&self, ask_id: AskId, ask: &Ask, cx: &mut Context<Self>) -> AnyElement {
         let ui = &self.colors;
         let tint = ui.agent_blocked;
         let prefix = format!("chat-ask-{ask_id}");
         let small = px(self.font_size * SMALL);
-        let options = ask.options.iter().enumerate().map(|(index, option)| {
-            let number = index + 1;
-            let selected = self.message_option == Some(number);
-            let name = format!("{prefix}-option-{number}");
-            let label = tagged(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(option.label.clone())
-                    .child(
-                        div()
-                            .font_family(self.mono.clone())
-                            .text_color(rgb(ui.inactive_foreground))
-                            .child(number.to_string()),
-                    ),
-                format!("{name}-label"),
-            );
-            let description = option.description.clone().map(|description| {
-                let color = ui.inactive_foreground;
-                tagged(
-                    div()
-                        .text_size(px(self.font_size * SMALLER))
-                        .text_color(rgb(color))
-                        .child(description),
-                    // テストで色を確かめるための目印を兼ねる
-                    format!("{name}-description:#{color:06x}"),
-                )
-            });
-            tagged(
-                div()
-                    .id(SharedString::from(name.clone()))
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .flex_none()
-                    .min_h(px(30.0))
-                    .py(px(4.0))
-                    .px(px(12.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(if selected { tint } else { ui.strong_border }))
-                    .bg(rgb(ui.raised_background))
-                    .text_size(small)
-                    .cursor_pointer()
-                    .child(label)
-                    .children(description)
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.pick(number, window, cx)),
-                    ),
-                name,
-            )
-        });
-        // 説明があれば縦に並べて幅いっぱいに折り返す。長くなる列はカードの中でスクロールし、
-        // 低いペインでは縮んで入力欄を押し出さない
-        let options = if ask
+        let stacked = stacks_options(ask);
+        let options = ask
             .options
             .iter()
-            .any(|option| option.description.is_some())
-        {
+            .enumerate()
+            .map(|(index, option)| self.render_ask_option(&prefix, index + 1, option, cx));
+        let options = div().flex().gap(px(8.0)).children(options);
+        // 説明があれば縦に並べて幅いっぱいに折り返す。長くなる列はカードの中でスクロールし、
+        // 低いペインでは縮んで入力欄を押し出さない
+        let options = if stacked {
             tagged(
-                div()
+                options
                     .id(SharedString::from(format!("{prefix}-options")))
-                    .flex()
                     .flex_col()
-                    .gap(px(8.0))
                     .min_h(px(0.0))
                     .flex_shrink()
                     .max_h(px(self.font_size * ASK_OPTIONS_MAX_HEIGHT))
                     .overflow_y_scroll()
-                    .track_scroll(&self.ask_scroll)
-                    .children(options),
+                    .track_scroll(&self.ask_scroll),
                 format!("{prefix}-options"),
             )
             .into_any_element()
         } else {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(8.0))
-                .children(options)
-                .into_any_element()
+            options.flex_wrap().into_any_element()
         };
         tagged(
             div()
                 .flex()
                 .flex_col()
-                // 低いペインでは選択肢の列が縮むよう、カードも中身より小さくなれるようにする
-                .min_h(px(0.0))
+                // 縦に並べた列が縮めるよう、カードも中身より小さくなれるようにする。横並びの
+                // ボタンは縮められないので、そのときは縮めない（中身が枠からはみ出さない）
+                .when(stacked, |card| card.min_h(px(0.0)))
                 .gap(px(10.0))
                 .mx(px(TRANSCRIPT_PADDING))
                 .mb(px(10.0))
@@ -977,6 +996,13 @@ impl Focusable for ChatView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.composer.focus_handle(cx)
     }
+}
+
+/// 選択肢を縦に並べるか（説明のある選択肢が 1 つでもあれば並べる）。
+fn stacks_options(ask: &Ask) -> bool {
+    ask.options
+        .iter()
+        .any(|option| option.description.is_some())
 }
 
 impl Render for ChatView {
@@ -1585,7 +1611,16 @@ mod tests {
             bounds(cx, "chat-ask-0-option-3".into()).size.height,
             px(30.0)
         );
-        // 説明があると縦に並べる
+        // 説明があると、どの選択肢も列の幅いっぱいにして縦に並べる
+        let list = bounds(cx, "chat-ask-0-options".into());
+        for n in 1..=3 {
+            let option = bounds(cx, format!("chat-ask-0-option-{n}"));
+            assert_eq!(
+                (option.left(), option.size.width),
+                (list.left(), list.size.width),
+                "option {n}"
+            );
+        }
         let second = bounds(cx, "chat-ask-0-option-2".into());
         assert!(second.top() >= button.bottom(), "{button:?} {second:?}");
         // 数字キーでも、説明の部分のクリックでも選べる
@@ -1625,6 +1660,32 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_row_of_buttons_stays_inside_the_card_in_a_low_pane(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        cx.simulate_resize(size(px(320.0), px(480.0)));
+        let mut ask = ask(&[("Allow", false)]);
+        ask.input = Some("cargo test\n".repeat(40));
+        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        // 説明の無い ask のカードは縮めない（中身が枠からはみ出さない）
+        let card = bounds(cx, "chat-ask-0".into());
+        let option = bounds(cx, "chat-ask-0-option-1".into());
+        assert!(option.bottom() <= card.bottom(), "{option:?} {card:?}");
+    }
+
+    #[gpui::test]
+    fn the_option_list_stops_growing_at_a_limit(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        let long = "a long description ".repeat(200);
+        let options: Vec<_> = (1..=9).map(|_| ("x", false, Some(long.as_str()))).collect();
+        apply(&view, cx, described_ask_change(0, &options));
+        // 高いウィンドウでも、列は上限の高さで止まり、残りはスクロールで見る
+        let limit = px(Config::default().font_size * ASK_OPTIONS_MAX_HEIGHT);
+        let list = bounds(cx, "chat-ask-0-options".into());
+        assert_eq!(list.size.height, limit);
+        assert!(bounds(cx, "chat-ask-0-option-9".into()).bottom() > list.bottom());
+    }
+
+    #[gpui::test]
     fn long_option_lists_scroll_inside_the_card(cx: &mut TestAppContext) {
         let (view, events, cx) = open_chat(cx);
         cx.simulate_resize(size(px(320.0), px(480.0)));
@@ -1654,31 +1715,61 @@ mod tests {
     fn a_hidden_message_option_is_scrolled_into_view(cx: &mut TestAppContext) {
         let (view, _events, cx) = open_chat(cx);
         cx.simulate_resize(size(px(320.0), px(480.0)));
-        // 1 つずつなら列に収まる長さ
+        // 9 番目は列より背が高い
+        let long = "a long description ".repeat(40);
         let mut options: Vec<_> = (1..=9)
             .map(|_| ("x", false, Some("a description on two lines or so")))
             .collect();
-        options[8].1 = true;
+        options[8] = ("x", true, Some(long.as_str()));
         apply(&view, cx, described_ask_change(0, &options));
         let list = bounds(cx, "chat-ask-0-options".into());
-        assert!(bounds(cx, "chat-ask-0-option-9".into()).top() >= list.bottom());
-        // メッセージを書く選択肢を数字キーで選ぶと、強調した枠が見えるまでスクロールする。
-        // 入力欄が伸びて列が縮んだ分を次のフレームで合わせ直すが、テストのプラットフォームは
-        // 次のフレームの callback を呼ばないので、ここでは枠が列の中に入ったことまでを確かめる
+        let ninth = bounds(cx, "chat-ask-0-option-9".into());
+        assert!(ninth.top() >= list.bottom());
+        assert!(ninth.size.height > list.size.height, "{ninth:?} {list:?}");
+        // メッセージを書く選択肢を数字キーで選ぶと、強調した枠の上端（label と番号）が列の
+        // 上端に来るまでスクロールする。入力欄が伸びて列の位置が変わった分は次のフレームで
+        // 合わせ直すが、テストのプラットフォームは次のフレームの callback を呼ばない。
+        // 低いペインでは列の上端は動かないので、最初のフレームで合う
         type_text(cx, "9");
         assert!(drawn(cx, "chat-ask-0-message:9".into()));
         let ninth = bounds(cx, "chat-ask-0-option-9".into());
         let list = bounds(cx, "chat-ask-0-options".into());
-        assert!(
-            ninth.top() >= list.top() && ninth.top() < list.bottom(),
-            "{ninth:?} {list:?}"
-        );
-        // 別の ask に替わると、列は先頭から見せる
-        apply(&view, cx, ChatChange::CancelAsk(0));
-        apply(&view, cx, described_ask_change(1, &options));
-        let first = bounds(cx, "chat-ask-1-option-1".into());
-        let list = bounds(cx, "chat-ask-1-options".into());
-        assert_eq!(first.top(), list.top());
+        assert_eq!(ninth.top(), list.top());
+    }
+
+    #[gpui::test]
+    fn a_new_ask_shows_its_options_from_the_top(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        cx.simulate_resize(size(px(320.0), px(480.0)));
+        let long = "a long description ".repeat(20);
+        let options: Vec<_> = (1..=9).map(|_| ("x", false, Some(long.as_str()))).collect();
+        for id in 0..3 {
+            apply(&view, cx, described_ask_change(id, &options));
+        }
+        let scroll_down = |cx: &mut VisualTestContext, id: u64| {
+            let list = bounds(cx, format!("chat-ask-{id}-options"));
+            cx.simulate_event(ScrollWheelEvent {
+                position: list.center(),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-10000.0))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            let first = bounds(cx, format!("chat-ask-{id}-option-1"));
+            assert!(first.top() < list.top(), "{first:?} {list:?}");
+        };
+        let at_top = |cx: &mut VisualTestContext, id: u64| {
+            let first = bounds(cx, format!("chat-ask-{id}-option-1"));
+            let list = bounds(cx, format!("chat-ask-{id}-options"));
+            assert_eq!(first.top(), list.top());
+        };
+        // 答えて替わったとき
+        scroll_down(cx, 0);
+        type_text(cx, "1");
+        at_top(cx, 1);
+        // 取り消して替わったとき
+        scroll_down(cx, 1);
+        apply(&view, cx, ChatChange::CancelAsk(1));
+        at_top(cx, 2);
     }
 
     #[gpui::test]

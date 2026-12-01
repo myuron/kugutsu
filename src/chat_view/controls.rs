@@ -35,7 +35,7 @@ pub(super) struct OpenMenu {
 
 /// メニューの行 `index` が見えるスクロール量（上へ隠れている高さ。0 以上）。今の `scrolled` から
 /// 必要なだけ動かす。行の上下には余白（`MENU_PADDING`）があり、見える高さは枠の内側。
-fn scroll_to_show_row(scrolled: Pixels, index: usize, row_height: Pixels) -> Pixels {
+fn offset_for_row(scrolled: Pixels, index: usize, row_height: Pixels) -> Pixels {
     let padding = px(MENU_PADDING);
     let visible = row_height * VISIBLE_ROWS as f32 + padding * 2.0 - px(MENU_BORDER * 2.0);
     let top = padding + row_height * index as f32;
@@ -191,7 +191,7 @@ impl ChatView {
         } else {
             -self.menu_scroll.offset().y
         };
-        let scrolled = scroll_to_show_row(scrolled, index, self.control_height());
+        let scrolled = offset_for_row(scrolled, index, self.control_height());
         self.menu_scroll.set_offset(point(px(0.0), -scrolled));
     }
 
@@ -250,7 +250,8 @@ impl ChatView {
         let plain = !keystroke.modifiers.modified();
         match keystroke.key.as_str() {
             // Tab も閉じるだけ（メニューの間は補完のポップアップを隠しているので、見えていない候補を入れない）
-            "escape" | "tab" => self.close_dropdown(cx),
+            "escape" => self.close_dropdown(cx),
+            "tab" if plain => self.close_dropdown(cx),
             "up" if plain => self.move_highlight(-1, cx),
             "down" if plain => self.move_highlight(1, cx),
             "enter" if plain => {

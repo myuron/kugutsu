@@ -3018,7 +3018,7 @@ mod tests {
             assert!(rendered(cx, button(1, "Default")));
         }
 
-        /// `prefix` に 0 からの番号を付けた `count` 個の名前（"o0", "o1", ...）。
+        /// `prefix` に 0 からの番号を付けた `count` 個の名前（例: `numbered("o", 2)` は "o0", "o1"）。
         fn numbered(prefix: &str, count: usize) -> Vec<String> {
             (0..count).map(|i| format!("{prefix}{i}")).collect()
         }

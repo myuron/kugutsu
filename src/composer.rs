@@ -110,7 +110,7 @@ impl TextBuffer {
     /// 変換中範囲（無ければ選択）を `text` で置き換え、カーソルをその後ろに置く。変換は終える。
     /// 改行でない 1 書記素は 1 文字の入力として続けてまとめ、それ以外（貼り付けなど）は 1 回の undo にする。
     pub fn insert(&mut self, text: &str) {
-        let range = self.marked.clone().unwrap_or_else(|| self.selection());
+        let range = self.input_range();
         let kind = if text.graphemes(true).count() == 1 && !text.contains('\n') {
             EditKind::Typing
         } else {
@@ -119,15 +119,21 @@ impl TextBuffer {
         self.edit(range, text, kind);
     }
 
-    /// 選択を貼り付ける文字列で置き換える。1 文字でも前後の入力とまとめず、1 回の undo にする。
+    /// 変換中範囲（無ければ選択）を貼り付ける文字列で置き換える。1 文字でも前後の入力とまとめず、
+    /// 1 回の undo にする。
     pub fn paste(&mut self, text: &str) {
-        let range = self.marked.clone().unwrap_or_else(|| self.selection());
+        let range = self.input_range();
         self.edit(range, text, EditKind::Other);
     }
 
     /// `range` を `text` で置き換え、カーソルをその後ろに置く。変換は終える。
     pub fn replace(&mut self, range: Range<usize>, text: &str) {
         self.edit(range, text, EditKind::Other);
+    }
+
+    /// 入力で置き換える範囲。変換中範囲、無ければ選択。
+    fn input_range(&self) -> Range<usize> {
+        self.marked.clone().unwrap_or_else(|| self.selection())
     }
 
     /// 中身を置き換えてカーソルを末尾に置き、変換と undo の履歴を捨てる。
@@ -218,6 +224,9 @@ impl TextBuffer {
     /// `range`（文字境界に丸めたもの）を `text` で置き換え、カーソルをその後ろに置く。変換は終える。
     /// 履歴には積まない。
     fn splice(&mut self, range: Range<usize>, text: &str) {
+        debug_assert!(
+            self.text.is_char_boundary(range.start) && self.text.is_char_boundary(range.end)
+        );
         self.text.replace_range(range.clone(), text);
         self.collapse_to(range.start + text.len());
         self.marked = None;
@@ -1069,6 +1078,14 @@ mod tests {
         // その後の確定を undo しても、変換中だった文字は出ない
         b.mark(None, "ほ", None);
         b.insert("本");
+        assert!(b.undo());
+        assert_eq!(b.text(), "x");
+        assert!(!b.undo());
+        // DeleteText の直後に（変換し直さずに）確定が来ても同じ
+        b.mark(None, "に", None);
+        let marked = b.marked().unwrap();
+        b.replace(marked, "");
+        b.insert("二");
         assert!(b.undo());
         assert_eq!(b.text(), "x");
         assert!(!b.undo());

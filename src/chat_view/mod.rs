@@ -2314,6 +2314,24 @@ mod tests {
             cx.run_until_parked();
             assert!(rendered(cx, chip(1, "a")));
             assert!(rendered(cx, chip(2, "c")));
+            assert!(!rendered(cx, chip(3, "c")));
+        }
+
+        #[gpui::test]
+        fn the_close_button_removes_its_own_value(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            // label が同じでも、× はそのチップの value で外す
+            attach(&view, cx, "a", "x");
+            attach(&view, cx, "a", "y");
+            click(cx, "chat-composer-chip-2-remove".into());
+            type_text(cx, "enter");
+            assert_eq!(
+                *events.borrow(),
+                [ChatEvent::Submit {
+                    text: "".into(),
+                    attachments: vec![attachment("a", "x")],
+                }]
+            );
         }
 
         #[gpui::test]

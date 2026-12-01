@@ -10,7 +10,7 @@ Kugutsu is an ADE (Agentic Development Environment) written in Rust with [gpui](
 
 It is a terminal workspace for running coding agents side by side:
 
-- **Workspaces, tabs and panes** — group terminals into workspaces, open multiple tabs, and split panes vertically or horizontally, all driven by tmux-style prefix keys. Workspaces are named after the directory kugutsu was launched from (e.g. `1: kugutsu`).
+- **Workspaces, tabs and panes** — group terminals into workspaces, open multiple tabs, and split panes vertically or horizontally, all driven by tmux-style prefix keys. Each workspace is named after the directory of its active pane's shell, reported with OSC 7 (e.g. `1: kugutsu`), and falls back to the directory kugutsu was launched from until the shell reports one. fish reports it by default; zsh and bash need a small prompt hook that prints `\e]7;file://$HOST$PWD\a`. The host is not checked, so a directory reported over SSH stays until the local shell reports again.
 - **Agent sidebar** — detects coding agents running in each terminal (Claude Code, Codex) and lists them under their workspace with their tab and pane (`1: claude · pane 1`). Agents in plugin views report their state themselves ([`view:set_agent`](#views)) and are listed next to them, marked `GUI` when they run in a chat view (`2: Claude Code · GUI`). Each state has its own icon and color, so the agents that need you stand out:
   - `working` (spinner) — the agent is processing
   - `blocked` (alert, pulsing on a tinted row) — the agent is waiting for your answer (e.g. a permission prompt)

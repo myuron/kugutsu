@@ -4,7 +4,7 @@ use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use std::cell::Cell;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
@@ -36,6 +36,8 @@ const FALLBACK_FONT_FAMILY: &str = "monospace";
 pub enum TerminalViewEvent {
     /// [`TerminalView::title`] が変わった。
     TitleChanged,
+    /// [`TerminalView::reported_directory`] が変わった。
+    DirectoryChanged,
     /// プロセスが終了した。
     Exited,
 }
@@ -47,6 +49,8 @@ pub struct TerminalView {
     /// テーマのターミナル配色。
     colors: TerminalColors,
     title: Option<String>,
+    /// シェルが OSC 7 で最後に知らせた作業ディレクトリ。
+    reported_directory: Option<PathBuf>,
     /// IME で変換中の文字列（preedit）。PTY には確定するまで送らない。
     marked_text: Option<String>,
     /// フォアグラウンドで動いている Agent（[`TerminalView::refresh_agent`] で更新する）。
@@ -130,6 +134,7 @@ impl TerminalView {
             metrics: CellMetrics::measure(window, config),
             colors: config.theme.terminal.clone(),
             title: None,
+            reported_directory: None,
             marked_text: None,
             agent: None,
             wheel: WheelAccumulator::default(),
@@ -167,6 +172,12 @@ impl TerminalView {
     #[cfg(test)]
     pub fn screen_text(&self) -> String {
         self.terminal.screen_lines().concat()
+    }
+
+    /// シェルが OSC 7 で最後に知らせた作業ディレクトリ。まだ知らせていなければ `None`。
+    /// [`TerminalView::cwd_reader`]（フォアグラウンドのプロセスから読む）とは別のもの。
+    pub fn reported_directory(&self) -> Option<&Path> {
+        self.reported_directory.as_deref()
     }
 
     /// フォアグラウンドのプロセスの作業ディレクトリを、呼ぶたびに読み直す関数
@@ -218,7 +229,7 @@ impl TerminalView {
                     }
                     TerminalEvent::Title(title) => view.set_title(Some(title), cx),
                     TerminalEvent::ResetTitle => view.set_title(None, cx),
-                    TerminalEvent::Directory(_) => {}
+                    TerminalEvent::Directory(path) => view.set_reported_directory(path, cx),
                     TerminalEvent::Exit => cx.emit(TerminalViewEvent::Exited),
                 });
                 if exited || updated.is_err() {
@@ -232,6 +243,13 @@ impl TerminalView {
         if self.title != title {
             self.title = title;
             cx.emit(TerminalViewEvent::TitleChanged);
+        }
+    }
+
+    fn set_reported_directory(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.reported_directory.as_ref() != Some(&path) {
+            self.reported_directory = Some(path);
+            cx.emit(TerminalViewEvent::DirectoryChanged);
         }
     }
 
@@ -1489,6 +1507,58 @@ mod tests {
             cx.simulate_input("ab");
             cx.simulate_keystrokes("enter");
             wait_for_screen(&view, cx, "got:ab|");
+        }
+    }
+
+    mod directory {
+        use super::*;
+        use crate::terminal::{SpawnOptions, Terminal};
+        use crate::workspace_view::INITIAL_SIZE;
+        use gpui::TestAppContext;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+
+        #[gpui::test]
+        fn records_reported_directories_and_emits_only_on_change(cx: &mut TestAppContext) {
+            // 購読してから入力で始め、同じディレクトリを 2 回続けて報告してから、別のディレクトリを
+            // 報告する
+            let script = "read _; \
+                printf '\\033]7;file://h/tmp/a\\007\\033]7;file://h/tmp/a\\007'; \
+                printf '\\033]7;file://h/tmp/b\\007'; sleep 30";
+            let options = SpawnOptions {
+                program: Some(("sh".into(), vec!["-c".into(), script.into()])),
+                cwd: None,
+            };
+            let (terminal, events) = Terminal::spawn(options, INITIAL_SIZE).unwrap();
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                TerminalView::new(terminal, events, &Config::default(), window, cx)
+            });
+            let changes = Rc::new(Cell::new(0));
+            let _subscription = cx.update({
+                let changes = changes.clone();
+                |_, cx| {
+                    cx.subscribe(&view, move |_, event, _| {
+                        if *event == TerminalViewEvent::DirectoryChanged {
+                            changes.set(changes.get() + 1);
+                        }
+                    })
+                }
+            });
+            assert!(view.read_with(cx, |view, _| view.reported_directory().is_none()));
+            view.read_with(cx, |view, _| view.terminal.write(b"\r".as_slice()));
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let b = std::path::Path::new("/tmp/b");
+            loop {
+                cx.run_until_parked();
+                if view.read_with(cx, |view, _| view.reported_directory() == Some(b)) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "/tmp/b was never reported");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(changes.get(), 2);
         }
     }
 }

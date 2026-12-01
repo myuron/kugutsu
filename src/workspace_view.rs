@@ -783,6 +783,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match event {
+            TerminalViewEvent::DirectoryChanged => {}
             TerminalViewEvent::TitleChanged => {
                 self.sync_window_title(window, cx);
                 cx.notify();

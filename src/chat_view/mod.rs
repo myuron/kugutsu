@@ -922,8 +922,8 @@ impl Render for ChatView {
         let composer = self.render_composer(text, completions, cx);
         // 背景はペイン領域が塗る。キーは入力欄（フォーカスの持ち主）から bubble で届く
         let root = div().id("chat-view").debug_selector(|| "chat-view".into());
-        // 入力欄が止めるキーも含めて、届いたキーを記録する（テスト用）。メニューを閉じる Esc が
-        // 伝播を止めても記録が残るよう、先に登録する（同じ要素の capture は登録順に呼ばれる）
+        // 入力欄やメニューが止めるキーも含めて、届いたキーを記録する（テスト用）。メニューを閉じる
+        // capture より先に登録する（同じ要素の capture は登録順に呼ばれる）
         #[cfg(test)]
         let root = root.capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
             this.received_keys.push(event.keystroke.unparse())
@@ -2568,10 +2568,13 @@ mod tests {
 
         #[gpui::test]
         fn the_send_button_works_without_focus(cx: &mut TestAppContext) {
-            let (_view, events, cx) = open_chat(cx);
+            let (view, events, cx) = open_chat(cx);
             input(cx, "hi");
             cx.update(|window, _| window.blur());
             cx.run_until_parked();
+            let focus =
+                composer_entity(&view, cx).read_with(cx, |composer, cx| composer.focus_handle(cx));
+            assert!(!cx.update(|window, _| focus.is_focused(window)));
             click(cx, SEND.into());
             assert_eq!(*events.borrow(), [submit("hi")]);
         }
@@ -2719,10 +2722,8 @@ mod tests {
             assert!(composing(&view, cx));
             assert_eq!(composer(&view, cx), "に");
             // 変換中でなければ、メニューを閉じる Esc は入力欄に届かない
-            view.update_in(cx, |view, window, cx| {
-                view.composer
-                    .update(cx, |composer, cx| composer.unmark_text(window, cx))
-            });
+            let composer_view = composer_entity(&view, cx);
+            composer_view.update_in(cx, |composer, window, cx| composer.unmark_text(window, cx));
             click(cx, button(1, "Default"));
             type_text(cx, "escape");
             assert_eq!(composer_keys(&view, cx), ["escape"]);
@@ -2735,7 +2736,7 @@ mod tests {
             set_dropdowns(&view, cx, vec![dropdown("model", &["Opus"], 0)]);
             view.update(cx, |view, cx| view.toggle_dropdown("mode", cx));
             cx.run_until_parked();
-            assert!(view.read_with(cx, |view, _| view.open_dropdown.is_none()));
+            assert!(!rendered(cx, menu("mode")));
             assert!(rendered(cx, "chat-composer-hint:normal".into()));
         }
 

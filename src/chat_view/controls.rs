@@ -26,7 +26,7 @@ impl ChatView {
         }
         self.dropdowns = dropdowns;
         if let Some(open) = &self.open_dropdown
-            && !self.dropdowns.iter().any(|dropdown| &dropdown.id == open)
+            && !self.has_dropdown(open)
         {
             self.open_dropdown = None;
         }
@@ -36,7 +36,7 @@ impl ChatView {
     /// ドロップダウン `id` のメニューを開く（開いていれば閉じる）。描き直す前に置き換わってもう無い
     /// ドロップダウンなら何もしない（描かれないメニューが開いたままにならないように）。
     pub(super) fn toggle_dropdown(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.dropdowns.iter().any(|dropdown| dropdown.id == id) {
+        if !self.has_dropdown(id) {
             return;
         }
         self.open_dropdown = match &self.open_dropdown {
@@ -50,6 +50,10 @@ impl ChatView {
         if self.open_dropdown.take().is_some() {
             cx.notify();
         }
+    }
+
+    fn has_dropdown(&self, id: &str) -> bool {
+        self.dropdowns.iter().any(|dropdown| dropdown.id == id)
     }
 
     /// ドロップダウンを消す（切り離したとき）。
@@ -103,11 +107,11 @@ impl ChatView {
         }
     }
 
-    /// 送信/停止ボタンを押した。`stop` は描いたときに停止ボタンだったか。クリックは離したときに届くので、
+    /// 送信/停止ボタンを押した。`drawn_as_stop` は描いたときに停止ボタンだったか。クリックは離したときに届くので、
     /// その間に作業中かどうかが変わったら何もしない（停止のつもりで送ったり、送るつもりで中断したり
     /// しない）。
-    pub(super) fn send_or_stop(&mut self, stop: bool, cx: &mut Context<Self>) {
-        match (stop, self.transcript.working().is_some()) {
+    pub(super) fn send_or_stop(&mut self, drawn_as_stop: bool, cx: &mut Context<Self>) {
+        match (drawn_as_stop, self.transcript.working().is_some()) {
             (true, true) => cx.emit(ChatEvent::Interrupt),
             (false, false) => self.submit(cx),
             _ => {}

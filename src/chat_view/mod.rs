@@ -704,18 +704,17 @@ impl ChatView {
             .map(|(index, option)| self.render_ask_option(&prefix, index + 1, option, cx));
         let options = div().flex().gap(px(8.0)).children(options);
         // 説明があれば縦に並べて幅いっぱいに折り返す。長くなる列はカードの中でスクロールし、
-        // 低いペインでは縮んで入力欄を押し出さない
+        // 低いペインでは縮んで入力欄を押し出さない（スクロールする要素は中身より小さくなれる）
         let options = if stacked {
+            let name = format!("{prefix}-options");
             tagged(
                 options
-                    .id(SharedString::from(format!("{prefix}-options")))
+                    .id(SharedString::from(name.clone()))
                     .flex_col()
-                    .min_h(px(0.0))
-                    .flex_shrink()
                     .max_h(px(self.font_size * ASK_OPTIONS_MAX_HEIGHT))
                     .overflow_y_scroll()
                     .track_scroll(&self.ask_scroll),
-                format!("{prefix}-options"),
+                name,
             )
             .into_any_element()
         } else {
@@ -990,19 +989,19 @@ fn mono_family(config: &Config, window: &Window) -> SharedString {
     .into()
 }
 
+/// 選択肢を縦に並べるか（説明のある選択肢が 1 つでもあれば並べる）。
+fn stacks_options(ask: &Ask) -> bool {
+    ask.options
+        .iter()
+        .any(|option| option.description.is_some())
+}
+
 impl Focusable for ChatView {
     /// タブを選ぶと入力欄にフォーカスが入る（IME の入力ハンドラも入力欄のもの）。
     /// ビューのほかの場所をクリックしても、ペインのクリックで入力欄にフォーカスが戻る。
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.composer.focus_handle(cx)
     }
-}
-
-/// 選択肢を縦に並べるか（説明のある選択肢が 1 つでもあれば並べる）。
-fn stacks_options(ask: &Ask) -> bool {
-    ask.options
-        .iter()
-        .any(|option| option.description.is_some())
 }
 
 impl Render for ChatView {
@@ -1232,7 +1231,12 @@ mod tests {
     }
 
     fn scroll(cx: &mut VisualTestContext, dy: f32) {
-        let position = bounds(cx, "chat-transcript".into()).center();
+        scroll_at(cx, "chat-transcript".into(), dy);
+    }
+
+    /// `text` の要素の真ん中でホイールを回す。
+    fn scroll_at(cx: &mut VisualTestContext, text: String, dy: f32) {
+        let position = bounds(cx, text).center();
         cx.simulate_event(ScrollWheelEvent {
             position,
             delta: ScrollDelta::Pixels(point(px(0.0), px(dy))),
@@ -1644,6 +1648,9 @@ mod tests {
         assert_eq!(first.top(), second.top());
         assert_eq!(first.size.height, px(30.0));
         assert_eq!(second.size.height, px(30.0));
+        // label は今までどおりボタンの縦の真ん中に置く
+        let label = bounds(cx, "chat-ask-0-option-1-label".into());
+        assert_eq!(label.top() - first.top(), first.bottom() - label.bottom());
         // 文字を大きくすると、ボタンは label に合わせて伸びる
         let larger = Config {
             font_size: Config::default().font_size * 2.0,
@@ -1699,12 +1706,7 @@ mod tests {
         // はみ出た選択肢は列の中でスクロールして見る
         let list = bounds(cx, "chat-ask-0-options".into());
         assert!(bounds(cx, "chat-ask-0-option-9".into()).bottom() > list.bottom());
-        cx.simulate_event(ScrollWheelEvent {
-            position: list.center(),
-            delta: ScrollDelta::Pixels(point(px(0.0), px(-10000.0))),
-            ..Default::default()
-        });
-        cx.run_until_parked();
+        scroll_at(cx, "chat-ask-0-options".into(), -10000.0);
         let ninth = bounds(cx, "chat-ask-0-option-9".into());
         assert!(ninth.bottom() <= list.bottom(), "{ninth:?} {list:?}");
         type_text(cx, "9");
@@ -1748,12 +1750,7 @@ mod tests {
         }
         let scroll_down = |cx: &mut VisualTestContext, id: u64| {
             let list = bounds(cx, format!("chat-ask-{id}-options"));
-            cx.simulate_event(ScrollWheelEvent {
-                position: list.center(),
-                delta: ScrollDelta::Pixels(point(px(0.0), px(-10000.0))),
-                ..Default::default()
-            });
-            cx.run_until_parked();
+            scroll_at(cx, format!("chat-ask-{id}-options"), -10000.0);
             let first = bounds(cx, format!("chat-ask-{id}-option-1"));
             assert!(first.top() < list.top(), "{first:?} {list:?}");
         };

@@ -4,6 +4,7 @@ pub mod colors;
 pub mod content;
 pub mod keys;
 mod listener;
+pub mod osc7;
 pub mod process;
 pub mod scroll;
 pub mod scroll_mode;

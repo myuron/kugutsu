@@ -1163,10 +1163,13 @@ mod tests {
         let linux = |text: &str| edit_key_for(&Keystroke::parse(text).unwrap(), false);
         use EditKey::*;
         // 単語の移動と削除: Linux は ctrl、macOS は alt
-        let platforms: [(&dyn Fn(&str) -> Option<EditKey>, &str); 2] =
-            [(&linux, "ctrl"), (&mac, "alt")];
-        for (key, word) in platforms {
-            let key = |rest: &str| key(&format!("{word}-{rest}"));
+        for (is_mac, word) in [(false, "ctrl"), (true, "alt")] {
+            let key = |rest: &str| {
+                edit_key_for(
+                    &Keystroke::parse(&format!("{word}-{rest}")).unwrap(),
+                    is_mac,
+                )
+            };
             assert_eq!(key("left"), Some(WordLeft { extend: false }));
             assert_eq!(key("right"), Some(WordRight { extend: false }));
             assert_eq!(key("shift-left"), Some(WordLeft { extend: true }));

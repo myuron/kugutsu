@@ -7,11 +7,11 @@ use mlua::Value;
 
 use super::fields::{Fields, list, value_text};
 use super::lua_type_name;
-use crate::tabs::prefix::{Trigger as KeyTrigger, same_key};
 use crate::chat::{
     Ask, AskOption, Attachment, ChatItem, CompletionItem, DiffItem, Dropdown, DropdownOption,
     Header, TodoItem, TodoStatus, ToolCall, ToolStatus, Trigger, UserMessage, Working,
 };
+use crate::tabs::prefix::{Trigger as KeyTrigger, same_key};
 
 /// 項目の種類（`type`）。
 const ITEM_TYPES: &[&str] = &["user", "assistant", "tool", "diff", "todo"];
@@ -142,11 +142,11 @@ fn parse_dropdown_key(
     }
 }
 
+/// ドロップダウンの `key`・`cycle_key` の名前と解析したキー。
+type DropdownKeys = Vec<(&'static str, Keystroke)>;
+
 /// ドロップダウン 1 つ（`{ id, options, selected, key, cycle_key }`）。キー（名前と解析したもの）も返す。
-fn parse_dropdown(
-    value: &Value,
-    path: &str,
-) -> Result<(Dropdown, Vec<(&'static str, Keystroke)>), String> {
+fn parse_dropdown(value: &Value, path: &str) -> Result<(Dropdown, DropdownKeys), String> {
     let fields = Fields::of(value, path)?;
     fields.only(&["id", "options", "selected", "key", "cycle_key"])?;
     let id = one_line_label(fields.string("id")?, &format!("{path}.id"))?;

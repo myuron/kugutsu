@@ -2,7 +2,8 @@
 //! 案内、送信/停止ボタン。
 
 use gpui::{
-    AnyElement, Context, KeyDownEvent, MouseButton, Pixels, Window, div, prelude::*, px, rgb, svg,
+    AnyElement, Context, KeyDownEvent, Keystroke, MouseButton, Pixels, Window, deferred, div,
+    point, prelude::*, px, rgb, svg,
 };
 
 use super::{ChatView, SMALL};
@@ -10,25 +11,70 @@ use crate::chat::{ChatEvent, Dropdown};
 // メニューに一度に出す行の数は補完のポップアップと同じ。超えたらスクロールする
 use crate::completion::VISIBLE_ROWS;
 use crate::icons::Icon;
-use crate::ui::tagged;
+use crate::tabs::prefix::same_key;
+use crate::ui::{tagged, with_alpha};
 
 /// メニューの上下の余白。
 const MENU_PADDING: f32 = 4.0;
+/// メニューの枠の太さ（`border_1`）。
+const MENU_BORDER: f32 = 1.0;
 /// ボタンの高さ（文字の大きさに対する割合）。行の高さもこれで決まる。
 const CONTROL_HEIGHT: f32 = 1.9;
+/// キーで選んでいる行に敷くアクセントの色の濃さ。
+const HIGHLIGHT_ALPHA: f32 = 0.25;
+
+/// 開いているメニュー。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OpenMenu {
+    /// ドロップダウンの id。
+    pub id: String,
+    /// ↑↓ で選んでいる option の value（Enter で選ぶ）。描き直す前に option が入れ替わっても、
+    /// 見えていたものと違う option を選ばないよう、位置ではなく値で持つ。
+    pub highlighted: String,
+}
+
+/// メニューの行 `index` が見えるスクロール量（上へ隠れている高さ。0 以上）。今の `scrolled` から
+/// 必要なだけ動かす。行の上下には余白（`MENU_PADDING`）があり、見える高さは枠の内側。
+fn menu_scroll(scrolled: Pixels, index: usize, row_height: Pixels) -> Pixels {
+    let padding = px(MENU_PADDING);
+    let visible = row_height * VISIBLE_ROWS as f32 + padding * 2.0 - px(MENU_BORDER * 2.0);
+    let top = padding + row_height * index as f32;
+    let bottom = top + row_height;
+    if top - padding < scrolled {
+        top - padding
+    } else if bottom + padding > scrolled + visible {
+        bottom + padding - visible
+    } else {
+        scrolled
+    }
+}
 
 impl ChatView {
-    /// ドロップダウンを置き換える。開いているメニューは、その id が残っていれば開いたまま。
+    /// ドロップダウンを置き換える。開いているメニューは、その id が残っていれば開いたまま
+    /// （選んでいる value が無くなっていれば、選ばれている option に戻す）。
     /// 切り離した後は何もしない（選んでも届かないので持たない）。
     pub(super) fn set_dropdowns(&mut self, dropdowns: Vec<Dropdown>, cx: &mut Context<Self>) {
         if self.detached {
             return;
         }
         self.dropdowns = dropdowns;
-        if let Some(open) = &self.open_dropdown
-            && !self.has_dropdown(open)
-        {
-            self.open_dropdown = None;
+        if let Some(menu) = self.menu.take() {
+            let dropdown = self.dropdown(&menu.id);
+            self.menu = dropdown.map(|dropdown| {
+                let kept = dropdown
+                    .options
+                    .iter()
+                    .any(|option| option.value == menu.highlighted);
+                OpenMenu {
+                    highlighted: if kept {
+                        menu.highlighted
+                    } else {
+                        dropdown.options[dropdown.selected].value.clone()
+                    },
+                    id: menu.id,
+                }
+            });
+            self.scroll_to_highlighted(false);
         }
         cx.notify();
     }
@@ -36,30 +82,36 @@ impl ChatView {
     /// ドロップダウン `id` のメニューを開く（開いていれば閉じる）。描き直す前に置き換わってもう無い
     /// ドロップダウンなら何もしない（描かれないメニューが開いたままにならないように）。
     pub(super) fn toggle_dropdown(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.has_dropdown(id) {
+        let Some(dropdown) = self.dropdown(id) else {
             return;
-        }
-        self.open_dropdown = match &self.open_dropdown {
-            Some(open) if open == id => None,
-            _ => Some(id.to_string()),
         };
+        let highlighted = dropdown.options[dropdown.selected].value.clone();
+        self.menu = match &self.menu {
+            Some(open) if open.id == id => None,
+            _ => Some(OpenMenu {
+                id: id.to_string(),
+                highlighted,
+            }),
+        };
+        // 前に開いたメニューのスクロールを持ち越さない
+        self.scroll_to_highlighted(true);
         cx.notify();
     }
 
     pub(super) fn close_dropdown(&mut self, cx: &mut Context<Self>) {
-        if self.open_dropdown.take().is_some() {
+        if self.menu.take().is_some() {
             cx.notify();
         }
     }
 
-    fn has_dropdown(&self, id: &str) -> bool {
-        self.dropdowns.iter().any(|dropdown| dropdown.id == id)
+    fn dropdown(&self, id: &str) -> Option<&Dropdown> {
+        self.dropdowns.iter().find(|dropdown| dropdown.id == id)
     }
 
     /// ドロップダウンを消す（切り離したとき）。
     pub(super) fn clear_dropdowns(&mut self) {
         self.dropdowns.clear();
-        self.open_dropdown = None;
+        self.menu = None;
     }
 
     /// ドロップダウン `id` の、value が `value` の option を選ぶ。メニューは閉じる。今のドロップダウンから
@@ -88,23 +140,128 @@ impl ChatView {
         cx.notify();
     }
 
-    /// メニューが開いているときのキー（capture）。どのキーでもメニューを閉じ、伝播はそのまま
-    /// （文字は入力欄へ、数字はリクエストの option へ）。Esc は閉じるだけにして止める。ただし変換中の
-    /// Esc は IME のものなので止めない。prefix などワークスペースが先に止めるキーはここに届かないが、
-    /// タブやペインを移ると入力欄のフォーカスが外れて閉じる。
-    pub(super) fn close_dropdown_on_key(
+    /// ドロップダウン `id` の次の option（末尾の次は先頭）を選ぶ。option が 1 つなら何もしない。
+    fn cycle(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(dropdown) = self.dropdown(id) else {
+            return;
+        };
+        if dropdown.options.len() < 2 {
+            return;
+        }
+        let next = (dropdown.selected + 1) % dropdown.options.len();
+        let value = dropdown.options[next].value.clone();
+        self.select(id, &value, cx);
+    }
+
+    /// 開いているメニューで選んでいる行を `step` だけ動かす（補完のポップアップと同じく端で回り込む）。
+    fn move_highlight(&mut self, step: isize, cx: &mut Context<Self>) {
+        let (Some(menu), Some(index)) = (&self.menu, self.highlighted_index()) else {
+            return;
+        };
+        let Some(dropdown) = self.dropdown(&menu.id) else {
+            return;
+        };
+        let next = (index as isize + step).rem_euclid(dropdown.options.len() as isize) as usize;
+        let value = dropdown.options[next].value.clone();
+        if let Some(menu) = &mut self.menu {
+            menu.highlighted = value;
+        }
+        self.scroll_to_highlighted(false);
+        cx.notify();
+    }
+
+    /// 開いているメニューで選んでいる行の位置。
+    fn highlighted_index(&self) -> Option<usize> {
+        let menu = self.menu.as_ref()?;
+        self.dropdown(&menu.id)?
+            .options
+            .iter()
+            .position(|option| option.value == menu.highlighted)
+    }
+
+    /// 選んでいる行が見えるようにメニューをスクロールする。`reset` なら一番上から数え直す。
+    /// 行の高さは決まっているので、描く前（開いた直後）でも位置を計算できる。
+    fn scroll_to_highlighted(&mut self, reset: bool) {
+        let Some(index) = self.highlighted_index() else {
+            return;
+        };
+        // gpui のスクロールの offset は、下へスクロールすると負になる
+        let scrolled = if reset {
+            px(0.0)
+        } else {
+            -self.menu_scroll.offset().y
+        };
+        let scrolled = menu_scroll(scrolled, index, self.control_height());
+        self.menu_scroll.set_offset(point(px(0.0), -scrolled));
+    }
+
+    /// `key` が返すキーが `keystroke` のドロップダウンの id。
+    fn dropdown_for_key(
+        &self,
+        keystroke: &Keystroke,
+        key: impl Fn(&Dropdown) -> Option<&str>,
+    ) -> Option<String> {
+        self.dropdowns
+            .iter()
+            .find(|dropdown| {
+                // key_char は比べない（macOS の option+m には "µ" が付いて届く）ので same_key で比べる
+                key(dropdown)
+                    .and_then(|text| Keystroke::parse(text).ok())
+                    .is_some_and(|expected| same_key(keystroke, &expected))
+            })
+            .map(|dropdown| dropdown.id.clone())
+    }
+
+    /// 入力欄より先に受け取るキー（capture）。
+    ///
+    /// - 変換中: メニューを閉じるだけで、キーは IME（入力欄）へ（Esc も止めない）
+    /// - ドロップダウンの `key`: そのメニューを開閉する。`cycle_key`: 次の option を選ぶ
+    /// - メニューが開いているとき: ↑↓ で行を選び、Enter で決め、Esc で閉じる。ほかのキーはメニューを
+    ///   閉じて伝播させる（文字は入力欄へ、数字はリクエストの option へ）
+    ///
+    /// prefix などワークスペースが先に止めるキーはここに届かないが、タブやペインを移ると入力欄の
+    /// フォーカスが外れて閉じる。
+    pub(super) fn on_capture_key(
         &mut self,
         event: &KeyDownEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.open_dropdown.is_none() {
+        if self.composer.read(cx).is_composing() {
+            self.close_dropdown(cx);
             return;
         }
-        self.close_dropdown(cx);
-        if event.keystroke.key == "escape" && !self.composer.read(cx).is_composing() {
+        let keystroke = &event.keystroke;
+        if let Some(id) = self.dropdown_for_key(keystroke, |dropdown| dropdown.key.as_deref()) {
             cx.stop_propagation();
+            self.toggle_dropdown(&id, cx);
+            return;
         }
+        if let Some(id) = self.dropdown_for_key(keystroke, |dropdown| dropdown.cycle_key.as_deref())
+        {
+            cx.stop_propagation();
+            self.close_dropdown(cx);
+            self.cycle(&id, cx);
+            return;
+        }
+        let Some(menu) = &self.menu else {
+            return;
+        };
+        let plain = !keystroke.modifiers.modified();
+        match keystroke.key.as_str() {
+            "escape" => self.close_dropdown(cx),
+            "up" if plain => self.move_highlight(-1, cx),
+            "down" if plain => self.move_highlight(1, cx),
+            "enter" if plain => {
+                let (id, value) = (menu.id.clone(), menu.highlighted.clone());
+                self.select(&id, &value, cx);
+            }
+            _ => {
+                self.close_dropdown(cx);
+                return;
+            }
+        }
+        cx.stop_propagation();
     }
 
     /// 送信/停止ボタンを押した。`drawn_as_stop` は描いたときに停止ボタンだったか。クリックは離したときに届くので、
@@ -168,7 +325,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ui = &self.colors;
-        let open = self.open_dropdown.as_deref() == Some(dropdown.id.as_str());
+        let open = self.menu.as_ref().filter(|menu| menu.id == dropdown.id);
         let label = &dropdown.options[dropdown.selected].label;
         let icon_size = px(self.font_size * SMALL);
         let id = dropdown.id.clone();
@@ -184,7 +341,9 @@ impl ChatView {
                 .rounded(px(6.0))
                 .border_1()
                 .border_color(rgb(ui.strong_border))
-                .when(open, |button| button.bg(rgb(ui.raised_background)))
+                .when(open.is_some(), |button| {
+                    button.bg(rgb(ui.raised_background))
+                })
                 .text_color(rgb(ui.foreground))
                 .cursor_pointer()
                 .child(div().min_w(px(0.0)).truncate().child(label.clone()))
@@ -208,9 +367,10 @@ impl ChatView {
             .flex()
             .min_w(px(0.0))
             .child(button)
-            .when(open, |wrapper| {
+            .when_some(open, |wrapper, open| {
                 wrapper
-                    .child(self.render_menu(number, dropdown, cx))
+                    // 短いペインでも切れないよう、ペインのクリップの外で最後に描く
+                    .child(deferred(self.render_menu(number, dropdown, open, cx)))
                     // 外を押すと閉じる。メニューは absolute でこの要素の外にはみ出すので、option を
                     // 押したときも先にここで閉じ、そのあと option の mouse down が選ぶ。ボタンは中なので
                     // ここでは閉じず、ボタンが開閉する
@@ -224,12 +384,14 @@ impl ChatView {
         &self,
         number: usize,
         dropdown: &Dropdown,
+        open: &OpenMenu,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ui = &self.colors;
         let row_height = self.control_height();
         let rows = dropdown.options.iter().enumerate().map(|(index, option)| {
             let selected = index == dropdown.selected;
+            let highlighted = option.value == open.highlighted;
             let option_number = index + 1;
             let id = dropdown.id.clone();
             let value = option.value.clone();
@@ -244,6 +406,9 @@ impl ChatView {
                 .text_color(rgb(ui.foreground))
                 .cursor_pointer()
                 .when(selected, |row| row.bg(rgb(ui.raised_background)))
+                .when(highlighted, |row| {
+                    row.bg(with_alpha(ui.accent, HIGHLIGHT_ALPHA))
+                })
                 // 値で選ぶ（描き直す前に選択肢が入れ替わっても、もう無い値は送らない）
                 .on_mouse_down(
                     MouseButton::Left,
@@ -253,7 +418,7 @@ impl ChatView {
                     }),
                 )
                 .child(option.label.clone());
-            // debug_selector は 1 つしか持てないので、選択の印は空の子に付ける
+            // debug_selector は 1 つしか持てないので、選択とハイライトの印は空の子に付ける
             tagged(
                 row,
                 format!("chat-dropdown-option-{option_number}:{}", option.label),
@@ -262,6 +427,12 @@ impl ChatView {
                 row.child(tagged(
                     div(),
                     format!("chat-dropdown-selected:{option_number}"),
+                ))
+            })
+            .when(highlighted, |row| {
+                row.child(tagged(
+                    div(),
+                    format!("chat-dropdown-highlighted:{option_number}"),
                 ))
             })
         });
@@ -276,11 +447,12 @@ impl ChatView {
                 .min_w_full()
                 .max_h(row_height * VISIBLE_ROWS as f32 + px(MENU_PADDING * 2.0))
                 .overflow_y_scroll()
+                .track_scroll(&self.menu_scroll)
                 .flex()
                 .flex_col()
                 .py(px(MENU_PADDING))
                 .rounded(px(8.0))
-                .border_1()
+                .border(px(MENU_BORDER))
                 .border_color(rgb(ui.strong_border))
                 .bg(rgb(ui.overlay_background))
                 .children(rows),

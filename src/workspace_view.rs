@@ -5557,7 +5557,9 @@ mod tests {
                     log = table.concat(options, ",") .. ":" .. tostring(message)
                   end)"#,
             );
-            cx.simulate_keystrokes("ctrl-b 2 3 1 enter");
+            // チャットビューのタブに移ってから、3 と 1 をチェックして送る
+            cx.simulate_keystrokes("ctrl-b 2");
+            cx.simulate_keystrokes("3 1 enter");
             cx.run_until_parked();
             assert_eq!(lua_text(&workspace, cx, "log"), "");
             cx.simulate_keystrokes("h i enter");

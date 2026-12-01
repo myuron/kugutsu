@@ -362,18 +362,7 @@ impl ChatView {
             return;
         };
         if ask.multiple {
-            // メッセージを書いている間はチェックを変えない（Esc でチェックリストに戻ってから）
-            if self.message_option.is_none() {
-                let mut checked = self.checked_options().to_vec();
-                match checked.binary_search(&option) {
-                    Ok(index) => {
-                        checked.remove(index);
-                    }
-                    Err(index) => checked.insert(index, option),
-                }
-                self.checked = Some((ask_id, checked));
-                cx.notify();
-            }
+            self.toggle_check(ask_id, option, cx);
         } else if picked.message {
             // 既にメッセージを書いているなら option を切り替えるだけ（書きかけはそのまま）
             self.message_option = Some(option);
@@ -384,7 +373,32 @@ impl ChatView {
         }
     }
 
-    /// 表示中の `multiple` のリクエストでチェックしている option（昇順）。
+    /// `multiple` のリクエスト `ask` の `option` のチェックを切り替える（昇順を保つ）。
+    /// メッセージを書いている間は変えない（Esc でチェックリストに戻ってから）。
+    fn toggle_check(&mut self, ask: AskId, option: usize, cx: &mut Context<Self>) {
+        if self.message_option.is_some() {
+            return;
+        }
+        let mut checked = self.checked_options().to_vec();
+        match checked.binary_search(&option) {
+            Ok(index) => {
+                checked.remove(index);
+            }
+            Err(index) => checked.insert(index, option),
+        }
+        self.checked = Some((ask, checked));
+        cx.notify();
+    }
+
+    /// 表示中のリクエストが `multiple`（チェックリスト）か。
+    fn shows_checklist(&self) -> bool {
+        self.transcript
+            .front_ask()
+            .is_some_and(|(_, ask)| ask.multiple)
+    }
+
+    /// 表示中の `multiple` のリクエストでチェックしている option（昇順）。答えた・取り消された
+    /// リクエストのチェックは、番号が違うので残っていても使わない。
     fn checked_options(&self) -> &[usize] {
         match (&self.checked, self.transcript.front_ask()) {
             (Some((ask, checked)), Some((shown, _))) if *ask == shown => checked,
@@ -395,9 +409,7 @@ impl ChatView {
     /// `multiple` のリクエストを送れるか（答えを待つ間の Enter とカードの送信ボタン）。
     /// チェックがあり、メッセージを書いていないとき。
     fn can_confirm(&self) -> bool {
-        self.transcript
-            .front_ask()
-            .is_some_and(|(_, ask)| ask.multiple)
+        self.shows_checklist()
             && !self.checked_options().is_empty()
             && self.message_option.is_none()
     }
@@ -405,10 +417,7 @@ impl ChatView {
     /// `multiple` のリクエストを送る。チェックした中に message の option があれば、先に
     /// メッセージを聞く（入力欄の Enter で答える）。
     fn confirm(&mut self, cx: &mut Context<Self>) {
-        if !self.can_confirm() {
-            return;
-        }
-        let Some((_, ask)) = self.transcript.front_ask() else {
+        let Some((_, ask)) = self.transcript.front_ask().filter(|_| self.can_confirm()) else {
             return;
         };
         let checked = self.checked_options();
@@ -436,6 +445,16 @@ impl ChatView {
         }
         self.leave_message(cx);
         cx.notify();
+    }
+
+    /// メッセージを書いている option `option` で答えるときの選んだ option。`multiple` のリクエストでは
+    /// `option` ではなく、チェックした option すべて。
+    fn message_answer(&self, option: usize) -> AskChoice {
+        if self.shows_checklist() {
+            AskChoice::Many(self.checked_options().to_vec())
+        } else {
+            AskChoice::One(option)
+        }
     }
 
     /// メッセージを書くのをやめ、書きかけを捨てる（本文は `sync_composer` が戻す）。
@@ -466,15 +485,7 @@ impl ChatView {
         match self.message_option {
             // リクエストへのメッセージにはチップを付けない（本文と一緒に送るまで残す）
             Some(option) => {
-                let multiple = self
-                    .transcript
-                    .front_ask()
-                    .is_some_and(|(_, ask)| ask.multiple);
-                let choice = if multiple {
-                    AskChoice::Many(self.checked_options().to_vec())
-                } else {
-                    AskChoice::One(option)
-                };
+                let choice = self.message_answer(option);
                 self.answer(choice, (!blank).then_some(text), cx)
             }
             None => {
@@ -543,11 +554,7 @@ impl ChatView {
             }
             // `multiple` のリクエストでは、押し続けたときのリピートでチェックを行き来させず、
             // Enter で次のリクエストにまで答えない
-            let multiple = self
-                .transcript
-                .front_ask()
-                .is_some_and(|(_, ask)| ask.multiple);
-            if event.is_held && multiple {
+            if event.is_held && self.shows_checklist() {
                 return;
             }
             if keystroke.key == "enter" {
@@ -677,11 +684,17 @@ impl ChatView {
     }
 
     /// `multiple` のリクエストのカードの送信ボタン。送れない間は無効。
-    fn render_ask_submit(&self, prefix: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_ask_submit(
+        &self,
+        prefix: &str,
+        tint: u32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let ui = &self.colors;
         let enabled = self.can_confirm();
         let state = if enabled { "enabled" } else { "disabled" };
         let name = format!("{prefix}-submit");
+        // クリックできるよう名前は状態で変えず、有効・無効は子の目印で示す
         let button = div()
             .id(SharedString::from(name.clone()))
             .flex()
@@ -693,7 +706,7 @@ impl ChatView {
             .text_size(px(self.font_size * SMALL))
             .when(enabled, |button| {
                 button
-                    .bg(rgb(ui.agent_blocked))
+                    .bg(rgb(tint))
                     .text_color(rgb(ui.raised_background))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)))
@@ -832,7 +845,10 @@ impl ChatView {
                         .flex_wrap()
                         .gap(px(8.0))
                         .children(options)
-                        .children(ask.multiple.then(|| self.render_ask_submit(&prefix, cx))),
+                        .children(
+                            ask.multiple
+                                .then(|| self.render_ask_submit(&prefix, tint, cx)),
+                        ),
                 )
                 .children(
                     self.message_option
@@ -1602,7 +1618,7 @@ mod tests {
         assert!(rendered(cx, format!("chat-ask-0-tint:#{blocked:06x}")));
         // 入力欄は使えない。範囲外・0・修飾キー付きの数字は無視する
         assert_composer_matches(&view, cx);
-        type_text(cx, "a 3 0 alt-1");
+        type_text(cx, "a 3 0 alt-1 enter");
         view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
         assert!(events.borrow().is_empty());
         type_text(cx, "2");
@@ -1789,6 +1805,7 @@ mod tests {
         }
 
         const ABC: [(&str, bool); 3] = [("A", false), ("B", false), ("C", false)];
+        const NONE: [usize; 0] = [];
 
         #[gpui::test]
         fn number_keys_toggle_options_and_enter_answers(cx: &mut TestAppContext) {
@@ -1805,13 +1822,13 @@ mod tests {
                 placeholder(&view, cx),
                 Some("Answer the request above to type".into())
             );
-            assert_eq!(checked(cx, 0, 3), [] as [usize; 0]);
+            assert_eq!(checked(cx, 0, 3), NONE);
             // 何もチェックしていない間、Enter は何もしない
             type_text(cx, "enter");
             assert!(events.borrow().is_empty());
             // 範囲外・0・修飾キー付きの数字と文字は無視する
             type_text(cx, "4 0 alt-1 a");
-            assert_eq!(checked(cx, 0, 3), [] as [usize; 0]);
+            assert_eq!(checked(cx, 0, 3), NONE);
             view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
             // 同じ数字をもう一度押すと外れ、全部外すと Enter はまた何もしない
             type_text(cx, "1 1 enter");
@@ -1859,9 +1876,10 @@ mod tests {
             apply(&view, cx, multiple_ask_change(0, &ABC));
             // 押し続けてもチェックが行ったり来たりしない
             type_text(cx, "1");
-            held(cx, "1");
-            held(cx, "1");
-            assert_eq!(checked(cx, 0, 3), [1]);
+            for _ in 0..3 {
+                held(cx, "1");
+                assert_eq!(checked(cx, 0, 3), [1]);
+            }
             // Enter を押し続けても答えない（次のリクエストに続けて答えてしまわない）
             held(cx, "enter");
             assert!(events.borrow().is_empty());
@@ -1882,7 +1900,7 @@ mod tests {
             assert!(rendered(cx, submit_button(0, true)));
             // 外すとまた無効
             click(cx, "chat-ask-0-option-2".into());
-            assert_eq!(checked(cx, 0, 3), [] as [usize; 0]);
+            assert_eq!(checked(cx, 0, 3), NONE);
             assert!(rendered(cx, submit_button(0, false)));
             click(cx, "chat-ask-0-option-3".into());
             click(cx, "chat-ask-0-option-1".into());
@@ -1939,9 +1957,15 @@ mod tests {
             // 退避した下書きが戻る
             view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "dr"));
             assert_composer_matches(&view, cx);
-            // 空白だけのメッセージは nil。入力欄の送信ボタンでも答えられる
+            // カードの送信ボタンでもメッセージを聞く
             apply(&view, cx, multiple_ask_change(1, &[("Tell", true)]));
-            type_text(cx, "1 enter space");
+            type_text(cx, "1");
+            click(cx, "chat-ask-1-submit".into());
+            assert!(rendered(cx, "chat-ask-1-message:1".into()));
+            assert_eq!(events.borrow().len(), 1);
+            assert_composer_matches(&view, cx);
+            // 空白だけのメッセージは nil。入力欄の送信ボタンでも答えられる
+            type_text(cx, "space");
             click(cx, "chat-composer-send:enabled".into());
             assert_eq!(events.borrow()[1], answer_many(1, &[1], None));
             view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "dr"));
@@ -1963,7 +1987,7 @@ mod tests {
             // 表示中の ask を取り消すと、次の ask にチェックは引き継がない
             apply(&view, cx, ChatChange::CancelAsk(0));
             assert!(rendered(cx, "chat-ask-2".into()));
-            assert_eq!(checked(cx, 2, 3), [] as [usize; 0]);
+            assert_eq!(checked(cx, 2, 3), NONE);
             assert!(rendered(cx, submit_button(2, false)));
             type_text(cx, "enter");
             assert!(events.borrow().is_empty());
@@ -1983,12 +2007,12 @@ mod tests {
             type_text(cx, "1 x");
             apply(&view, cx, ChatChange::CancelAsk(4));
             assert!(!rendered(cx, "chat-ask-5-message:1".into()));
-            assert_eq!(checked(cx, 5, 1), [] as [usize; 0]);
+            assert_eq!(checked(cx, 5, 1), NONE);
             assert_composer_matches(&view, cx);
         }
 
         #[gpui::test]
-        fn detach_drops_the_checklist(cx: &mut TestAppContext) {
+        fn a_detached_checklist_takes_no_keys(cx: &mut TestAppContext) {
             let (view, events, cx) = open_chat(cx);
             apply(&view, cx, multiple_ask_change(0, &ABC));
             type_text(cx, "1");

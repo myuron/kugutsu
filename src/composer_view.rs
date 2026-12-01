@@ -769,6 +769,9 @@ impl ComposerView {
         // テスト環境などでは Enter や Tab にも文字が付くので、扱ったキーは止める
         cx.stop_propagation();
         match key {
+            // 押し続けたときのリピートでは送らない（リクエストへの答えで入力欄が使えるように
+            // なった直後に、同じ Enter で空のメッセージを送ってしまわない）
+            EditKey::Submit if event.is_held => {}
             EditKey::Submit => cx.emit(ComposerEvent::Submit),
             EditKey::Newline => {
                 self.buffer.insert("\n");
@@ -1656,6 +1659,12 @@ mod tests {
         cx.simulate_input("hi ");
         cx.simulate_keystrokes("enter");
         assert_eq!(submitted.borrow().last().unwrap(), "  \nhi ");
+        // 押し続けたときのリピートでは知らせない
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            is_held: true,
+        });
+        assert_eq!(submitted.borrow().len(), 3);
         // 中身は受け取った側が取り出す
         assert_eq!(text(&composer, cx), "  \nhi ");
         let taken = composer.update(cx, |composer, cx| composer.take(cx));

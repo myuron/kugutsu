@@ -115,7 +115,7 @@ pub struct AskOption {
 }
 
 /// 入力欄の補完を始める文字。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
     /// `/`: コマンド。入力の先頭でだけ補完する。
     Command,
@@ -124,9 +124,9 @@ pub enum Trigger {
 }
 
 impl Trigger {
-    pub const ALL: [Trigger; 2] = [Trigger::Command, Trigger::File];
+    const ALL: [Trigger; 2] = [Trigger::Command, Trigger::File];
 
-    pub fn char(self) -> char {
+    pub fn as_char(self) -> char {
         match self {
             Self::Command => '/',
             Self::File => '@',
@@ -134,7 +134,18 @@ impl Trigger {
     }
 
     pub fn from_char(c: char) -> Option<Self> {
-        Self::ALL.into_iter().find(|trigger| trigger.char() == c)
+        Self::ALL.into_iter().find(|trigger| trigger.as_char() == c)
+    }
+}
+
+/// テストで label だけの候補を作る。
+#[cfg(test)]
+impl From<&str> for CompletionItem {
+    fn from(label: &str) -> Self {
+        Self {
+            label: label.into(),
+            detail: None,
+        }
     }
 }
 

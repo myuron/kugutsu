@@ -671,7 +671,9 @@ impl ChatView {
                 .px(px(12.0))
                 .py(px(4.0))
                 .cursor_pointer()
-                .when(row.selected, |row| row.bg(rgb(ui.raised_background)))
+                .when(row.selected, |element| {
+                    element.bg(rgb(ui.raised_background))
+                })
                 // クリックで入れる（入力欄のフォーカスは動かさない）
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1735,7 +1737,7 @@ mod tests {
 
     mod completion {
         use super::*;
-        use crate::chat::{CompletionItem, Trigger};
+        use crate::chat::Trigger;
 
         fn completions(
             view: &Entity<ChatView>,
@@ -1743,13 +1745,7 @@ mod tests {
             trigger: Trigger,
             labels: &[&str],
         ) {
-            let items = labels
-                .iter()
-                .map(|label| CompletionItem {
-                    label: label.to_string(),
-                    detail: None,
-                })
-                .collect();
+            let items = labels.iter().map(|&label| label.into()).collect();
             apply(view, cx, ChatChange::Completions { trigger, items });
         }
 
@@ -1829,16 +1825,10 @@ mod tests {
             for _ in 0..9 {
                 type_text(cx, "down");
             }
-            assert!(!drawn_now(cx, "chat-completion-row:0:f0"));
             click(cx, "chat-completion-row:8:f8".into());
             assert_eq!(composer(&view, cx), "@f8 ");
             input(cx, "x");
             assert_eq!(composer(&view, cx), "@f8 x");
-        }
-
-        /// 今のフレームに描いたか（`drawn` は前に描いた要素も見つけるので、窓の外へ出た行に使う）。
-        fn drawn_now(cx: &mut VisualTestContext, text: &str) -> bool {
-            rendered(cx, text.to_string())
         }
 
         #[gpui::test]

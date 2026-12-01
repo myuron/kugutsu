@@ -703,21 +703,8 @@ mod tests {
             "request: unknown key 'x'",
         );
     }
-}
 
-#[cfg(test)]
-mod completion_tests {
-    use mlua::Lua;
-
-    use super::*;
-
-    fn with<T>(source: &str, parse: fn(&Value) -> Result<T, String>) -> Result<T, String> {
-        let lua = Lua::new();
-        let value: Value = lua.load(format!("return {source}")).eval().unwrap();
-        parse(&value)
-    }
-
-    fn item(label: &str, detail: Option<&str>) -> CompletionItem {
+    fn completion_item(label: &str, detail: Option<&str>) -> CompletionItem {
         CompletionItem {
             label: label.into(),
             detail: detail.map(Into::into),
@@ -746,9 +733,9 @@ mod completion_tests {
                 parse_completion_items
             ),
             Ok(vec![
-                item("compact", Some("Summarize")),
-                item("review", None),
-                item("x", None),
+                completion_item("compact", Some("Summarize")),
+                completion_item("review", None),
+                completion_item("x", None),
             ])
         );
         assert_eq!(with("nil", parse_completion_items), Ok(vec![]));

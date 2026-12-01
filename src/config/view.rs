@@ -351,13 +351,6 @@ fn chat_functions(lua: &Lua, functions: &Table) -> mlua::Result<()> {
             },
         )))
     })?;
-    functions.set("append", append)?;
-    functions.set("update", update)?;
-    functions.set("clear", clear)?;
-    functions.set("set_header", set_header)?;
-    functions.set("set_working", set_working)?;
-    functions.set("ask", ask)?;
-    functions.set("cancel_ask", cancel_ask)?;
     let set_completions =
         lua.create_function(|lua, (id, trigger, items): (ViewId, Value, Value)| {
             Ok(error_of(with_chat(
@@ -374,6 +367,13 @@ fn chat_functions(lua: &Lua, functions: &Table) -> mlua::Result<()> {
                 },
             )))
         })?;
+    functions.set("append", append)?;
+    functions.set("update", update)?;
+    functions.set("clear", clear)?;
+    functions.set("set_header", set_header)?;
+    functions.set("set_working", set_working)?;
+    functions.set("ask", ask)?;
+    functions.set("cancel_ask", cancel_ask)?;
     functions.set("set_completions", set_completions)?;
     Ok(())
 }

@@ -51,8 +51,8 @@ pub fn token_at(text: &str, cursor: usize) -> Option<Token> {
 pub struct Completions {
     commands: Source,
     files: Source,
-    /// 候補を置き換えるたびに増える。
-    generation: u64,
+    /// これまでに候補を置き換えた回数（置き換えた候補の世代に使う）。
+    sets: u64,
 }
 
 /// 1 つの trigger の候補と、絞り込みに使う小文字の label。
@@ -60,13 +60,20 @@ pub struct Completions {
 struct Source {
     items: Vec<CompletionItem>,
     lower: Vec<String>,
+    /// 置き換えるたびに変わる（開いているメニューの絞り込みが古いかの判定に使う）。
+    generation: u64,
 }
 
 impl Completions {
     pub fn set(&mut self, trigger: Trigger, items: Vec<CompletionItem>) {
         let lower = items.iter().map(|item| item.label.to_lowercase()).collect();
-        *self.source_mut(trigger) = Source { items, lower };
-        self.generation += 1;
+        self.sets += 1;
+        let generation = self.sets;
+        *self.source_mut(trigger) = Source {
+            items,
+            lower,
+            generation,
+        };
     }
 
     pub fn items(&self, trigger: Trigger) -> &[CompletionItem] {
@@ -87,8 +94,9 @@ impl Completions {
         }
     }
 
-    pub fn generation(&self) -> u64 {
-        self.generation
+    /// `trigger` の候補の世代。ほかの trigger の候補を置き換えても変わらない。
+    pub fn generation(&self, trigger: Trigger) -> u64 {
+        self.source(trigger).generation
     }
 
     /// `query` を含む候補の番号。大文字小文字まで同じ label、大文字小文字を除いて同じ label、
@@ -119,7 +127,7 @@ impl Completions {
 /// 開いているポップアップ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionMenu {
-    pub token: Token,
+    token: Token,
     /// 一致した候補の番号（[`Completions::items`] の中）。空にはならない。
     matches: Vec<usize>,
     /// 選んでいる一致（`matches` の中の番号）。
@@ -142,6 +150,15 @@ impl CompletionMenu {
         })
     }
 
+    pub fn token(&self) -> &Token {
+        &self.token
+    }
+
+    /// 語を差し替える（語の先頭と query が同じで、語の後ろだけが変わったとき）。一致と選択は保つ。
+    pub fn set_token(&mut self, token: Token) {
+        self.token = token;
+    }
+
     pub fn matches(&self) -> &[usize] {
         &self.matches
     }
@@ -150,6 +167,7 @@ impl CompletionMenu {
         self.selected
     }
 
+    /// 絞り込んだときの、その trigger の候補の世代。
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -194,7 +212,7 @@ pub struct Accept {
 /// 語全体を trigger と `label` にし、続きが（改行でない）空白ならその後ろへ、そうでなければ
 /// 空白を 1 つ足してその後ろへカーソルを置く。
 pub fn accept(text: &str, token: &Token, label: &str) -> Accept {
-    let mut replacement = format!("{}{label}", token.trigger.char());
+    let mut replacement = format!("{}{label}", token.trigger.as_char());
     let start = token.range.start;
     let cursor = match text[token.range.end..].chars().next() {
         Some(space) if space.is_whitespace() && space != '\n' => {
@@ -225,13 +243,7 @@ mod tests {
     }
 
     fn items(labels: &[&str]) -> Vec<CompletionItem> {
-        labels
-            .iter()
-            .map(|label| CompletionItem {
-                label: label.to_string(),
-                detail: None,
-            })
-            .collect()
+        labels.iter().map(|&label| label.into()).collect()
     }
 
     fn completions(trigger: Trigger, labels: &[&str]) -> Completions {
@@ -314,7 +326,7 @@ mod tests {
 
     #[test]
     fn matches_are_cut_after_ranking() {
-        let labels: Vec<String> = (0..100).map(|i| format!("x{i}")).collect();
+        let labels: Vec<String> = (0..=MAX_MATCHES).map(|i| format!("x{i}")).collect();
         let mut with_prefix: Vec<&str> = labels.iter().map(String::as_str).collect();
         assert_eq!(filtered(&with_prefix, "x").len(), MAX_MATCHES);
         // 101 件目にある先頭一致は、部分一致より先に並んで残る
@@ -329,11 +341,14 @@ mod tests {
     #[test]
     fn set_replaces_the_items_and_bumps_the_generation() {
         let mut completions = completions(Trigger::Command, &["a"]);
-        let generation = completions.generation();
+        let commands = completions.generation(Trigger::Command);
+        let files = completions.generation(Trigger::File);
         completions.set(Trigger::Command, items(&["b", "c"]));
         assert_eq!(completions.items(Trigger::Command), items(&["b", "c"]));
         assert!(completions.items(Trigger::File).is_empty());
-        assert!(completions.generation() > generation);
+        assert_ne!(completions.generation(Trigger::Command), commands);
+        // ほかの trigger の世代は変わらない
+        assert_eq!(completions.generation(Trigger::File), files);
         assert!(completions.filter(Trigger::File, "").is_empty());
     }
 

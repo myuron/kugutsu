@@ -2935,6 +2935,8 @@ mod tests {
                             },
                         ],
                         selected: 1,
+                        key: None,
+                        cycle_key: None,
                     }]),
                     ChatChange::Dropdowns(vec![]),
                     ChatChange::Dropdowns(vec![]),

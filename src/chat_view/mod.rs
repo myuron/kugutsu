@@ -2433,6 +2433,8 @@ mod tests {
                     })
                     .collect(),
                 selected,
+                key: None,
+                cycle_key: None,
             }
         }
 

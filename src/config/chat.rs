@@ -2,10 +2,12 @@
 
 use std::time::Duration;
 
+use gpui::Keystroke;
 use mlua::Value;
 
 use super::fields::{Fields, list, value_text};
 use super::lua_type_name;
+use crate::tabs::prefix::{Trigger as KeyTrigger, same_key};
 use crate::chat::{
     Ask, AskOption, Attachment, ChatItem, CompletionItem, DiffItem, Dropdown, DropdownOption,
     Header, TodoItem, TodoStatus, ToolCall, ToolStatus, Trigger, UserMessage, Working,
@@ -101,21 +103,52 @@ pub(super) fn parse_dropdowns(value: &Value) -> Result<Vec<Dropdown>, String> {
         return Ok(Vec::new());
     }
     let mut dropdowns: Vec<Dropdown> = Vec::new();
+    // すべてのドロップダウンの key と cycle_key（同じキーは 1 回だけ）
+    let mut keys: Vec<Keystroke> = Vec::new();
     for (index, entry) in list(value, "dropdowns", "tables")?.iter().enumerate() {
         let path = format!("dropdowns[{}]", index + 1);
-        let dropdown = parse_dropdown(entry, &path)?;
+        let (dropdown, dropdown_keys) = parse_dropdown(entry, &path)?;
         if dropdowns.iter().any(|existing| existing.id == dropdown.id) {
             return Err(format!("{path}.id: '{}' is already used", dropdown.id));
+        }
+        for (name, keystroke) in dropdown_keys {
+            if keys.iter().any(|used| same_key(used, &keystroke)) {
+                return Err(format!(
+                    "{path}.{name}: '{}' is already used",
+                    keystroke.unparse()
+                ));
+            }
+            keys.push(keystroke);
         }
         dropdowns.push(dropdown);
     }
     Ok(dropdowns)
 }
 
-/// ドロップダウン 1 つ（`{ id, options, selected }`）。
-fn parse_dropdown(value: &Value, path: &str) -> Result<Dropdown, String> {
+/// ドロップダウンの `key` か `cycle_key`。gpui のキーの表記（例: "alt-p"）で、prefix の後のキーは使えない。
+fn parse_dropdown_key(
+    fields: &Fields,
+    name: &str,
+    path: &str,
+) -> Result<Option<Keystroke>, String> {
+    let Some(text) = fields.optional_string(name)? else {
+        return Ok(None);
+    };
+    match KeyTrigger::parse(&text).map_err(|error| format!("{path}.{name}: {error}"))? {
+        KeyTrigger::Direct(keystroke) => Ok(Some(keystroke)),
+        KeyTrigger::Prefixed(_) => Err(format!(
+            "{path}.{name}: a key after the prefix is not allowed"
+        )),
+    }
+}
+
+/// ドロップダウン 1 つ（`{ id, options, selected, key, cycle_key }`）。キー（名前と解析したもの）も返す。
+fn parse_dropdown(
+    value: &Value,
+    path: &str,
+) -> Result<(Dropdown, Vec<(&'static str, Keystroke)>), String> {
     let fields = Fields::of(value, path)?;
-    fields.only(&["id", "options", "selected"])?;
+    fields.only(&["id", "options", "selected", "key", "cycle_key"])?;
     let id = one_line_label(fields.string("id")?, &format!("{path}.id"))?;
     let options_path = format!("{path}.options");
     let entries = list(
@@ -145,11 +178,20 @@ fn parse_dropdown(value: &Value, path: &str) -> Result<Dropdown, String> {
             .position(|option| option.value == selected)
             .ok_or_else(|| format!("{path}.selected: '{selected}' is not one of the options"))?,
     };
-    Ok(Dropdown {
+    let key = parse_dropdown_key(&fields, "key", path)?;
+    let cycle_key = parse_dropdown_key(&fields, "cycle_key", path)?;
+    let dropdown = Dropdown {
         id,
         options,
         selected,
-    })
+        key: key.as_ref().map(Keystroke::unparse),
+        cycle_key: cycle_key.as_ref().map(Keystroke::unparse),
+    };
+    let keys = [("key", key), ("cycle_key", cycle_key)]
+        .into_iter()
+        .filter_map(|(name, keystroke)| Some((name, keystroke?)))
+        .collect();
+    Ok((dropdown, keys))
 }
 
 /// ドロップダウンの option。文字列なら value と label の両方になる。value の位置（重複のエラーに使う）も返す。
@@ -967,7 +1009,34 @@ mod tests {
                 })
                 .collect(),
             selected,
+            key: None,
+            cycle_key: None,
         }
+    }
+
+    #[test]
+    fn dropdowns_take_keys() {
+        let keystroke = |text: &str| Some(text.to_string());
+        assert_eq!(
+            with(
+                r#"{
+                  { id = "mode", options = { "default", "plan" }, cycle_key = "shift-tab" },
+                  { id = "model", options = { "opus" }, key = "alt-p", cycle_key = "ctrl-shift-m" },
+                }"#,
+                parse_dropdowns
+            ),
+            Ok(vec![
+                Dropdown {
+                    cycle_key: keystroke("shift-tab"),
+                    ..dropdown("mode", &[("default", "default"), ("plan", "plan")], 0)
+                },
+                Dropdown {
+                    key: keystroke("alt-p"),
+                    cycle_key: keystroke("ctrl-shift-m"),
+                    ..dropdown("model", &[("opus", "opus")], 0)
+                },
+            ])
+        );
     }
 
     #[test]
@@ -1090,6 +1159,31 @@ mod tests {
             (
                 r#"{ { id = "a", options = { "x" }, selected = "y" } }"#,
                 "dropdowns[1].selected: 'y' is not one of the options",
+            ),
+            (
+                r#"{ { id = "a", options = { "x" }, key = 1 } }"#,
+                "dropdowns[1].key: expected string, got number",
+            ),
+            (
+                r#"{ { id = "a", options = { "x" }, key = "" } }"#,
+                "dropdowns[1].key: invalid key \"\"",
+            ),
+            (
+                r#"{ { id = "a", options = { "x" }, cycle_key = "ctrl-" } }"#,
+                "dropdowns[1].cycle_key: invalid key \"ctrl-\"",
+            ),
+            (
+                r#"{ { id = "a", options = { "x" }, key = "<prefix>m" } }"#,
+                "dropdowns[1].key: a key after the prefix is not allowed",
+            ),
+            (
+                r#"{ { id = "a", options = { "x" }, key = "alt-m", cycle_key = "alt-m" } }"#,
+                "dropdowns[1].cycle_key: 'alt-m' is already used",
+            ),
+            (
+                r#"{ { id = "a", options = { "x" }, cycle_key = "shift-tab" },
+                     { id = "b", options = { "y" }, key = "shift-tab" } }"#,
+                "dropdowns[2].key: 'shift-tab' is already used",
             ),
         ] {
             assert_eq!(

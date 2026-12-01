@@ -22,7 +22,7 @@ issue・PR・CI はこのリポジトリの upstream（フォークならフォ�
 gh repo view --json nameWithOwner,parent --jq 'if .parent then .parent.owner.login + "/" + .parent.name else .nameWithOwner end'
 ```
 
-upstream のチェックアウトでは自分自身（例: `myuron/kugutsu`）、フォークでは直接の親が出る。以降、issue・PR・CI を扱う `gh` コマンド（`gh issue` / `gh pr` / `gh run`）には必ず `-R <upstream>` を付ける。付けないと、フォークでは issue が無効なフォーク自身や、CI の走らないフォーク側を見てしまう。
+upstream のチェックアウトでは自分自身（例: `myuron/kugutsu`）、フォークでは直接の親が出る。引数無しの `gh repo view` が `upstream` という名前の git リモートや `gh repo set-default` で upstream に解決されても、upstream の `parent` は無いので結果は同じになる。何も出なければ（認証切れ、origin が GitHub でない、など）進めずに原因を調べ、解決できなければユーザーに相談する。以降、issue・PR・CI を扱う `gh` コマンド（`gh issue` / `gh pr` / `gh run`）には必ず `-R <upstream>` を付ける。付けないと、フォークでは issue が無効なフォーク自身や、CI の走らないフォーク側を見てしまう。
 
 ### issue を読む
 
@@ -153,11 +153,15 @@ nix flake check
 git push -u origin <branch>
 ```
 
-PR の head に使う push 先の owner を `origin` から求め、`<push-owner>` とする（フォークなら自分のアカウント、upstream のチェックアウトなら upstream の owner）。引数無しの `gh repo view` は、`upstream` という名前の git リモートや `gh repo set-default` があると upstream を返し、push 先と食い違うので使わない。何も出なければ（認証切れ、origin が GitHub でない、など）進めずに原因を調べる。
+PR の head に使う push 先の owner を `origin` から求め、`<push-owner>` とする。
 
 ```bash
 gh repo view "$(git remote get-url origin)" --json owner --jq .owner.login
 ```
+
+- フォークなら自分のアカウント、upstream のチェックアウトなら upstream の owner が出る
+- ここでは引数無しの `gh repo view` を使わない。`upstream` という名前の git リモートや `gh repo set-default` があると upstream の owner を返し、push 先と食い違う
+- 何も出なければ（認証切れ、origin が GitHub でない、など）進めずに原因を調べ、解決できなければユーザーに相談する
 
 PR を作る。
 
@@ -165,7 +169,7 @@ PR を作る。
 gh pr create -R <upstream> --head <push-owner>:<branch> --title "<Conventional Commits 形式の英語の件名> (#<issue番号>)" --body-file <本文ファイル>
 ```
 
-gh の `--head <owner>:<branch>` は organization 所有のフォークを扱えない。そのために失敗したら、進めずにユーザーに相談する。
+gh の `--head <owner>:<branch>` は organization 所有のフォークを扱えない（「止まるとき」を参照）。
 
 PR 本文は英語で、次の形にする。
 
@@ -212,3 +216,5 @@ PR はマージしない。マージはユーザーが行う。worktree はマ�
 - issue の要求が既存の設計と衝突し、issue の範囲を超えた変更が必要になる
 - レビューが 5 ラウンドを超えても must が 0 にならない（指摘が堂々巡りしている、レビュアー同士の要求が矛盾しているなど）
 - CI の失敗が変更と関係なく、自分では直せない
+- `<upstream>` や `<push-owner>` を求めるコマンドが何も出さず、原因を解決できない
+- 手順 7 の PR 作成が、`--head <owner>:<branch>` で organization 所有のフォークを扱えないために失敗した

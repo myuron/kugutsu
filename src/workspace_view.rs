@@ -3261,8 +3261,13 @@ mod tests {
         cx: &mut VisualTestContext,
         expected: &[&str],
     ) {
-        wait_until(cx, |cx| {
-            workspace.read_with(cx, |w, cx| w.workspace_labels(cx)) == expected
+        wait_for(cx, |cx| {
+            let labels = workspace.read_with(cx, |w, cx| w.workspace_labels(cx));
+            if labels == expected {
+                Ok(())
+            } else {
+                Err(format!("with labels {labels:?}, expected {expected:?}"))
+            }
         });
     }
 
@@ -4205,14 +4210,24 @@ mod tests {
         cx: &mut VisualTestContext,
         mut done: impl FnMut(&mut VisualTestContext) -> bool,
     ) {
+        wait_for(cx, |cx| done(cx).then_some(()).ok_or_else(String::new));
+    }
+
+    /// [`wait_until`] と同じく待つ。`check` は済んでいなければ今の様子を返し、時間切れのときに
+    /// それを表示する。
+    fn wait_for(
+        cx: &mut VisualTestContext,
+        mut check: impl FnMut(&mut VisualTestContext) -> Result<(), String>,
+    ) {
         cx.executor().allow_parking();
         let start = std::time::Instant::now();
         loop {
             cx.run_until_parked();
-            if done(cx) {
-                return;
-            }
-            assert!(start.elapsed() < Duration::from_secs(10), "timed out");
+            let Err(state) = check(cx) else { return };
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "timed out {state}"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }

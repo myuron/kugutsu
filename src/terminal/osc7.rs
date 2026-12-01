@@ -237,4 +237,18 @@ mod tests {
         let output = b"\x1b]7;file:///bad%zz\x07\x1b]7;http://h/x\x07\x1b]7;file:///ok\x07";
         assert_eq!(scan(&[output]), paths(&["/ok"]));
     }
+
+    #[test]
+    fn scanner_limits_the_length_of_urls_with_semicolons() {
+        // `;` で分かれていても、つなぎ直した長さで上限を見る
+        let url = |len: usize| {
+            let prefix = "file:///a;b;";
+            format!("{prefix}{}", "c".repeat(len - prefix.len()))
+        };
+        let (fits, too_long) = (url(MAX_URL_LEN), url(MAX_URL_LEN + 1));
+        let output = format!("\x1b]7;{fits}\x07\x1b]7;{too_long}\x07");
+        let found = scan(&[output.as_bytes()]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0], parse_url(fits.as_bytes()).unwrap());
+    }
 }

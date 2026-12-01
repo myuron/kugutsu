@@ -5181,6 +5181,34 @@ mod tests {
         }
 
         #[gpui::test]
+        fn removing_a_chip_focuses_the_pane_and_submit_reports_the_rest(cx: &mut TestAppContext) {
+            let (workspace, cx) = open_workspace_with_init_lua(
+                cx,
+                r#"log = ""
+                v = kugutsu.view.open({
+                  kind = "chat",
+                  on_submit = function(text, attachments)
+                    log = log .. "submit:" .. text
+                    for _, attachment in ipairs(attachments) do
+                      log = log .. ":" .. attachment.label .. "=" .. attachment.value
+                    end
+                    log = log .. ";"
+                  end,
+                })
+                v:attach("a.rs")
+                v:attach({ label = "b.rs", value = "src/b.rs" })"#,
+            );
+            // フォーカスが外れていても、× のクリックはペインまで届いて入力欄にフォーカスを戻す
+            cx.update(|window, _| window.blur());
+            cx.run_until_parked();
+            click(cx, "chat-composer-chip-1-remove");
+            cx.simulate_keystrokes("h i enter");
+            cx.run_until_parked();
+            assert_eq!(lua_text(&workspace, cx, "log"), "submit:hi:b.rs=src/b.rs;");
+            assert!(!is_rendered(cx, "chat-composer-chips"));
+        }
+
+        #[gpui::test]
         fn asks_are_answered_from_the_keyboard(cx: &mut TestAppContext) {
             let (workspace, cx) = open_workspace_with_init_lua(
                 cx,

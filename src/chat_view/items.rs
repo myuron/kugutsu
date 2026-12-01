@@ -60,14 +60,7 @@ impl ChatView {
         let ui = &self.colors;
         let chips = message.attachments.iter().enumerate().map(|(index, name)| {
             tagged(
-                div()
-                    .px(px(6.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(ui.raised_background))
-                    .font_family(self.mono.clone())
-                    .text_size(px(self.font_size * SMALL))
-                    .text_color(rgb(ui.inactive_foreground))
-                    .child(name.clone()),
+                self.chip().child(name.clone()),
                 format!("{prefix}-chip-{}:{name}", index + 1),
             )
         });

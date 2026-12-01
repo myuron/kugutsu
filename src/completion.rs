@@ -209,7 +209,7 @@ impl CompletionMenu {
     }
 }
 
-/// 語 `token` を `label` の候補で置き換える編集。
+/// 候補を選んだときの語 `token` の編集（[`accept`] で置き換える、[`remove`] で消す）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Accept {
     /// 置き換える範囲。
@@ -237,6 +237,23 @@ pub fn accept(text: &str, token: &Token, label: &str) -> Accept {
         range: token.range.clone(),
         text: replacement,
         cursor,
+    }
+}
+
+/// 語全体を消す（`@` の候補をチップにするとき）。続きが（改行でない）空白なら 1 つ一緒に消し、
+/// 空白が二重に残らないようにする（語の前は行頭か空白なので）。カーソルは語のあった位置。
+pub fn remove(text: &str, token: &Token) -> Accept {
+    let mut end = token.range.end;
+    if let Some(space) = text[end..].chars().next()
+        && space.is_whitespace()
+        && space != '\n'
+    {
+        end += space.len_utf8();
+    }
+    Accept {
+        range: token.range.start..end,
+        text: String::new(),
+        cursor: token.range.start,
     }
 }
 
@@ -487,5 +504,35 @@ mod tests {
                 cursor: "@日本.md ".len(),
             }
         );
+    }
+
+    /// `text` のカーソル `cursor` の語を消した後の文字列とカーソル。
+    fn removed(text: &str, cursor: usize) -> (String, usize) {
+        let token = token_at(text, cursor).unwrap();
+        let edit = remove(text, &token);
+        assert!(edit.text.is_empty());
+        let mut text = text.to_string();
+        text.replace_range(edit.range, "");
+        (text, edit.cursor)
+    }
+
+    #[test]
+    fn removing_drops_the_token_and_one_following_space() {
+        // 文の途中: 後ろの空白を 1 つ一緒に消す
+        assert_eq!(removed("fix @sr now", 7), ("fix now".into(), 4));
+        // 行頭
+        assert_eq!(removed("@sr now", 3), ("now".into(), 0));
+        // 行末
+        assert_eq!(removed("fix @sr", 7), ("fix ".into(), 4));
+        // 後ろが改行なら改行は残す
+        assert_eq!(removed("fix @sr\nnow", 7), ("fix \nnow".into(), 4));
+        assert_eq!(removed("a\n@", 3), ("a\n".into(), 2));
+        // カーソルが語の途中でも語全体
+        assert_eq!(removed("@src x", 3), ("x".into(), 0));
+        // 空白は 1 つだけ
+        assert_eq!(removed("@sr  now", 3), (" now".into(), 0));
+        // 全角スペースとタブ（マルチバイトの空白も 1 文字分）
+        assert_eq!(removed("fix @sr\u{3000}now", 7), ("fix now".into(), 4));
+        assert_eq!(removed("@sr\tnow", 3), ("now".into(), 0));
     }
 }

@@ -58,6 +58,7 @@ icons! {
     ChevronLeft => "chevron-left",
     ChevronRight => "chevron-right",
     Keyboard => "keyboard",
+    Close => "close",
 }
 
 /// Agent の状態を表すアイコン。色だけでなく形でも区別できるようにする。

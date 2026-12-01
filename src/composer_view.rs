@@ -30,11 +30,14 @@ const NEWLINE_SELECTION_WIDTH: f32 = 4.0;
 const SELECTION_OPACITY: f32 = 0.35;
 
 /// 入力欄が親に知らせること。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerEvent {
     /// Enter が押された（空や空白だけでも）。送るかどうかは受け取った側が決め、
     /// 送るなら [`ComposerView::take`] で中身を取り出す。
     Submit,
+    /// `@` の補完で、この label のファイルが選ばれた。入力欄は語を消しただけで、
+    /// どう扱うか（チップにするなど）は受け取った側が決める。
+    FilePicked(String),
 }
 
 /// 補完のポップアップの 1 行（親が描く）。
@@ -442,11 +445,13 @@ impl ComposerView {
         }
     }
 
-    /// 補完のポップアップに見せる行。開いていなければ `None`。
-    pub fn completion_rows(&self) -> Option<Vec<CompletionRow>> {
+    /// 補完のポップアップの trigger と、見せる行。開いていなければ `None`。
+    pub fn completion_rows(&self) -> Option<(Trigger, Vec<CompletionRow>)> {
         let menu = self.completion_menu.as_ref()?;
-        let items = self.completions.items(menu.token().trigger);
-        Some(
+        let trigger = menu.token().trigger;
+        let items = self.completions.items(trigger);
+        Some((
+            trigger,
             menu.visible()
                 .map(|index| {
                     let item = &items[menu.matches()[index]];
@@ -458,7 +463,7 @@ impl ComposerView {
                     }
                 })
                 .collect(),
-        )
+        ))
     }
 
     /// ポップアップの一致した label と選んでいる番号（テスト用）。
@@ -474,17 +479,28 @@ impl ComposerView {
         Some((labels, menu.selected()))
     }
 
-    /// ポップアップの `index` 番目（一致の中の番号）の候補で語を置き換える。開いていないか、
-    /// 範囲外なら何もしない（描いた後に候補が変わった場合）。
+    /// ポップアップの `index` 番目（一致の中の番号）の候補を選ぶ。`/` は語を候補で置き換え、
+    /// `@` は語を消して [`ComposerEvent::FilePicked`] で知らせる。開いていないか、範囲外なら
+    /// 何もしない（描いた後に候補が変わった場合）。
     pub fn accept_completion(&mut self, index: usize, cx: &mut Context<Self>) {
         let (Some(menu), Some(label)) = (&self.completion_menu, self.completion_label(index))
         else {
             return;
         };
-        let edit = completion::accept(self.buffer.text(), menu.token(), label);
+        let token = menu.token();
+        let (edit, picked) = match token.trigger {
+            Trigger::Command => (completion::accept(self.buffer.text(), token, label), None),
+            Trigger::File => (
+                completion::remove(self.buffer.text(), token),
+                Some(label.to_string()),
+            ),
+        };
         self.buffer.replace(edit.range, &edit.text);
         self.buffer.move_to(edit.cursor, false);
         self.edited(cx);
+        if let Some(label) = picked {
+            cx.emit(ComposerEvent::FilePicked(label));
+        }
     }
 
     /// ポップアップの `index` 番目（一致の中の番号）の候補の label。
@@ -494,12 +510,16 @@ impl ComposerView {
         Some(&self.completions.items(menu.token().trigger)[item].label)
     }
 
-    /// 語が、選んでいる候補をすでに入れたものと同じか（大文字小文字も区別する）。
-    fn token_is_selected_candidate(&self) -> bool {
+    /// 語が、選んでいる `/` の候補をすでに入れたものと同じか（大文字小文字も区別する）。
+    /// `@` は本文に残さず選ぶので、同じでも false。
+    fn token_is_selected_command(&self) -> bool {
         let Some(menu) = &self.completion_menu else {
             return false;
         };
         let token = menu.token();
+        if token.trigger != Trigger::Command {
+            return false;
+        }
         let typed = self.buffer.text()[token.range.clone()].strip_prefix(token.trigger.as_char());
         matches!(
             (typed, self.completion_label(menu.selected())),
@@ -567,8 +587,8 @@ impl ComposerView {
             Some(EditKey::Up { extend: false }) => menu.select_previous(),
             Some(EditKey::Down { extend: false }) => menu.select_next(),
             Some(EditKey::Tab) => self.accept_completion(selected, cx),
-            // 語が選んだ候補そのものなら、入れずに送る
-            Some(EditKey::Submit) if !self.token_is_selected_candidate() => {
+            // 語が選んだコマンドそのものなら、入れずに送る
+            Some(EditKey::Submit) if !self.token_is_selected_command() => {
                 self.accept_completion(selected, cx)
             }
             _ => return false,
@@ -1495,14 +1515,32 @@ mod tests {
         let submitted = Rc::new(RefCell::new(Vec::new()));
         let sink = submitted.clone();
         cx.update(|_, cx| {
-            cx.subscribe(composer, move |composer, event, cx| match event {
-                ComposerEvent::Submit => {
+            cx.subscribe(composer, move |composer, event, cx| {
+                if *event == ComposerEvent::Submit {
                     sink.borrow_mut().push(composer.read(cx).text().to_string())
                 }
             })
             .detach()
         });
         submitted
+    }
+
+    /// `@` の候補で選ばれたファイルの label を集める。
+    fn picked(
+        composer: &Entity<ComposerView>,
+        cx: &mut VisualTestContext,
+    ) -> Rc<RefCell<Vec<String>>> {
+        let picked = Rc::new(RefCell::new(Vec::new()));
+        let sink = picked.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(composer, move |_, event, _| {
+                if let ComposerEvent::FilePicked(label) = event {
+                    sink.borrow_mut().push(label.clone())
+                }
+            })
+            .detach()
+        });
+        picked
     }
 
     fn shows_placeholder(composer: &Entity<ComposerView>, cx: &mut VisualTestContext) -> bool {
@@ -2244,8 +2282,9 @@ mod tests {
         }
 
         #[gpui::test]
-        fn up_and_down_choose_and_tab_inserts(cx: &mut TestAppContext) {
+        fn up_and_down_choose_and_tab_picks_a_file(cx: &mut TestAppContext) {
             let (composer, cx) = open_with_items(cx);
+            let picked = picked(&composer, cx);
             type_text(&composer, cx, "a\n@");
             let before = cursor(&composer, cx);
             keys(cx, "down down up");
@@ -2257,12 +2296,67 @@ mod tests {
             keys(cx, "down down");
             assert_eq!(menu(&composer, cx).unwrap().1, 1);
             keys(cx, "tab");
-            assert_eq!(text(&composer, cx), "a\n@src/lib.rs ");
-            assert_eq!(cursor(&composer, cx), "a\n@src/lib.rs ".len());
+            // `@` の候補は本文に入れずに知らせ、語を消す
+            assert_eq!(*picked.borrow(), ["src/lib.rs"]);
+            assert_eq!(text(&composer, cx), "a\n");
+            assert_eq!(cursor(&composer, cx), 2);
             assert!(!is_open(&composer, cx));
             // ポップアップが無いときの Tab は何もしない
             keys(cx, "tab");
-            assert_eq!(text(&composer, cx), "a\n@src/lib.rs ");
+            assert_eq!(text(&composer, cx), "a\n");
+            assert_eq!(picked.borrow().len(), 1);
+            // 処理したキーは親へ伝播させない
+            assert!(!bubbled(cx).iter().any(|key| key == "tab"));
+        }
+
+        #[gpui::test]
+        fn picking_a_file_removes_the_whole_token_and_one_space(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            let picked = picked(&composer, cx);
+            type_text(&composer, cx, "fix @src now");
+            // カーソルを語の途中（`@sr|c`）へ
+            keys(cx, "left left left left left");
+            assert!(is_open(&composer, cx));
+            keys(cx, "enter");
+            assert_eq!(*picked.borrow(), ["src/main.rs"]);
+            assert_eq!(text(&composer, cx), "fix now");
+            assert_eq!(cursor(&composer, cx), 4);
+            // 全角スペースの前でも、カーソルは文字の境界に置かれる
+            composer.update(cx, |composer, cx| composer.set_text(String::new(), cx));
+            type_text(&composer, cx, "@sr\u{3000}x");
+            keys(cx, "left left");
+            composer.update(cx, |composer, cx| composer.accept_completion(1, cx));
+            assert_eq!(*picked.borrow(), ["src/main.rs", "src/lib.rs"]);
+            assert_eq!(text(&composer, cx), "x");
+            assert_eq!(cursor(&composer, cx), 0);
+        }
+
+        #[gpui::test]
+        fn a_new_trigger_after_picking_opens_the_menu(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            type_text(&composer, cx, "@sr");
+            keys(cx, "tab");
+            assert_eq!(text(&composer, cx), "");
+            type_text(&composer, cx, "@");
+            assert!(is_open(&composer, cx));
+        }
+
+        #[gpui::test]
+        fn enter_picks_a_file_that_is_already_typed(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            let submitted = submitted(&composer, cx);
+            let picked = picked(&composer, cx);
+            // `/` と違い、語が候補そのものでも送らずに選ぶ
+            type_text(&composer, cx, "@src/main.rs");
+            keys(cx, "enter");
+            assert!(submitted.borrow().is_empty());
+            assert_eq!(*picked.borrow(), ["src/main.rs"]);
+            assert_eq!(text(&composer, cx), "");
+            // Esc で閉じた後の Enter は本文のまま送る
+            type_text(&composer, cx, "@src/main.rs");
+            keys(cx, "escape enter");
+            assert_eq!(*submitted.borrow(), ["@src/main.rs"]);
+            assert_eq!(picked.borrow().len(), 1);
         }
 
         #[gpui::test]
@@ -2323,15 +2417,15 @@ mod tests {
         #[gpui::test]
         fn deleting_after_the_cursor_keeps_the_whole_token_replaced(cx: &mut TestAppContext) {
             let (composer, cx) = open(cx);
-            set_items(&composer, cx, Trigger::File, &["food"]);
-            type_text(&composer, cx, "@foo");
+            set_items(&composer, cx, Trigger::Command, &["food"]);
+            type_text(&composer, cx, "/foo");
             keys(cx, "left");
             assert!(is_open(&composer, cx));
             // 語の先頭と query は同じまま、語の後ろだけが短くなる
             keys(cx, "delete");
-            assert_eq!(text(&composer, cx), "@fo");
+            assert_eq!(text(&composer, cx), "/fo");
             keys(cx, "tab");
-            assert_eq!(text(&composer, cx), "@food ");
+            assert_eq!(text(&composer, cx), "/food ");
         }
 
         #[gpui::test]
@@ -2493,11 +2587,14 @@ mod tests {
         #[gpui::test]
         fn accepting_an_index_out_of_range_does_nothing(cx: &mut TestAppContext) {
             let (composer, cx) = open_with_items(cx);
+            let picked = picked(&composer, cx);
             type_text(&composer, cx, "@");
             composer.update(cx, |composer, cx| composer.accept_completion(9, cx));
             assert_eq!(text(&composer, cx), "@");
+            assert!(picked.borrow().is_empty());
             composer.update(cx, |composer, cx| composer.accept_completion(2, cx));
-            assert_eq!(text(&composer, cx), "@README.md ");
+            assert_eq!(*picked.borrow(), ["README.md"]);
+            assert_eq!(text(&composer, cx), "");
         }
 
         #[gpui::test]
@@ -2520,9 +2617,10 @@ mod tests {
             for _ in 0..8 {
                 keys(cx, "down");
             }
-            let rows = composer
+            let (trigger, rows) = composer
                 .read_with(cx, |composer, _| composer.completion_rows())
                 .unwrap();
+            assert_eq!(trigger, Trigger::File);
             let shown: Vec<_> = rows
                 .iter()
                 .map(|row| (row.index, row.label.to_string(), row.selected))
@@ -2532,9 +2630,10 @@ mod tests {
             assert_eq!(shown[7], (8, "f8".into(), true));
             composer.update(cx, |composer, cx| composer.set_text(String::new(), cx));
             type_text(&composer, cx, "/");
-            let rows = composer
+            let (trigger, rows) = composer
                 .read_with(cx, |composer, _| composer.completion_rows())
                 .unwrap();
+            assert_eq!(trigger, Trigger::Command);
             assert_eq!(rows[0].detail, Some("Summarize".into()));
         }
     }

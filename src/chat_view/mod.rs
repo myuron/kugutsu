@@ -5,13 +5,13 @@
 //! [`ChatEvent`] として emit し、ワークスペースが Lua のコールバックに渡す。
 
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     KeyDownEvent, ListAlignment, ListState, MouseButton, Render, SharedString, Subscription,
     Window, div, list, prelude::*, px, relative, rgb, svg,
 };
 
 use crate::chat::transcript::{ListSplice, Transcript};
-use crate::chat::{Ask, AskId, ChatChange, ChatEvent, Header, ItemId};
+use crate::chat::{Ask, AskId, Attachment, ChatChange, ChatEvent, Header, ItemId, Trigger};
 use crate::composer_view::{CompletionRow, ComposerEvent, ComposerView};
 use crate::config::Config;
 use crate::font::resolve_family;
@@ -92,6 +92,8 @@ pub struct ChatView {
     message_option: Option<usize>,
     /// リクエストに答える間、退避しておく本文（答え終えたら入力欄に戻す）。
     draft: String,
+    /// 入力欄のチップ。本文を書いているとき（Normal）だけ出し、送ると空にする。
+    attachments: Vec<Attachment>,
     /// reload で Lua から切り離された。
     detached: bool,
     _composer_events: Subscription,
@@ -108,6 +110,14 @@ impl ChatView {
         let composer = cx.new(|cx| ComposerView::new(config, window, cx));
         let composer_events = cx.subscribe(&composer, |this, _, event, cx| match event {
             ComposerEvent::Submit => this.submit(cx),
+            // `@` で選んだファイルはチップにする（value は label そのまま。使い方はプラグインが決める）
+            ComposerEvent::FilePicked(label) => this.attach(
+                Attachment {
+                    label: label.clone(),
+                    value: label.clone(),
+                },
+                cx,
+            ),
         });
         let mut this = Self {
             colors: config.theme.ui.clone(),
@@ -120,6 +130,7 @@ impl ChatView {
             composer_mode: ComposerMode::Normal,
             message_option: None,
             draft: String::new(),
+            attachments: Vec::new(),
             detached: false,
             _composer_events: composer_events,
             #[cfg(test)]
@@ -150,14 +161,18 @@ impl ChatView {
 
     /// Lua から頼まれた変更を当てる。
     pub fn apply_change(&mut self, change: ChatChange, cx: &mut Context<Self>) {
-        // 補完の候補は入力欄のもの（transcript もリクエストも変わらない）
-        if let ChatChange::Completions { trigger, items } = change {
-            self.composer.update(cx, |composer, cx| {
-                composer.set_completions(trigger, items, cx)
-            });
-            cx.notify();
-            return;
-        }
+        // 補完の候補とチップは入力欄のもの（transcript もリクエストも変わらない）
+        let change = match change {
+            ChatChange::Completions { trigger, items } => {
+                self.composer.update(cx, |composer, cx| {
+                    composer.set_completions(trigger, items, cx)
+                });
+                cx.notify();
+                return;
+            }
+            ChatChange::Attach(attachment) => return self.attach(attachment, cx),
+            change => change,
+        };
         let now = cx.background_executor().now();
         let shown_ask = self.transcript.front_ask().map(|(id, _)| id);
         if let Some(splice) = self.transcript.apply(change, now) {
@@ -204,6 +219,10 @@ impl ChatView {
         use ComposerMode::*;
         let mode = self.current_composer_mode();
         let from = std::mem::replace(&mut self.composer_mode, mode);
+        // 切り離したらチップも捨てる（それ以外は本文の退避と違い、隠すだけで持ち続ける）
+        if mode == Detached {
+            self.attachments.clear();
+        }
         let draft = &mut self.draft;
         self.composer.update(cx, |composer, cx| {
             match (from, mode) {
@@ -340,19 +359,41 @@ impl ChatView {
             return;
         }
         let blank = self.composer.read(cx).text().trim().is_empty();
-        if self.message_option.is_none() && blank {
+        // 本文が空白だけでも、チップがあれば送る
+        if self.message_option.is_none() && blank && self.attachments.is_empty() {
             return;
         }
         let text = self.composer.update(cx, |composer, cx| composer.take(cx));
         match self.message_option {
+            // リクエストへのメッセージにはチップを付けない（本文と一緒に送るまで残す）
             Some(option) => self.answer(option, (!blank).then_some(text), cx),
             None => {
                 cx.emit(ChatEvent::Submit {
                     text,
-                    attachments: Vec::new(),
+                    attachments: std::mem::take(&mut self.attachments),
                 });
                 cx.notify();
             }
+        }
+    }
+
+    /// チップを末尾に足す。同じ value のチップがあれば何もしない。
+    fn attach(&mut self, attachment: Attachment, cx: &mut Context<Self>) {
+        if self
+            .attachments
+            .iter()
+            .all(|existing| existing.value != attachment.value)
+        {
+            self.attachments.push(attachment);
+            cx.notify();
+        }
+    }
+
+    /// `index` 番目（0 始まり）のチップを外す。範囲外なら何もしない（描いた後に変わった場合）。
+    fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.attachments.len() {
+            self.attachments.remove(index);
+            cx.notify();
         }
     }
 
@@ -603,28 +644,34 @@ impl ChatView {
     }
 
     /// 入力欄の枠と案内の行。`text` は入力欄（案内のプレースホルダは入力欄が出す）。
-    /// `completions` は補完のポップアップの行で、枠のすぐ上に重ねる。
+    /// `completions` は補完のポップアップの trigger と行で、枠のすぐ上に重ねる。
+    /// チップは本文の上に並べる（枠が上へ伸び、本文の位置は動かない）。
     fn render_composer(
         &self,
         text: impl IntoElement,
-        completions: Option<Vec<CompletionRow>>,
+        completions: Option<(Trigger, Vec<CompletionRow>)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ui = &self.colors;
         let small = px(self.font_size * SMALL);
         let state = self.composer_mode.marker();
-        let (hint, hint_name) = if completions.is_some() {
-            (
+        let (hint, hint_name) = match &completions {
+            Some((Trigger::Command, _)) => (
                 "↑↓ to choose · Tab or Enter to insert · Esc to close",
                 "completion",
-            )
-        } else {
-            (
+            ),
+            Some((Trigger::File, _)) => (
+                "↑↓ to choose · Tab or Enter to attach · Esc to close",
+                "attach",
+            ),
+            None => (
                 "Enter to send · Shift+Enter for a new line · Esc to interrupt",
                 "normal",
-            )
+            ),
         };
-        let popup = completions.map(|rows| self.render_completions(rows, cx));
+        let popup = completions.map(|(_, rows)| self.render_completions(rows, cx));
+        let chips = (self.composer_mode == ComposerMode::Normal && !self.attachments.is_empty())
+            .then(|| self.render_attachments(cx));
         div()
             .flex_none()
             .px(px(TRANSCRIPT_PADDING))
@@ -642,6 +689,7 @@ impl ChatView {
                     .border_1()
                     .border_color(rgb(ui.strong_border))
                     .children(popup)
+                    .children(chips)
                     .child(text)
                     .child(
                         div()
@@ -657,6 +705,67 @@ impl ChatView {
                 state.to_string(),
             ))
             .into_any_element()
+    }
+
+    /// チップの土台（transcript の user のチップと入力欄のチップで共用する）。
+    fn chip(&self) -> Div {
+        div()
+            .px(px(6.0))
+            .rounded(px(4.0))
+            .bg(rgb(self.colors.raised_background))
+            .font_family(self.mono.clone())
+            .text_size(px(self.font_size * SMALL))
+            .text_color(rgb(self.colors.inactive_foreground))
+    }
+
+    /// 入力欄のチップの行。label は枠の幅で切り、右の × で外す。
+    fn render_attachments(&self, cx: &mut Context<Self>) -> AnyElement {
+        let icon_size = px(self.font_size * SMALL);
+        let chips = self
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| {
+                let number = index + 1;
+                let remove = tagged(
+                    div()
+                        .id(("chat-composer-chip-remove", index))
+                        .flex_none()
+                        .cursor_pointer()
+                        .child(
+                            svg()
+                                .path(Icon::Close.path())
+                                .size(icon_size)
+                                .text_color(rgb(self.colors.inactive_foreground)),
+                        )
+                        // 伝播は止めない（外側のペインのクリックで、ペインと入力欄にフォーカスが入る）
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.remove_attachment(index, cx)),
+                        ),
+                    format!("chat-composer-chip-{number}-remove"),
+                );
+                tagged(
+                    self.chip()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .min_w(px(0.0))
+                        .max_w_full()
+                        .child(
+                            div()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .child(attachment.label.clone()),
+                        )
+                        .child(remove),
+                    format!("chat-composer-chip-{number}:{}", attachment.label),
+                )
+            });
+        tagged(
+            div().flex().flex_wrap().gap(px(6.0)).children(chips),
+            "chat-composer-chips".into(),
+        )
+        .into_any_element()
     }
 
     /// 補完のポップアップ。transcript の上に重なるので、クリックとホイールを下へ通さない。
@@ -816,8 +925,8 @@ mod tests {
 
     use super::*;
     use crate::chat::{
-        Ask, AskOption, ChatItem, DiffItem, Header, ItemId, TodoItem, TodoStatus, ToolCall,
-        ToolStatus, UserMessage, Working,
+        Ask, AskOption, Attachment, ChatItem, DiffItem, Header, ItemId, TodoItem, TodoStatus,
+        ToolCall, ToolStatus, UserMessage, Working,
     };
     use crate::test_support::{is_rendered, selector};
     use gpui::EntityInputHandler;
@@ -1836,7 +1945,7 @@ mod tests {
         }
 
         #[gpui::test]
-        fn clicking_a_row_inserts_it_and_keeps_typing(cx: &mut TestAppContext) {
+        fn clicking_a_row_attaches_it_and_keeps_typing(cx: &mut TestAppContext) {
             let (view, _, cx) = open_chat(cx);
             let names: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1848,9 +1957,39 @@ mod tests {
                 type_text(cx, "down");
             }
             click(cx, "chat-completion-row:8:f8".into());
-            assert_eq!(composer(&view, cx), "@f8 ");
+            assert_eq!(composer(&view, cx), "");
+            assert!(rendered(cx, "chat-composer-chip-1:f8".into()));
             input(cx, "x");
-            assert_eq!(composer(&view, cx), "@f8 x");
+            assert_eq!(composer(&view, cx), "x");
+        }
+
+        #[gpui::test]
+        fn picking_a_file_with_keys_attaches_it(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            completions(&view, cx, Trigger::File, &["src/main.rs", "src/lib.rs"]);
+            input(cx, "see @ma");
+            assert!(rendered(cx, "chat-composer-hint:attach".into()));
+            type_text(cx, "enter");
+            assert_eq!(composer(&view, cx), "see ");
+            assert!(rendered(cx, "chat-composer-chip-1:src/main.rs".into()));
+            assert!(rendered(cx, "chat-composer-hint:normal".into()));
+            // 同じファイルをもう一度選ぶと、語は消えるがチップは 1 つのまま
+            input(cx, "@ma");
+            type_text(cx, "tab");
+            assert_eq!(composer(&view, cx), "see ");
+            assert!(!rendered(cx, "chat-composer-chip-2:src/main.rs".into()));
+            // value は label そのまま
+            type_text(cx, "enter");
+            assert_eq!(
+                *events.borrow(),
+                [ChatEvent::Submit {
+                    text: "see ".into(),
+                    attachments: vec![Attachment {
+                        label: "src/main.rs".into(),
+                        value: "src/main.rs".into(),
+                    }],
+                }]
+            );
         }
 
         #[gpui::test]
@@ -1956,6 +2095,234 @@ mod tests {
             input(cx, "/");
             completions(&view, cx, Trigger::Command, &[]);
             assert!(!rendered(cx, "chat-completions".into()));
+        }
+    }
+
+    mod attachments {
+        use super::*;
+        use crate::chat::Trigger;
+
+        fn attachment(label: &str, value: &str) -> Attachment {
+            Attachment {
+                label: label.into(),
+                value: value.into(),
+            }
+        }
+
+        fn attach(view: &Entity<ChatView>, cx: &mut VisualTestContext, label: &str, value: &str) {
+            apply(view, cx, ChatChange::Attach(attachment(label, value)));
+        }
+
+        fn input(cx: &mut VisualTestContext, text: &str) {
+            cx.simulate_input(text);
+            cx.run_until_parked();
+        }
+
+        fn composer(view: &Entity<ChatView>, cx: &mut VisualTestContext) -> String {
+            view.read_with(cx, |view, cx| view.composer(cx))
+        }
+
+        fn chip(index: usize, label: &str) -> String {
+            format!("chat-composer-chip-{index}:{label}")
+        }
+
+        #[gpui::test]
+        fn chips_sit_above_the_text_inside_the_frame(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_chat(cx);
+            input(cx, "hi");
+            let text = "chat-composer-text:hi".to_string();
+            let text_before = bounds(cx, text.clone());
+            let frame_before = bounds(cx, "chat-composer-enabled".into());
+            attach(&view, cx, "main.rs", "src/main.rs");
+            let chip = bounds(cx, chip(1, "main.rs"));
+            let frame = bounds(cx, "chat-composer-enabled".into());
+            let text_after = bounds(cx, text);
+            assert!(chip.bottom() <= text_after.top());
+            assert!(frame.top() <= chip.top() && chip.right() <= frame.right());
+            // 枠は上へ伸び、本文（と IME の候補窓）の位置は動かない（チップの行の高さが端数のとき、
+            // レイアウトの丸めで 1px 未満ずれることはある）
+            assert!((text_after.bottom() - text_before.bottom()).abs() < gpui::px(1.0));
+            assert_eq!(frame.bottom(), frame_before.bottom());
+            assert!(frame.top() < frame_before.top());
+            assert!(drawn(cx, "chat-composer-chip-1-remove".into()));
+        }
+
+        #[gpui::test]
+        fn no_chip_row_without_chips(cx: &mut TestAppContext) {
+            let (_view, _, cx) = open_chat(cx);
+            assert!(!rendered(cx, "chat-composer-chips".into()));
+        }
+
+        #[gpui::test]
+        fn chips_with_the_same_value_are_not_repeated(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_chat(cx);
+            attach(&view, cx, "a", "x");
+            // 同じ value なら先のチップが残る
+            attach(&view, cx, "b", "x");
+            assert!(rendered(cx, chip(1, "a")));
+            assert!(!rendered(cx, chip(2, "b")));
+            assert!(!rendered(cx, chip(1, "b")));
+            // label が同じでも value が違えば別のチップ
+            attach(&view, cx, "a", "y");
+            assert!(rendered(cx, chip(2, "a")));
+        }
+
+        #[gpui::test]
+        fn clearing_the_transcript_keeps_the_chips(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_chat(cx);
+            attach(&view, cx, "a", "a");
+            apply(&view, cx, ChatChange::Clear);
+            assert!(rendered(cx, chip(1, "a")));
+        }
+
+        #[gpui::test]
+        fn submitting_sends_and_clears_the_chips(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            attach(&view, cx, "b.rs", "src/b.rs");
+            attach(&view, cx, "a.rs", "src/a.rs");
+            input(cx, "hi");
+            type_text(cx, "enter");
+            assert_eq!(
+                *events.borrow(),
+                [ChatEvent::Submit {
+                    text: "hi".into(),
+                    attachments: vec![
+                        attachment("b.rs", "src/b.rs"),
+                        attachment("a.rs", "src/a.rs"),
+                    ],
+                }]
+            );
+            assert!(!rendered(cx, chip(1, "b.rs")));
+            assert!(!rendered(cx, "chat-composer-chips".into()));
+            // チップだけでも送る（本文が空白だけならそのまま）
+            attach(&view, cx, "a.rs", "src/a.rs");
+            input(cx, "  ");
+            type_text(cx, "enter");
+            assert_eq!(
+                events.borrow()[1],
+                ChatEvent::Submit {
+                    text: "  ".into(),
+                    attachments: vec![attachment("a.rs", "src/a.rs")],
+                }
+            );
+            // 本文が空白だけでチップも無ければ送らない
+            type_text(cx, "shift-enter enter");
+            assert_eq!(events.borrow().len(), 2);
+            assert_eq!(composer(&view, cx), "\n");
+        }
+
+        #[gpui::test]
+        fn the_close_button_removes_one_chip(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_chat(cx);
+            for label in ["a", "b", "c"] {
+                attach(&view, cx, label, label);
+            }
+            click(cx, "chat-composer-chip-2-remove".into());
+            assert!(rendered(cx, chip(1, "a")));
+            assert!(rendered(cx, chip(2, "c")));
+            assert!(!rendered(cx, chip(3, "c")));
+            assert!(!rendered(cx, chip(2, "b")));
+            // フォーカスは入力欄のまま
+            input(cx, "x");
+            assert_eq!(composer(&view, cx), "x");
+        }
+
+        #[gpui::test]
+        fn the_close_button_works_without_focus(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_chat(cx);
+            attach(&view, cx, "a", "a");
+            cx.update(|window, _| window.blur());
+            cx.run_until_parked();
+            click(cx, "chat-composer-chip-1-remove".into());
+            assert!(!rendered(cx, chip(1, "a")));
+        }
+
+        #[gpui::test]
+        fn chips_wait_while_a_request_is_answered(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            attach(&view, cx, "a", "a");
+            apply(
+                &view,
+                cx,
+                ask_change(0, &[("Allow", false), ("Deny", true)]),
+            );
+            assert!(!rendered(cx, chip(1, "a")));
+            // 待つ間に足したチップも、答えた後に出る
+            attach(&view, cx, "b", "b");
+            assert!(!rendered(cx, chip(2, "b")));
+            type_text(cx, "1");
+            assert!(rendered(cx, chip(1, "a")));
+            assert!(rendered(cx, chip(2, "b")));
+            // メッセージを書く間も隠れ、答えにチップは付かない
+            apply(&view, cx, ask_change(1, &[("Deny", true)]));
+            type_text(cx, "1");
+            assert!(!rendered(cx, chip(1, "a")));
+            input(cx, "why");
+            type_text(cx, "enter");
+            assert_eq!(events.borrow().last(), Some(&answer(1, 1, Some("why"))));
+            assert!(rendered(cx, chip(1, "a")));
+            // 取り消されても戻る
+            apply(&view, cx, ask_change(2, &[("Allow", false)]));
+            assert!(!rendered(cx, chip(1, "a")));
+            apply(&view, cx, ChatChange::CancelAsk(2));
+            assert!(rendered(cx, chip(1, "a")));
+            assert!(
+                !events
+                    .borrow()
+                    .iter()
+                    .any(|event| matches!(event, ChatEvent::Submit { .. }))
+            );
+        }
+
+        #[gpui::test]
+        fn detaching_drops_the_chips(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_chat(cx);
+            attach(&view, cx, "a", "a");
+            view.update(cx, |view, cx| view.detach(cx));
+            cx.run_until_parked();
+            assert!(!rendered(cx, chip(1, "a")));
+            assert!(view.read_with(cx, |view, _| view.attachments.is_empty()));
+        }
+
+        #[gpui::test]
+        fn attaching_keeps_the_preedit(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_chat(cx);
+            input(cx, "ab");
+            set_preedit(&view, cx, "か");
+            attach(&view, cx, "a", "a");
+            assert!(composing(&view, cx));
+            assert_eq!(composer(&view, cx), "abか");
+        }
+
+        #[gpui::test]
+        fn attaching_keeps_the_popup_selection(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_chat(cx);
+            apply(
+                &view,
+                cx,
+                ChatChange::Completions {
+                    trigger: Trigger::File,
+                    items: vec!["x".into(), "y".into()],
+                },
+            );
+            input(cx, "@");
+            type_text(cx, "down");
+            attach(&view, cx, "a", "a");
+            assert!(rendered(cx, "chat-completion-selected:1".into()));
+            assert_eq!(composer(&view, cx), "@");
+        }
+
+        #[gpui::test]
+        fn long_labels_stay_inside_the_frame(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_chat(cx);
+            let label = "x".repeat(400);
+            attach(&view, cx, &label, "long");
+            let chip = bounds(cx, chip(1, &label));
+            let frame = bounds(cx, "chat-composer-enabled".into());
+            assert!(chip.right() <= frame.right());
+            assert!(drawn(cx, "chat-composer-chip-1-remove".into()));
+            let remove = bounds(cx, "chat-composer-chip-1-remove".into());
+            assert!(remove.right() <= frame.right());
         }
     }
 }

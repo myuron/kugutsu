@@ -258,7 +258,9 @@ pub enum EditKey {
     Copy,
     Cut,
     Paste,
-    /// 何もしないが、文字も入れない（Tab）。
+    /// 補完のポップアップが出ていれば候補を入れる。出ていなければ何もしない（文字も入れない）。
+    Tab,
+    /// 何もしないが、文字も入れない（Shift+Tab）。
     Ignore,
 }
 
@@ -300,7 +302,8 @@ pub fn edit_key(keystroke: &Keystroke) -> Option<EditKey> {
         "end" => Some(EditKey::End { extend }),
         "backspace" => Some(EditKey::Backspace),
         "delete" => Some(EditKey::Delete),
-        "tab" => Some(EditKey::Ignore),
+        "tab" if extend => Some(EditKey::Ignore),
+        "tab" => Some(EditKey::Tab),
         _ => None,
     }
 }
@@ -536,7 +539,7 @@ mod tests {
         assert_eq!(key("secondary-c"), Some(EditKey::Copy));
         assert_eq!(key("secondary-x"), Some(EditKey::Cut));
         assert_eq!(key("secondary-v"), Some(EditKey::Paste));
-        assert_eq!(key("tab"), Some(EditKey::Ignore));
+        assert_eq!(key("tab"), Some(EditKey::Tab));
         assert_eq!(key("shift-tab"), Some(EditKey::Ignore));
         // 大文字を打つ途中で押しがちな shift 付きの削除も消す
         assert_eq!(key("shift-backspace"), Some(EditKey::Backspace));

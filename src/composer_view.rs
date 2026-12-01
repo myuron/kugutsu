@@ -14,6 +14,8 @@ use gpui::{
     UnderlineStyle, Window, WrappedLine, div, fill, point, prelude::*, px, relative, rgb, size,
 };
 
+use crate::chat::{CompletionItem, Trigger};
+use crate::completion::{self, CompletionMenu, Completions, token_at};
 use crate::composer::{EditKey, TextBuffer, edit_key, normalize_newlines};
 use crate::config::Config;
 use crate::theme::UiColors;
@@ -32,6 +34,16 @@ pub enum ComposerEvent {
     /// Enter が押された（空や空白だけでも）。送るかどうかは受け取った側が決め、
     /// 送るなら [`ComposerView::take`] で中身を取り出す。
     Submit,
+}
+
+/// 補完のポップアップの 1 行（親が描く）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletionRow {
+    /// 一致の中の番号（[`ComposerView::accept_completion`] に渡す）。
+    pub index: usize,
+    pub label: SharedString,
+    pub detail: Option<SharedString>,
+    pub selected: bool,
 }
 
 /// IME の候補窓の位置に関わる状態（中身・選択・カーソルの行・スクロール）。
@@ -328,6 +340,14 @@ pub struct ComposerView {
     placeholder: SharedString,
     /// 前のフレームのカーソルまわりの状態。変わったら IME の候補窓の位置を更新させる。
     ime_state: Option<ImeState>,
+    /// 補完の候補（プラグインが渡す）。
+    completions: Completions,
+    /// 開いている補完のポップアップ。
+    completion_menu: Option<CompletionMenu>,
+    /// Esc などで閉じた語の先頭。カーソルがその語にある間は開かない。
+    dismissed: Option<usize>,
+    /// 補完を使うか（親が、本文を書いているときだけ使う）。
+    completion_enabled: bool,
     _blur: Subscription,
 }
 
@@ -337,8 +357,11 @@ impl ComposerView {
         // フォーカスが移ると（ウィンドウが非アクティブになったときも）IME は変換中文字列を
         // 消しに来ないことがある。残すとキーを握りつぶし続け、戻ってから IME が変換中文字列を
         // 送り直すと二重になるので捨てる（TerminalView と同じ）
+        // 補完のポップアップも閉じる（戻ったときに、語の外へ出て戻るまで出さない）
         let blur = cx.on_blur(&focus_handle, window, |this, _, cx| {
             this.buffer.discard_marked();
+            this.refresh_completion();
+            this.dismiss_completion();
             cx.notify();
         });
         Self {
@@ -354,6 +377,10 @@ impl ComposerView {
             enabled: true,
             placeholder: SharedString::default(),
             ime_state: None,
+            completions: Completions::default(),
+            completion_menu: None,
+            dismissed: None,
+            completion_enabled: true,
             _blur: blur,
         }
     }
@@ -387,6 +414,173 @@ impl ComposerView {
         self.buffer.insert(&text);
         self.dragging = false;
         self.edited(cx);
+        // 戻した下書きでは勝手に開かない（使えるか・補完が有効かに関係なく閉じた扱いにする）
+        self.dismissed =
+            token_at(self.buffer.text(), self.buffer.cursor()).map(|token| token.range.start);
+        self.completion_menu = None;
+    }
+
+    /// `trigger` の補完の候補を置き換える。空なら消す。開いているポップアップも作り直す。
+    pub fn set_completions(
+        &mut self,
+        trigger: Trigger,
+        items: Vec<CompletionItem>,
+        cx: &mut Context<Self>,
+    ) {
+        self.completions.set(trigger, items);
+        self.refresh_completion();
+        cx.notify();
+    }
+
+    /// 補完を使うかを切り替える。
+    pub fn set_completion_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.completion_enabled != enabled {
+            self.completion_enabled = enabled;
+            self.refresh_completion();
+            cx.notify();
+        }
+    }
+
+    /// 補完のポップアップに見せる行。開いていなければ `None`。
+    pub fn completion_rows(&self) -> Option<Vec<CompletionRow>> {
+        let menu = self.completion_menu.as_ref()?;
+        let items = self.completions.items(menu.token.trigger);
+        Some(
+            menu.visible()
+                .map(|index| {
+                    let item = &items[menu.matches()[index]];
+                    CompletionRow {
+                        index,
+                        label: item.label.clone().into(),
+                        detail: item.detail.clone().map(Into::into),
+                        selected: index == menu.selected(),
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// ポップアップの一致した label と選んでいる番号（テスト用）。
+    #[cfg(test)]
+    pub fn completion_labels(&self) -> Option<(Vec<String>, usize)> {
+        let menu = self.completion_menu.as_ref()?;
+        let items = self.completions.items(menu.token.trigger);
+        let labels = menu
+            .matches()
+            .iter()
+            .map(|&item| items[item].label.clone())
+            .collect();
+        Some((labels, menu.selected()))
+    }
+
+    /// ポップアップの `index` 番目（一致の中の番号）の候補で語を置き換える。開いていないか、
+    /// 範囲外なら何もしない（描いた後に候補が変わった場合）。
+    pub fn accept_completion(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(label) = self.completion_label(index) else {
+            return;
+        };
+        let Some(menu) = &self.completion_menu else {
+            return;
+        };
+        let edit = completion::accept(self.buffer.text(), &menu.token, &label);
+        self.buffer.replace(edit.range, &edit.text);
+        self.buffer.move_to(edit.cursor, false);
+        self.edited(cx);
+    }
+
+    /// ポップアップの `index` 番目の候補の label。
+    fn completion_label(&self, index: usize) -> Option<String> {
+        let menu = self.completion_menu.as_ref()?;
+        let item = *menu.matches().get(index)?;
+        Some(
+            self.completions.items(menu.token.trigger)[item]
+                .label
+                .clone(),
+        )
+    }
+
+    /// 語が、選んでいる候補をすでに入れたものと同じか（大文字小文字も区別する）。
+    fn token_is_selected(&self) -> bool {
+        let Some(menu) = &self.completion_menu else {
+            return false;
+        };
+        let Some(label) = self.completion_label(menu.selected()) else {
+            return false;
+        };
+        let token = &self.buffer.text()[menu.token.range.clone()];
+        token.strip_prefix(menu.token.trigger.char()) == Some(label.as_str())
+    }
+
+    /// ポップアップを閉じ、カーソルの語では開かないようにする。開いていなければ何もしない。
+    fn dismiss_completion(&mut self) {
+        if let Some(menu) = self.completion_menu.take() {
+            self.dismissed = Some(menu.token.range.start);
+        }
+    }
+
+    /// 文字列・カーソル・状態からポップアップを作り直す。語と候補が前と同じなら選択を保つ。
+    fn refresh_completion(&mut self) {
+        let text = self.buffer.text();
+        let token = if self.buffer.selection().is_empty() {
+            token_at(text, self.buffer.cursor())
+        } else {
+            None
+        };
+        // 閉じた記憶は、ほかの条件で開かないときも先に更新する（選択・語の外で忘れる）
+        let start = token.as_ref().map(|token| token.range.start);
+        if self.dismissed != start {
+            self.dismissed = None;
+        }
+        let token = token.filter(|token| {
+            self.enabled
+                && self.completion_enabled
+                && !self.is_composing()
+                && self.dismissed != Some(token.range.start)
+        });
+        let Some(token) = token else {
+            self.completion_menu = None;
+            return;
+        };
+        let generation = self.completions.generation();
+        if let Some(menu) = &mut self.completion_menu
+            && menu.generation() == generation
+            && menu.token.trigger == token.trigger
+            && menu.token.range.start == token.range.start
+            && menu.token.query == token.query
+        {
+            // 語の後ろが変わっても、置き換える範囲は今の語にする
+            menu.token = token;
+            return;
+        }
+        let matches = self.completions.filter(token.trigger, &token.query);
+        self.completion_menu = CompletionMenu::new(token, matches, generation);
+    }
+
+    /// ポップアップが開いているときのキー。扱ったら true。
+    fn completion_key(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        key: Option<EditKey>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(menu) = &mut self.completion_menu else {
+            return false;
+        };
+        let selected = menu.selected();
+        match key {
+            // チャットビューの interrupt と同じく、Esc は修飾キーを見ない
+            _ if keystroke.key == "escape" => self.dismiss_completion(),
+            Some(EditKey::Up { extend: false }) => menu.select_previous(),
+            Some(EditKey::Down { extend: false }) => menu.select_next(),
+            Some(EditKey::Tab) => self.accept_completion(selected, cx),
+            // 語が選んだ候補そのものなら、入れずに送る
+            Some(EditKey::Submit) if !self.token_is_selected() => {
+                self.accept_completion(selected, cx)
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
     }
 
     /// 書き込めるかを切り替える。使えなくするときは変換中の文字を捨て、ドラッグを終える。
@@ -401,6 +595,7 @@ impl ComposerView {
         }
         // 使えるように戻ったとき、カーソルが見える位置までスクロールし直す
         self.autoscroll = true;
+        self.refresh_completion();
         cx.notify();
     }
 
@@ -492,6 +687,7 @@ impl ComposerView {
     fn moved(&mut self, affinity: Affinity, cx: &mut Context<Self>) {
         self.affinity = affinity;
         self.goal_x = None;
+        self.refresh_completion();
         self.autoscroll = true;
         cx.notify();
     }
@@ -514,6 +710,11 @@ impl ComposerView {
             if !(may_type && keystroke.key_char.is_some()) {
                 cx.stop_propagation();
             }
+            return;
+        }
+        // 補完のポップアップが出ていれば、Esc・↑↓・Tab・Enter はポップアップのもの
+        if self.completion_key(keystroke, key, cx) {
+            cx.stop_propagation();
             return;
         }
         let Some(key) = key else {
@@ -570,7 +771,7 @@ impl ComposerView {
                     self.edited(cx);
                 }
             }
-            EditKey::Ignore => {}
+            EditKey::Tab | EditKey::Ignore => {}
         }
     }
 
@@ -885,6 +1086,8 @@ impl EntityInputHandler for ComposerView {
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.buffer.unmark();
+        // 確定だけの経路（moved を通らない）でも、確定した語のポップアップを出す
+        self.refresh_completion();
         cx.notify();
     }
 
@@ -1164,11 +1367,16 @@ mod tests {
         composer: Entity<ComposerView>,
         width: Option<Pixels>,
         font_size: Pixels,
+        /// 入力欄が止めずに伝播させたキー（bubble）。
+        bubbled: Vec<String>,
     }
 
     impl Render for Host {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div()
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
+                    this.bubbled.push(event.keystroke.unparse())
+                }))
                 .size_full()
                 .flex()
                 .flex_col()
@@ -1205,6 +1413,7 @@ mod tests {
             composer: cx.new(|cx| ComposerView::new(&Config::default(), window, cx)),
             width,
             font_size: px(FONT_SIZE),
+            bubbled: Vec::new(),
         });
         let composer = host.read_with(cx, |host, _| host.composer.clone());
         cx.update(|window, cx| window.focus(&composer.focus_handle(cx)));
@@ -1449,6 +1658,7 @@ mod tests {
             composer: cx.new(|cx| ComposerView::new(&Config::default(), window, cx)),
             width: None,
             font_size: px(FONT_SIZE),
+            bubbled: Vec::new(),
         });
         cx.run_until_parked();
         assert_eq!(text_area(cx).size.height, line_height());
@@ -1917,5 +2127,378 @@ mod tests {
             composer.read_with(cx, |composer, _| composer.colors().clone()),
             light.theme.ui
         );
+    }
+
+    mod completion {
+        use super::*;
+        use crate::chat::{CompletionItem, Trigger};
+        use crate::completion::VISIBLE_ROWS;
+
+        fn items(labels: &[&str]) -> Vec<CompletionItem> {
+            labels
+                .iter()
+                .map(|label| CompletionItem {
+                    label: label.to_string(),
+                    detail: None,
+                })
+                .collect()
+        }
+
+        fn set_items(
+            composer: &Entity<ComposerView>,
+            cx: &mut VisualTestContext,
+            trigger: Trigger,
+            labels: &[&str],
+        ) {
+            composer.update(cx, |composer, cx| {
+                composer.set_completions(trigger, items(labels), cx)
+            });
+            cx.run_until_parked();
+        }
+
+        /// 入力欄を開き、`@` にファイル、`/` にコマンドの候補を渡す。
+        fn open_with_items(
+            cx: &mut TestAppContext,
+        ) -> (Entity<ComposerView>, &mut VisualTestContext) {
+            let (composer, cx) = open(cx);
+            set_items(
+                &composer,
+                cx,
+                Trigger::File,
+                &["src/main.rs", "src/lib.rs", "README.md"],
+            );
+            set_items(&composer, cx, Trigger::Command, &["compact", "review"]);
+            (composer, cx)
+        }
+
+        /// 開いているポップアップの一致した label と、選んでいる番号。
+        fn menu(
+            composer: &Entity<ComposerView>,
+            cx: &mut VisualTestContext,
+        ) -> Option<(Vec<String>, usize)> {
+            composer.read_with(cx, |composer, _| composer.completion_labels())
+        }
+
+        fn is_open(composer: &Entity<ComposerView>, cx: &mut VisualTestContext) -> bool {
+            menu(composer, cx).is_some()
+        }
+
+        fn keys(cx: &mut VisualTestContext, keys: &str) {
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+        }
+
+        /// 入力欄が伝播させ、親が受け取ったキー。
+        fn bubbled(cx: &mut VisualTestContext) -> Vec<String> {
+            cx.update(|window, cx| {
+                window
+                    .root::<Host>()
+                    .flatten()
+                    .expect("the window shows the host")
+                    .read(cx)
+                    .bubbled
+                    .clone()
+            })
+        }
+
+        fn labels(labels: &[&str]) -> Vec<String> {
+            labels.iter().map(|label| label.to_string()).collect()
+        }
+
+        #[gpui::test]
+        fn a_trigger_with_candidates_opens_the_menu_and_typing_filters_it(cx: &mut TestAppContext) {
+            let (composer, cx) = open(cx);
+            set_items(&composer, cx, Trigger::File, &["src/main.rs", "src/lib.rs"]);
+            type_text(&composer, cx, "@");
+            assert_eq!(
+                menu(&composer, cx),
+                Some((labels(&["src/main.rs", "src/lib.rs"]), 0))
+            );
+            type_text(&composer, cx, "li");
+            assert_eq!(menu(&composer, cx), Some((labels(&["src/lib.rs"]), 0)));
+            type_text(&composer, cx, "zz");
+            assert_eq!(menu(&composer, cx), None);
+            // 候補の無い trigger では出ない
+            composer.update(cx, |composer, cx| composer.set_text(String::new(), cx));
+            type_text(&composer, cx, "/");
+            assert_eq!(menu(&composer, cx), None);
+        }
+
+        #[gpui::test]
+        fn replacing_the_candidates_updates_the_open_menu(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            type_text(&composer, cx, "@src");
+            keys(cx, "down");
+            assert_eq!(menu(&composer, cx).unwrap().1, 1);
+            // 同じ内容を渡し直しても選択は先頭に戻る
+            set_items(&composer, cx, Trigger::File, &["src/main.rs", "src/lib.rs"]);
+            assert_eq!(
+                menu(&composer, cx),
+                Some((labels(&["src/main.rs", "src/lib.rs"]), 0))
+            );
+            set_items(&composer, cx, Trigger::File, &["src/new.rs"]);
+            assert_eq!(menu(&composer, cx), Some((labels(&["src/new.rs"]), 0)));
+            set_items(&composer, cx, Trigger::File, &[]);
+            assert_eq!(menu(&composer, cx), None);
+        }
+
+        #[gpui::test]
+        fn up_and_down_choose_and_tab_inserts(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            type_text(&composer, cx, "a\n@");
+            let before = cursor(&composer, cx);
+            keys(cx, "down down up");
+            assert_eq!(menu(&composer, cx).unwrap().1, 1);
+            // ↑↓ はカーソルを動かさない
+            assert_eq!(cursor(&composer, cx), before);
+            keys(cx, "up up");
+            assert_eq!(menu(&composer, cx).unwrap().1, 2);
+            keys(cx, "down down");
+            assert_eq!(menu(&composer, cx).unwrap().1, 1);
+            keys(cx, "tab");
+            assert_eq!(text(&composer, cx), "a\n@src/lib.rs ");
+            assert_eq!(cursor(&composer, cx), "a\n@src/lib.rs ".len());
+            assert!(!is_open(&composer, cx));
+            // ポップアップが無いときの Tab は何もしない
+            keys(cx, "tab");
+            assert_eq!(text(&composer, cx), "a\n@src/lib.rs ");
+        }
+
+        #[gpui::test]
+        fn enter_inserts_without_submitting(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            let submitted = submitted(&composer, cx);
+            type_text(&composer, cx, "/co");
+            keys(cx, "enter");
+            assert_eq!(text(&composer, cx), "/compact ");
+            assert!(submitted.borrow().is_empty());
+            keys(cx, "enter");
+            assert_eq!(*submitted.borrow(), ["/compact "]);
+        }
+
+        #[gpui::test]
+        fn enter_submits_a_token_that_is_already_the_candidate(cx: &mut TestAppContext) {
+            let (composer, cx) = open(cx);
+            set_items(&composer, cx, Trigger::Command, &["compact-all", "compact"]);
+            let submitted = submitted(&composer, cx);
+            type_text(&composer, cx, "/compact");
+            assert_eq!(
+                menu(&composer, cx),
+                Some((labels(&["compact", "compact-all"]), 0))
+            );
+            keys(cx, "enter");
+            assert_eq!(*submitted.borrow(), ["/compact"]);
+            // 大文字小文字が違えば候補で置き換える
+            composer.update(cx, |composer, cx| composer.set_text(String::new(), cx));
+            type_text(&composer, cx, "/Compact");
+            keys(cx, "enter");
+            assert_eq!(text(&composer, cx), "/compact ");
+            assert_eq!(submitted.borrow().len(), 1);
+        }
+
+        #[gpui::test]
+        fn shift_enter_and_shift_tab_keep_their_meaning(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            type_text(&composer, cx, "@");
+            keys(cx, "shift-tab");
+            assert_eq!(text(&composer, cx), "@");
+            assert!(is_open(&composer, cx));
+            keys(cx, "shift-enter");
+            assert_eq!(text(&composer, cx), "@\n");
+            assert!(!is_open(&composer, cx));
+        }
+
+        #[gpui::test]
+        fn escape_closes_the_menu_for_the_token(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            type_text(&composer, cx, "@s");
+            keys(cx, "escape");
+            assert!(!is_open(&composer, cx));
+            assert!(bubbled(cx).is_empty());
+            // ポップアップが無いときの Esc は親へ伝わる
+            keys(cx, "escape");
+            assert_eq!(bubbled(cx), ["escape"]);
+            // 同じ語では打ち進めても出ない
+            type_text(&composer, cx, "r");
+            assert!(!is_open(&composer, cx));
+            // 語の外（先頭）へ出て戻ると出る
+            keys(cx, "home");
+            assert!(!is_open(&composer, cx));
+            keys(cx, "end");
+            assert_eq!(
+                menu(&composer, cx),
+                Some((labels(&["src/main.rs", "src/lib.rs"]), 0))
+            );
+            // 修飾キー付きの Esc でも閉じる
+            keys(cx, "shift-escape");
+            assert!(!is_open(&composer, cx));
+            assert_eq!(bubbled(cx), ["escape"]);
+            // 次の語では出る
+            type_text(&composer, cx, " @");
+            assert!(is_open(&composer, cx));
+        }
+
+        #[gpui::test]
+        fn moving_out_of_the_token_closes_the_menu(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            type_text(&composer, cx, "x @sr");
+            keys(cx, "left");
+            assert!(is_open(&composer, cx));
+            keys(cx, "left left");
+            assert!(!is_open(&composer, cx));
+            keys(cx, "right");
+            assert!(is_open(&composer, cx));
+            // 選択を伸ばすと閉じる
+            keys(cx, "end shift-left");
+            assert!(!is_open(&composer, cx));
+        }
+
+        #[gpui::test]
+        fn selecting_forgets_the_closed_token(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            type_text(&composer, cx, "/co");
+            keys(cx, "escape secondary-a");
+            type_text(&composer, cx, "/");
+            assert!(is_open(&composer, cx));
+        }
+
+        #[gpui::test]
+        fn enabling_again_keeps_a_closed_token_closed(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            let set_enabled = |cx: &mut VisualTestContext, enabled: bool| {
+                composer.update(cx, |composer, cx| composer.set_enabled(enabled, cx));
+                cx.run_until_parked();
+            };
+            type_text(&composer, cx, "@s");
+            set_enabled(cx, false);
+            assert!(!is_open(&composer, cx));
+            set_enabled(cx, true);
+            assert!(is_open(&composer, cx));
+            keys(cx, "escape");
+            set_enabled(cx, false);
+            set_enabled(cx, true);
+            assert!(!is_open(&composer, cx));
+
+            composer.update(cx, |composer, cx| composer.set_text(String::new(), cx));
+            type_text(&composer, cx, "@s");
+            composer.update(cx, |composer, cx| {
+                composer.set_completion_enabled(false, cx)
+            });
+            assert!(!is_open(&composer, cx));
+            type_text(&composer, cx, "r");
+            assert!(!is_open(&composer, cx));
+            composer.update(cx, |composer, cx| composer.set_completion_enabled(true, cx));
+            assert!(is_open(&composer, cx));
+        }
+
+        #[gpui::test]
+        fn set_text_does_not_open_the_menu(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            composer.update(cx, |composer, cx| composer.set_text("@sr".into(), cx));
+            cx.run_until_parked();
+            assert!(!is_open(&composer, cx));
+            keys(cx, "home end");
+            assert!(is_open(&composer, cx));
+            composer.update(cx, |composer, cx| composer.take(cx));
+            assert!(!is_open(&composer, cx));
+        }
+
+        #[gpui::test]
+        fn composing_hides_the_menu_until_committed(cx: &mut TestAppContext) {
+            let (composer, cx) = open(cx);
+            set_items(&composer, cx, Trigger::File, &["さくら.md", "x.md"]);
+            type_text(&composer, cx, "@");
+            set_preedit(&composer, cx, "さ");
+            assert!(!is_open(&composer, cx));
+            composer.update_in(cx, |composer, window, cx| composer.unmark_text(window, cx));
+            assert_eq!(menu(&composer, cx), Some((labels(&["さくら.md"]), 0)));
+        }
+
+        #[gpui::test]
+        fn losing_focus_closes_the_menu(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            // 非アクティブなウィンドウではフォーカスの変化が通知されない
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            type_text(&composer, cx, "@s");
+            assert!(is_open(&composer, cx));
+            cx.update(|window, _| window.blur());
+            cx.run_until_parked();
+            assert!(!is_open(&composer, cx));
+            cx.update(|window, cx| window.focus(&composer.focus_handle(cx)));
+            cx.run_until_parked();
+            assert!(!is_open(&composer, cx));
+            keys(cx, "home end");
+            assert!(is_open(&composer, cx));
+            // 変換中に外れても、変換中の文字を捨てて閉じる
+            set_preedit(&composer, cx, "か");
+            cx.update(|window, _| window.blur());
+            cx.run_until_parked();
+            assert_eq!(text(&composer, cx), "@s");
+            assert!(!is_open(&composer, cx));
+            // ウィンドウが非アクティブになったときも閉じる
+            cx.update(|window, cx| window.focus(&composer.focus_handle(cx)));
+            keys(cx, "home end");
+            assert!(is_open(&composer, cx));
+            cx.deactivate_window();
+            cx.run_until_parked();
+            assert!(!is_open(&composer, cx));
+        }
+
+        #[gpui::test]
+        fn a_disabled_composer_shows_no_menu(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            composer.update(cx, |composer, cx| composer.set_enabled(false, cx));
+            type_text(&composer, cx, "@");
+            assert!(!is_open(&composer, cx));
+        }
+
+        #[gpui::test]
+        fn accepting_an_index_out_of_range_does_nothing(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            type_text(&composer, cx, "@");
+            composer.update(cx, |composer, cx| composer.accept_completion(9, cx));
+            assert_eq!(text(&composer, cx), "@");
+            composer.update(cx, |composer, cx| composer.accept_completion(2, cx));
+            assert_eq!(text(&composer, cx), "@README.md ");
+        }
+
+        #[gpui::test]
+        fn rows_show_the_visible_window(cx: &mut TestAppContext) {
+            let (composer, cx) = open(cx);
+            let names: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            set_items(&composer, cx, Trigger::File, &names);
+            composer.update(cx, |composer, cx| {
+                composer.set_completions(
+                    Trigger::Command,
+                    vec![CompletionItem {
+                        label: "compact".into(),
+                        detail: Some("Summarize".into()),
+                    }],
+                    cx,
+                )
+            });
+            type_text(&composer, cx, "@");
+            for _ in 0..8 {
+                keys(cx, "down");
+            }
+            let rows = composer
+                .read_with(cx, |composer, _| composer.completion_rows())
+                .unwrap();
+            let shown: Vec<_> = rows
+                .iter()
+                .map(|row| (row.index, row.label.to_string(), row.selected))
+                .collect();
+            assert_eq!(shown.len(), VISIBLE_ROWS);
+            assert_eq!(shown[0], (1, "f1".into(), false));
+            assert_eq!(shown[7], (8, "f8".into(), true));
+            composer.update(cx, |composer, cx| composer.set_text(String::new(), cx));
+            type_text(&composer, cx, "/");
+            let rows = composer
+                .read_with(cx, |composer, _| composer.completion_rows())
+                .unwrap();
+            assert_eq!(rows[0].detail, Some("Summarize".into()));
+        }
     }
 }

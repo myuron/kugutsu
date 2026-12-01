@@ -5,9 +5,10 @@ use std::time::Duration;
 use mlua::Value;
 
 use super::fields::{Fields, list, value_text};
+use super::lua_type_name;
 use crate::chat::{
-    Ask, AskOption, ChatItem, DiffItem, Header, TodoItem, TodoStatus, ToolCall, ToolStatus,
-    UserMessage, Working,
+    Ask, AskOption, ChatItem, CompletionItem, DiffItem, Header, TodoItem, TodoStatus, ToolCall,
+    ToolStatus, Trigger, UserMessage, Working,
 };
 
 /// 項目の種類（`type`）。
@@ -16,6 +17,67 @@ const ITEM_TYPES: &[&str] = &["user", "assistant", "tool", "diff", "todo"];
 const MAX_ELAPSED_SECS: f64 = 604_800.0;
 /// `ask` の options の数の上限（数字キーの 1–9 で選べる数）。
 const MAX_OPTIONS: usize = 9;
+
+/// `view:set_completions(trigger, items)` の trigger。
+pub(super) fn parse_trigger(value: &Value) -> Result<Trigger, String> {
+    let given = match value {
+        Value::String(text) => {
+            let text = text.to_string_lossy();
+            let mut chars = text.chars();
+            if let (Some(c), None) = (chars.next(), chars.next())
+                && let Some(trigger) = Trigger::from_char(c)
+            {
+                return Ok(trigger);
+            }
+            format!("{text:?}")
+        }
+        other => value_text(other),
+    };
+    Err(format!(r#"trigger: expected "/" or "@", got {given}"#))
+}
+
+/// `view:set_completions(trigger, items)` の候補。`nil` は空。
+pub(super) fn parse_completion_items(value: &Value) -> Result<Vec<CompletionItem>, String> {
+    if value.is_nil() {
+        return Ok(Vec::new());
+    }
+    list(value, "items", "strings or tables")?
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let path = format!("items[{}]", index + 1);
+            match entry {
+                Value::String(text) => Ok(CompletionItem {
+                    label: completion_label(text.to_string_lossy(), &path)?,
+                    detail: None,
+                }),
+                Value::Table(_) => {
+                    let fields = Fields::of(entry, &path)?;
+                    fields.only(&["label", "detail"])?;
+                    Ok(CompletionItem {
+                        label: completion_label(fields.string("label")?, &format!("{path}.label"))?,
+                        detail: fields.optional_string("detail")?,
+                    })
+                }
+                other => Err(format!(
+                    "{path}: expected a string or a table, got {}",
+                    lua_type_name(other)
+                )),
+            }
+        })
+        .collect()
+}
+
+/// 候補の label。空と改行（入れると複数行になる）はエラー。
+fn completion_label(label: String, path: &str) -> Result<String, String> {
+    if label.is_empty() {
+        Err(format!("{path}: must not be empty"))
+    } else if label.contains(['\n', '\r']) {
+        Err(format!("{path}: must not contain a newline"))
+    } else {
+        Ok(label)
+    }
+}
 
 /// `view:append(item)` の項目。
 pub(super) fn parse_item(value: &Value) -> Result<ChatItem, String> {
@@ -640,5 +702,95 @@ mod tests {
             ),
             "request: unknown key 'x'",
         );
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use mlua::Lua;
+
+    use super::*;
+
+    fn with<T>(source: &str, parse: fn(&Value) -> Result<T, String>) -> Result<T, String> {
+        let lua = Lua::new();
+        let value: Value = lua.load(format!("return {source}")).eval().unwrap();
+        parse(&value)
+    }
+
+    fn item(label: &str, detail: Option<&str>) -> CompletionItem {
+        CompletionItem {
+            label: label.into(),
+            detail: detail.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn triggers() {
+        assert_eq!(with(r#""/""#, parse_trigger), Ok(Trigger::Command));
+        assert_eq!(with(r#""@""#, parse_trigger), Ok(Trigger::File));
+        assert_eq!(
+            with(r#""x""#, parse_trigger).unwrap_err(),
+            r#"trigger: expected "/" or "@", got "x""#
+        );
+        assert_eq!(
+            with("{}", parse_trigger).unwrap_err(),
+            r#"trigger: expected "/" or "@", got table"#
+        );
+    }
+
+    #[test]
+    fn completion_items() {
+        assert_eq!(
+            with(
+                r#"{ { label = "compact", detail = "Summarize" }, "review", { label = "x" } }"#,
+                parse_completion_items
+            ),
+            Ok(vec![
+                item("compact", Some("Summarize")),
+                item("review", None),
+                item("x", None),
+            ])
+        );
+        assert_eq!(with("nil", parse_completion_items), Ok(vec![]));
+        assert_eq!(with("{}", parse_completion_items), Ok(vec![]));
+        for (source, expected) in [
+            (
+                r#""a""#,
+                "items: expected a list of strings or tables, got string",
+            ),
+            (
+                r#"{ x = "a" }"#,
+                "items: expected a list of strings or tables, got a table with key 'x'",
+            ),
+            (
+                r#"{ 1 }"#,
+                "items[1]: expected a string or a table, got number",
+            ),
+            (r#"{ "" }"#, "items[1]: must not be empty"),
+            (r#"{ "a\nb" }"#, "items[1]: must not contain a newline"),
+            (
+                r#"{ "a", { label = "" } }"#,
+                "items[2].label: must not be empty",
+            ),
+            (
+                r#"{ { label = "a\nb" } }"#,
+                "items[1].label: must not contain a newline",
+            ),
+            (r#"{ {} }"#, "items[1].label: missing"),
+            (
+                r#"{ { label = "a", detail = 1 } }"#,
+                "items[1].detail: expected string, got number",
+            ),
+            (
+                r#"{ { label = "a", insert = "b" } }"#,
+                "items[1]: unknown key 'insert'",
+            ),
+        ] {
+            assert_eq!(
+                with(source, parse_completion_items).unwrap_err(),
+                expected,
+                "{source}"
+            );
+        }
     }
 }

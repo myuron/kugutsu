@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 
 use mlua::{Function, Lua, Table, Value};
 
-use super::chat::{parse_ask, parse_header, parse_item, parse_working};
+use super::chat::{
+    parse_ask, parse_completion_items, parse_header, parse_item, parse_trigger, parse_working,
+};
 use super::fields::value_text;
 use super::lua_type_name;
 use super::process::expand_home;
@@ -356,6 +358,23 @@ fn chat_functions(lua: &Lua, functions: &Table) -> mlua::Result<()> {
     functions.set("set_working", set_working)?;
     functions.set("ask", ask)?;
     functions.set("cancel_ask", cancel_ask)?;
+    let set_completions =
+        lua.create_function(|lua, (id, trigger, items): (ViewId, Value, Value)| {
+            Ok(error_of(with_chat(
+                lua,
+                id,
+                "set_completions",
+                |_, requests| {
+                    let change = ChatChange::Completions {
+                        trigger: parse_trigger(&trigger)?,
+                        items: parse_completion_items(&items)?,
+                    };
+                    requests.push(ViewRequest::Chat { id, change });
+                    Ok(())
+                },
+            )))
+        })?;
+    functions.set("set_completions", set_completions)?;
     Ok(())
 }
 

@@ -125,6 +125,8 @@ impl Transcript {
                 self.asks.retain(|(id, _)| *id != ask_id);
                 None
             }
+            // 入力欄の候補。ChatView が先に取って入力欄に渡すので、ここには来ない
+            ChatChange::Completions { .. } => None,
         }
     }
 

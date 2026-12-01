@@ -2,6 +2,7 @@ mod agents;
 mod chat;
 mod chat_view;
 mod cli;
+mod completion;
 mod composer;
 mod composer_view;
 mod config;

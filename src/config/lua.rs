@@ -173,6 +173,9 @@ local view = {
             cancel_ask = function(_, ask_id)
                 check(view_functions.cancel_ask(id, ask_id))
             end,
+            set_completions = function(_, trigger, items)
+                check(view_functions.set_completions(id, trigger, items))
+            end,
         }
         return handle
     end,
@@ -2643,7 +2646,8 @@ mod tests {
     mod chat {
         use super::*;
         use crate::chat::{
-            Ask, AskOption, ChatChange, ChatEvent, ChatItem, Header, ToolCall, ToolStatus, Working,
+            Ask, AskOption, ChatChange, ChatEvent, ChatItem, CompletionItem, Header, ToolCall,
+            ToolStatus, Trigger, Working,
         };
         use crate::config::view::{ViewId, dispatch_chat_event};
 
@@ -2845,9 +2849,55 @@ mod tests {
         }
 
         #[test]
+        fn completions_replace_the_candidates_of_a_trigger() {
+            let (_, changes) = chat_changes(&format!(
+                r#"{OPEN}
+                view:set_completions("/", {{ {{ label = "compact", detail = "Summarize" }}, "review" }})
+                view:set_completions("@", nil)"#
+            ));
+            assert_eq!(
+                changes,
+                [
+                    ChatChange::Completions {
+                        trigger: Trigger::Command,
+                        items: vec![
+                            CompletionItem {
+                                label: "compact".into(),
+                                detail: Some("Summarize".into()),
+                            },
+                            CompletionItem {
+                                label: "review".into(),
+                                detail: None,
+                            },
+                        ],
+                    },
+                    ChatChange::Completions {
+                        trigger: Trigger::File,
+                        items: vec![],
+                    },
+                ]
+            );
+        }
+
+        #[test]
         fn invalid_arguments_are_errors() {
             let prefix = "init.lua:2: kugutsu.view";
             let cases = [
+                (
+                    r#"view:set_completions("x", {})"#,
+                    format!(r#"{prefix}: set_completions: trigger: expected "/" or "@", got "x""#),
+                ),
+                // `view.set_completions` だと trigger に items が入る
+                (
+                    r#"view.set_completions("@", {})"#,
+                    format!(
+                        r#"{prefix}: set_completions: trigger: expected "/" or "@", got table"#
+                    ),
+                ),
+                (
+                    r#"view:set_completions("@", { "" })"#,
+                    format!("{prefix}: set_completions: items[1]: must not be empty"),
+                ),
                 (
                     r#"view:append({ type = "x" })"#,
                     format!(
@@ -2937,7 +2987,8 @@ mod tests {
                 view:set_header({ title = "t" })
                 view:set_working({ label = "x" })
                 assert(view:ask({ title = "t", options = { { label = "a" } } }, function() end) == nil)
-                view:cancel_ask(0)"#,
+                view:cancel_ask(0)
+                view:set_completions("/", { "compact" })"#,
             );
             assert!(runtime.take_view_requests().is_empty());
         }
@@ -2949,6 +3000,12 @@ mod tests {
             assert_eq!(
                 chat_error(source),
                 "init.lua:2: kugutsu.view: append: not a chat view"
+            );
+            let source = r#"view = kugutsu.view.open({ kind = "terminal" })
+            view:set_completions("/", {})"#;
+            assert_eq!(
+                chat_error(source),
+                "init.lua:2: kugutsu.view: set_completions: not a chat view"
             );
         }
 

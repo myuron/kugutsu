@@ -114,7 +114,40 @@ pub struct AskOption {
     pub message: bool,
 }
 
-/// チャットビューへの変更。Lua で検証し、ビューが [`Transcript`] に当てる。
+/// 入力欄の補完を始める文字。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Trigger {
+    /// `/`: コマンド。入力の先頭でだけ補完する。
+    Command,
+    /// `@`: ファイル。語の先頭で補完する。
+    File,
+}
+
+impl Trigger {
+    pub const ALL: [Trigger; 2] = [Trigger::Command, Trigger::File];
+
+    pub fn char(self) -> char {
+        match self {
+            Self::Command => '/',
+            Self::File => '@',
+        }
+    }
+
+    pub fn from_char(c: char) -> Option<Self> {
+        Self::ALL.into_iter().find(|trigger| trigger.char() == c)
+    }
+}
+
+/// 補完の候補。入れるのは trigger と `label`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletionItem {
+    /// 空でなく、改行を含まない。
+    pub label: String,
+    /// 候補の横に出す説明。
+    pub detail: Option<String>,
+}
+
+/// チャットビューへの変更。Lua で検証し、ビューが [`Transcript`] か入力欄に当てる。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatChange {
     Append {
@@ -135,6 +168,11 @@ pub enum ChatChange {
         ask: Ask,
     },
     CancelAsk(AskId),
+    /// 入力欄の補完の候補を置き換える（`view:set_completions`）。空なら消す。
+    Completions {
+        trigger: Trigger,
+        items: Vec<CompletionItem>,
+    },
 }
 
 /// チャットビューでのユーザーの操作。Lua のコールバックに渡す。

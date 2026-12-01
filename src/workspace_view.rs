@@ -5546,6 +5546,27 @@ mod tests {
         }
 
         #[gpui::test]
+        fn multiple_asks_pass_the_checked_options(cx: &mut TestAppContext) {
+            let (workspace, cx) = open_workspace_with_init_lua(
+                cx,
+                r#"log = ""
+                v = kugutsu.view.open({ kind = "chat" })
+                v:ask({ title = "Pick", multiple = true,
+                        options = { { label = "A" }, { label = "B" }, { label = "Other", message = true } } },
+                  function(options, message)
+                    log = table.concat(options, ",") .. ":" .. tostring(message)
+                  end)"#,
+            );
+            cx.simulate_keystrokes("ctrl-b 2 3 1 enter");
+            cx.run_until_parked();
+            assert_eq!(lua_text(&workspace, cx, "log"), "");
+            cx.simulate_keystrokes("h i enter");
+            cx.run_until_parked();
+            assert_eq!(lua_text(&workspace, cx, "log"), "1,3:hi");
+            assert!(!is_rendered(cx, "chat-ask-0"));
+        }
+
+        #[gpui::test]
         fn chat_callback_errors_are_shown(cx: &mut TestAppContext) {
             let (_workspace, cx) = open_workspace_with_init_lua(
                 cx,

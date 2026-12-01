@@ -10,6 +10,7 @@ use std::time::Duration;
 use gpui::Keystroke;
 use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
 
+use super::pane::{self, CwdReader};
 use super::process::{self, ProcessStart};
 use super::sidebar::{self, SharedSidebar};
 use super::system::{self, SystemRequest};
@@ -28,8 +29,9 @@ const PRELUDE: &str = r#"
 local set, get, ui_set, ui_get, keymap_set, keymap_del, action, action_names, plugins_setup,
     theme_register, json_decode, json_encode, json_array, json_null, sidebar_functions,
     async_functions = ...
-local timer_functions, system, process_functions, view_functions =
-    async_functions.timer, async_functions.system, async_functions.process, async_functions.view
+local timer_functions, system, process_functions, view_functions, pane_functions =
+    async_functions.timer, async_functions.system, async_functions.process, async_functions.view,
+    async_functions.pane
 local function check(err)
     if err then error(err, 3) end
 end
@@ -208,6 +210,10 @@ kugutsu = {
     end,
     process = process,
     view = view,
+    -- Lua を呼んでいる間のアクティブなペインを、その場で読む
+    pane = {
+        cwd = pane_functions.cwd,
+    },
 }
 -- Lua 5.4 の require はローダーのデータ（ファイルのパス）も返すので、
 -- `setup({ "a/b", require("plugins.ui") })` のように table の最後に書いても値が 1 つになるようにする
@@ -388,6 +394,15 @@ impl Runtime {
     /// メインスレッドで Lua を呼ぶ。エラーはスタックトレースを落としたメッセージで返す。
     pub fn call(&self, f: impl FnOnce(&Lua) -> mlua::Result<()>) -> Result<(), String> {
         f(&self.lua).map_err(|err| error_message(&err))
+    }
+
+    /// `kugutsu.pane` がアクティブなペインを `reader` で読むようにして `f` を呼び、呼び終えたら
+    /// 前の読み出しに戻す。ビューは Lua を呼ぶたびにこれで包む。
+    pub fn with_active_pane<R>(&self, reader: Option<CwdReader>, f: impl FnOnce() -> R) -> R {
+        let previous = pane::replace_active(&self.lua, reader);
+        let result = f();
+        pane::replace_active(&self.lua, previous);
+        result
     }
 
     /// 前に呼んでから予定されたタイマーと待つ時間を取り出す。
@@ -619,13 +634,14 @@ fn prepare(
             Err(err) => Some(err),
         })
     })?;
-    // mlua の引数の組は 16 個までなので、table にまとめて渡す
+    // mlua の引数の組は 16 個までなので、table にまとめて渡す（その場で値を返す `pane` も入る）
     let async_functions = lua.create_table()?;
     async_functions.set("timer", timer_functions)?;
     async_functions.set("system", system)?;
     let home = paths.and_then(|paths| paths.home.clone());
     async_functions.set("process", process::functions(lua, home.clone())?)?;
     async_functions.set("view", view::functions(lua, home)?)?;
+    async_functions.set("pane", pane::functions(lua)?)?;
     lua.load(PRELUDE).set_name("=prelude").call::<()>((
         set,
         get,

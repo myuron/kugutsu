@@ -7,6 +7,7 @@ mod chat;
 mod fields;
 mod json;
 mod lua;
+mod pane;
 mod process;
 mod sidebar;
 mod system;
@@ -25,6 +26,7 @@ use crate::theme::Theme;
 #[cfg(test)]
 pub use lua::evaluate;
 pub use lua::{LuaCallback, Runtime, evaluate_spec, evaluate_with, fire_timer};
+pub use pane::CwdReader;
 pub(crate) use lua::{error_message, lua_type_name};
 pub use process::dispatch as dispatch_process;
 pub use system::run as run_command;

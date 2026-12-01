@@ -184,6 +184,8 @@ pub enum ChatChange {
         trigger: Trigger,
         items: Vec<CompletionItem>,
     },
+    /// 入力欄にチップを足す（`view:attach`）。同じ value のチップがあれば何もしない。
+    Attach(Attachment),
 }
 
 /// 入力欄のチップ（`view:attach` や `@` の補完で足す）。送ると `on_submit` に渡る。

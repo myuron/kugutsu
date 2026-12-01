@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use mlua::{Function, Lua, Table, Value};
 
 use super::chat::{
-    parse_ask, parse_completion_items, parse_header, parse_item, parse_trigger, parse_working,
+    parse_ask, parse_attachment, parse_completion_items, parse_header, parse_item, parse_trigger,
+    parse_working,
 };
 use super::fields::value_text;
 use super::lua_type_name;
@@ -367,6 +368,13 @@ fn chat_functions(lua: &Lua, functions: &Table) -> mlua::Result<()> {
                 },
             )))
         })?;
+    let attach = lua.create_function(|lua, (id, attachment): (ViewId, Value)| {
+        Ok(error_of(with_chat(lua, id, "attach", |_, requests| {
+            let change = ChatChange::Attach(parse_attachment(&attachment)?);
+            requests.push(ViewRequest::Chat { id, change });
+            Ok(())
+        })))
+    })?;
     functions.set("append", append)?;
     functions.set("update", update)?;
     functions.set("clear", clear)?;
@@ -375,6 +383,7 @@ fn chat_functions(lua: &Lua, functions: &Table) -> mlua::Result<()> {
     functions.set("ask", ask)?;
     functions.set("cancel_ask", cancel_ask)?;
     functions.set("set_completions", set_completions)?;
+    functions.set("attach", attach)?;
     Ok(())
 }
 
@@ -699,7 +708,20 @@ pub fn dispatch_chat_event(lua: &Lua, id: ViewId, event: ChatEvent) -> mlua::Res
     };
     // 関数の中で view API を呼べるよう、app data の借用を外してから呼ぶ
     match event {
-        ChatEvent::Submit { text, .. } => callback.call(text),
+        ChatEvent::Submit { text, attachments } => {
+            let attachments = lua.create_sequence_from(
+                attachments
+                    .into_iter()
+                    .map(|attachment| {
+                        let table = lua.create_table()?;
+                        table.set("label", attachment.label)?;
+                        table.set("value", attachment.value)?;
+                        Ok(table)
+                    })
+                    .collect::<mlua::Result<Vec<_>>>()?,
+            )?;
+            callback.call((text, attachments))
+        }
         ChatEvent::Interrupt => callback.call(()),
         ChatEvent::Link { item, label } => callback.call((item, label)),
         ChatEvent::Answer {

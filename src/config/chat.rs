@@ -7,8 +7,8 @@ use mlua::Value;
 use super::fields::{Fields, list, value_text};
 use super::lua_type_name;
 use crate::chat::{
-    Ask, AskOption, ChatItem, CompletionItem, DiffItem, Header, TodoItem, TodoStatus, ToolCall,
-    ToolStatus, Trigger, UserMessage, Working,
+    Ask, AskOption, Attachment, ChatItem, CompletionItem, DiffItem, Header, TodoItem, TodoStatus,
+    ToolCall, ToolStatus, Trigger, UserMessage, Working,
 };
 
 /// 項目の種類（`type`）。
@@ -48,14 +48,14 @@ pub(super) fn parse_completion_items(value: &Value) -> Result<Vec<CompletionItem
             let path = format!("items[{}]", index + 1);
             match entry {
                 Value::String(text) => Ok(CompletionItem {
-                    label: completion_label(text.to_string_lossy(), &path)?,
+                    label: one_line_label(text.to_string_lossy(), &path)?,
                     detail: None,
                 }),
                 Value::Table(_) => {
                     let fields = Fields::of(entry, &path)?;
                     fields.only(&["label", "detail"])?;
                     Ok(CompletionItem {
-                        label: completion_label(fields.string("label")?, &format!("{path}.label"))?,
+                        label: one_line_label(fields.string("label")?, &format!("{path}.label"))?,
                         detail: fields.optional_string("detail")?,
                     })
                 }
@@ -68,8 +68,35 @@ pub(super) fn parse_completion_items(value: &Value) -> Result<Vec<CompletionItem
         .collect()
 }
 
+/// `view:attach(attachment)` のチップ。文字列なら label と value の両方になる。
+pub(super) fn parse_attachment(value: &Value) -> Result<Attachment, String> {
+    let path = "attachment";
+    match value {
+        Value::String(text) => {
+            let label = one_line_label(text.to_string_lossy(), path)?;
+            Ok(Attachment {
+                value: label.clone(),
+                label,
+            })
+        }
+        Value::Table(_) => {
+            let fields = Fields::of(value, path)?;
+            fields.only(&["label", "value"])?;
+            let label = one_line_label(fields.string("label")?, &format!("{path}.label"))?;
+            let value = fields
+                .optional_string("value")?
+                .unwrap_or_else(|| label.clone());
+            Ok(Attachment { label, value })
+        }
+        other => Err(format!(
+            "{path}: expected a string or a table, got {}",
+            lua_type_name(other)
+        )),
+    }
+}
+
 /// 候補の label。空と改行（入れると複数行になる）はエラー。
-fn completion_label(label: String, path: &str) -> Result<String, String> {
+fn one_line_label(label: String, path: &str) -> Result<String, String> {
     if label.is_empty() {
         Err(format!("{path}: must not be empty"))
     } else if label.contains(['\n', '\r']) {
@@ -775,6 +802,65 @@ mod tests {
         ] {
             assert_eq!(
                 with(source, parse_completion_items).unwrap_err(),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    fn attachment(label: &str, value: &str) -> Attachment {
+        Attachment {
+            label: label.into(),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn attachments_are_strings_or_tables() {
+        for (source, expected) in [
+            (r#""main.rs""#, attachment("main.rs", "main.rs")),
+            (r#"{ label = "main.rs" }"#, attachment("main.rs", "main.rs")),
+            (
+                r#"{ label = "main.rs:3-5", value = "src/main.rs#L3-5" }"#,
+                attachment("main.rs:3-5", "src/main.rs#L3-5"),
+            ),
+            // 空の value は空のまま（label で埋めない）
+            (r#"{ label = "x", value = "" }"#, attachment("x", "")),
+            // value は改行を含んでよい（ペインの出力など）
+            (
+                r#"{ label = "output", value = "a\nb" }"#,
+                attachment("output", "a\nb"),
+            ),
+        ] {
+            assert_eq!(with(source, parse_attachment), Ok(expected), "{source}");
+        }
+    }
+
+    #[test]
+    fn bad_attachments_are_errors() {
+        for (source, expected) in [
+            ("nil", "attachment: expected a string or a table, got nil"),
+            ("1", "attachment: expected a string or a table, got number"),
+            (r#""""#, "attachment: must not be empty"),
+            (r#""a\nb""#, "attachment: must not contain a newline"),
+            (r#""a\rb""#, "attachment: must not contain a newline"),
+            ("{}", "attachment.label: missing"),
+            (r#"{ label = "" }"#, "attachment.label: must not be empty"),
+            (
+                r#"{ label = "a\nb" }"#,
+                "attachment.label: must not contain a newline",
+            ),
+            (
+                r#"{ label = "a", value = 1 }"#,
+                "attachment.value: expected string, got number",
+            ),
+            (
+                r#"{ label = "a", path = "b" }"#,
+                "attachment: unknown key 'path'",
+            ),
+        ] {
+            assert_eq!(
+                with(source, parse_attachment).unwrap_err(),
                 expected,
                 "{source}"
             );

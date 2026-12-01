@@ -176,6 +176,9 @@ local view = {
             set_completions = function(_, trigger, items)
                 check(view_functions.set_completions(id, trigger, items))
             end,
+            attach = function(_, attachment)
+                check(view_functions.attach(id, attachment))
+            end,
         }
         return handle
     end,
@@ -2646,8 +2649,8 @@ mod tests {
     mod chat {
         use super::*;
         use crate::chat::{
-            Ask, AskOption, ChatChange, ChatEvent, ChatItem, CompletionItem, Header, ToolCall,
-            ToolStatus, Trigger, Working,
+            Ask, AskOption, Attachment, ChatChange, ChatEvent, ChatItem, CompletionItem, Header,
+            ToolCall, ToolStatus, Trigger, Working,
         };
         use crate::config::view::{ViewId, dispatch_chat_event};
 
@@ -2880,6 +2883,28 @@ mod tests {
         }
 
         #[test]
+        fn attach_adds_chips() {
+            let (_, changes) = chat_changes(&format!(
+                r#"{OPEN}
+                view:attach("main.rs")
+                view:attach({{ label = "main.rs:3-5", value = "src/main.rs#L3-5" }})"#
+            ));
+            assert_eq!(
+                changes,
+                [
+                    ChatChange::Attach(Attachment {
+                        label: "main.rs".into(),
+                        value: "main.rs".into(),
+                    }),
+                    ChatChange::Attach(Attachment {
+                        label: "main.rs:3-5".into(),
+                        value: "src/main.rs#L3-5".into(),
+                    }),
+                ]
+            );
+        }
+
+        #[test]
         fn invalid_arguments_are_errors() {
             let prefix = "init.lua:2: kugutsu.view";
             let cases = [
@@ -2897,6 +2922,19 @@ mod tests {
                 (
                     r#"view:set_completions("@", { "" })"#,
                     format!("{prefix}: set_completions: items[1]: must not be empty"),
+                ),
+                (
+                    "view:attach(nil)",
+                    format!("{prefix}: attach: attachment: expected a string or a table, got nil"),
+                ),
+                // `view.attach` だと attachment が nil になる
+                (
+                    r#"view.attach("x")"#,
+                    format!("{prefix}: attach: attachment: expected a string or a table, got nil"),
+                ),
+                (
+                    r#"view:attach({ label = "" })"#,
+                    format!("{prefix}: attach: attachment.label: must not be empty"),
                 ),
                 (
                     r#"view:append({ type = "x" })"#,
@@ -2988,7 +3026,8 @@ mod tests {
                 view:set_working({ label = "x" })
                 assert(view:ask({ title = "t", options = { { label = "a" } } }, function() end) == nil)
                 view:cancel_ask(0)
-                view:set_completions("/", { "compact" })"#,
+                view:set_completions("/", { "compact" })
+                view:attach("main.rs")"#,
             );
             assert!(runtime.take_view_requests().is_empty());
         }
@@ -3006,6 +3045,12 @@ mod tests {
             assert_eq!(
                 chat_error(source),
                 "init.lua:2: kugutsu.view: set_completions: not a chat view"
+            );
+            let source = r#"view = kugutsu.view.open({ kind = "terminal" })
+            view:attach("main.rs")"#;
+            assert_eq!(
+                chat_error(source),
+                "init.lua:2: kugutsu.view: attach: not a chat view"
             );
         }
 
@@ -3064,6 +3109,52 @@ mod tests {
             assert_eq!(
                 text(&runtime, "log"),
                 "submit:hi;interrupt;link:3:Open;link:nil:Open;"
+            );
+        }
+
+        #[test]
+        fn submit_passes_the_attachments_in_order() {
+            let (runtime, _) = view_requests(
+                r#"log = ""
+                view = kugutsu.view.open({
+                  kind = "chat",
+                  on_submit = function(text, attachments)
+                    log = log .. "[" .. text .. "]" .. #attachments
+                    for _, attachment in ipairs(attachments) do
+                      local keys = {}
+                      for key in pairs(attachment) do table.insert(keys, key) end
+                      table.sort(keys)
+                      log = log .. ";" .. attachment.label .. "=" .. attachment.value
+                        .. "(" .. table.concat(keys, ",") .. ")"
+                    end
+                    log = log .. "|"
+                  end,
+                })"#,
+            );
+            let attachment = |label: &str, value: &str| Attachment {
+                label: label.into(),
+                value: value.into(),
+            };
+            dispatch(
+                &runtime,
+                0,
+                ChatEvent::Submit {
+                    text: "hi".into(),
+                    attachments: vec![],
+                },
+            );
+            // 本文が空でもチップだけで届く
+            dispatch(
+                &runtime,
+                0,
+                ChatEvent::Submit {
+                    text: "".into(),
+                    attachments: vec![attachment("b.rs", "src/b.rs"), attachment("a.rs", "")],
+                },
+            );
+            assert_eq!(
+                text(&runtime, "log"),
+                "[hi]0|[]2;b.rs=src/b.rs(label,value);a.rs=(label,value)|"
             );
         }
 

@@ -289,10 +289,6 @@ impl Terminal {
         }
     }
 
-    pub fn clear_selection(&self) {
-        self.term.lock().selection = None;
-    }
-
     /// コピーする選択の文字列（[`selection::selection_text`]）。有効な選択が無ければ `None`。
     pub fn selection_text(&self) -> Option<String> {
         selection::selection_text(&self.term.lock())
@@ -936,15 +932,13 @@ mod tests {
         }
 
         #[test]
-        fn clear_and_update_without_selection() {
+        fn line_selection_and_update_without_selection() {
             let terminal = numbers();
-            terminal.start_selection(SelectionType::Lines, 0, 0, Side::Left);
-            assert_eq!(terminal.selection_text().as_deref(), Some("17\n"));
-            terminal.clear_selection();
-            assert_eq!(terminal.selection_text(), None);
             // 選択が無ければ何もしない
             terminal.update_selection(1, 1, Side::Right);
             assert_eq!(terminal.selection_text(), None);
+            terminal.start_selection(SelectionType::Lines, 0, 0, Side::Left);
+            assert_eq!(terminal.selection_text().as_deref(), Some("17\n"));
         }
 
         #[test]

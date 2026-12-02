@@ -490,10 +490,10 @@ mod tests {
             Some("cancelled"),
             Some("last"),
         ];
-        for (ask_id, body) in bodies.into_iter().enumerate() {
+        for (ask_id, body) in (0..).zip(bodies) {
             transcript.apply(
                 ChatChange::Ask {
-                    ask_id: ask_id as AskId,
+                    ask_id,
                     ask: with_body(body),
                 },
                 now,

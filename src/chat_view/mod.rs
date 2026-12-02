@@ -877,7 +877,6 @@ impl ChatView {
         // カードは `Render::render` の中で組み立てるので、window の文字の見た目にはまだ
         // ルートの文字色が積まれていない。色は明示する
         let base = items::markdown_base(window.text_style(), self.colors.foreground);
-        let color = hex(base.color);
         let name = format!("{prefix}-body");
         tagged(
             div()
@@ -885,11 +884,7 @@ impl ChatView {
                 .max_h(px(self.font_size * ASK_BODY_MAX_HEIGHT))
                 .overflow_y_scroll()
                 .track_scroll(&self.ask_body_scroll)
-                .child(tagged(
-                    self.render_markdown(body, &base, &name),
-                    // テストで色を確かめるための目印を兼ねる
-                    format!("{name}-color:{color}"),
-                )),
+                .child(self.render_markdown(body, base, &name)),
             name,
         )
         .into_any_element()
@@ -909,7 +904,7 @@ impl ChatView {
         let small = px(self.font_size * SMALL);
         let stacked = stacks_options(ask);
         let has_body = !body.is_empty();
-        let body = has_body.then(|| self.render_ask_body(&prefix, body, window));
+        let body_element = has_body.then(|| self.render_ask_body(&prefix, body, window));
         let options = ask
             .options
             .iter()
@@ -1006,7 +1001,7 @@ impl ChatView {
                         format!("{prefix}-description"),
                     )
                 }))
-                .children(body)
+                .children(body_element)
                 .child(options)
                 .children(submit_below.map(|submit| div().flex().flex_none().child(submit)))
                 .children(
@@ -1224,18 +1219,6 @@ fn mono_family(config: &Config, window: &Window) -> SharedString {
     )
     .unwrap_or_else(|| FALLBACK_MONO.to_string())
     .into()
-}
-
-/// 色の `#rrggbb`（テストの目印で、テーマの `u32` の色と比べる）。
-fn hex(color: gpui::Hsla) -> String {
-    let rgba = gpui::Rgba::from(color);
-    let byte = |channel: f32| (channel * 255.0).round() as u8;
-    format!(
-        "#{:02x}{:02x}{:02x}",
-        byte(rgba.r),
-        byte(rgba.g),
-        byte(rgba.b)
-    )
 }
 
 /// 選択肢を縦に並べるか（説明のある選択肢が 1 つでもあれば並べる）。
@@ -2062,11 +2045,18 @@ mod tests {
             "{description:?} {body:?}"
         );
         assert!(body.bottom() <= option.top(), "{body:?} {option:?}");
-        // assistant の項目と同じく描く（コード以外のブロックは共通の描画で担保する）
+        // assistant の項目と同じく描く（ブロックごとの見た目は共通の描画で担保する）。コードの
+        // 上（見出し・段落・箇条書き・引用）と下（罫線・段落）にもブロックが描かれている
+        let blocks = bounds(
+            cx,
+            format!("chat-ask-0-body-color:#{:06x}", ui_foreground()),
+        );
         let code = bounds(cx, "chat-ask-0-body-code-1".into());
-        assert!(body.top() < code.top() && code.bottom() <= body.bottom());
-        // 文字はテーマの前景色で描く（run は文字色を焼き込むので、土台の色を目印で確かめる）
-        let dark = Config::default().theme.ui.foreground;
+        assert!(blocks.top() < code.top(), "{blocks:?} {code:?}");
+        assert!(code.bottom() < blocks.bottom(), "{blocks:?} {code:?}");
+        // 文字はテーマの前景色で描く（run は文字色を焼き込むので、run に渡した土台の色を目印で
+        // 確かめる）
+        let dark = ui_foreground();
         assert!(rendered(cx, format!("chat-ask-0-body-color:#{dark:06x}")));
         let light = Config {
             theme: crate::theme::builtin("kugutsu-light").unwrap().clone(),
@@ -2096,6 +2086,7 @@ mod tests {
         assert_eq!(*events.borrow(), [answer(0, 1, None)]);
         assert!(rendered(cx, "chat-ask-1-body".into()));
         assert!(!rendered(cx, "chat-ask-1-input".into()));
+        assert!(!rendered(cx, "chat-ask-1-description".into()));
     }
 
     #[gpui::test]
@@ -2107,6 +2098,7 @@ mod tests {
         // 空や空白だけの body は、body が無いのと同じ
         for (id, body) in [(1, ""), (2, "\n\n")] {
             apply(&view, cx, bodied_ask_change(id, body, &[("Allow", false)]));
+            // 前のリクエストに答えて、このリクエストを出す
             type_text(cx, "1");
             assert!(!rendered(cx, format!("chat-ask-{id}-body")));
             assert_eq!(bounds(cx, format!("chat-ask-{id}")).size.height, height);
@@ -2135,8 +2127,20 @@ mod tests {
             bodied_ask_change(0, &long_body(100), &[("Allow", false)]),
         );
         // 高いウィンドウでも、body は上限の高さで止まり、残りはスクロールで見る
-        let limit = px(Config::default().font_size * ASK_BODY_MAX_HEIGHT);
-        assert_eq!(bounds(cx, "chat-ask-0-body".into()).size.height, limit);
+        assert_eq!(
+            bounds(cx, "chat-ask-0-body".into()).size.height,
+            body_limit()
+        );
+    }
+
+    /// 既定の文字の大きさでの body の高さの上限。
+    fn body_limit() -> Pixels {
+        px(Config::default().font_size * ASK_BODY_MAX_HEIGHT)
+    }
+
+    /// 既定のテーマの前景色。
+    fn ui_foreground() -> u32 {
+        Config::default().theme.ui.foreground
     }
 
     /// 入力欄がビューの中にあるか（カードに押し出されていない）。
@@ -2158,7 +2162,7 @@ mod tests {
         apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
         // 低いペインでは body が縮み、横並びのボタンと入力欄は押し出されない
         let body = bounds(cx, "chat-ask-0-body".into());
-        let limit = px(Config::default().font_size * ASK_BODY_MAX_HEIGHT);
+        let limit = body_limit();
         assert!(
             px(0.0) < body.size.height && body.size.height < limit,
             "{body:?}"
@@ -2221,7 +2225,9 @@ mod tests {
         click(cx, "chat-ask-0-option-1".into());
         let card = bounds(cx, "chat-ask-0".into());
         let submit = bounds(cx, "chat-ask-0-submit:enabled".into());
+        let composer = bounds(cx, "chat-composer-disabled".into());
         assert!(submit.bottom() <= card.bottom(), "{submit:?} {card:?}");
+        assert!(card.bottom() <= composer.top(), "{card:?} {composer:?}");
         click(cx, "chat-ask-0-submit:enabled".into());
         assert_eq!(*events.borrow(), [answer_many(0, &[1], None)]);
     }
@@ -2309,13 +2315,16 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_long_input_and_a_body_still_answer_with_keys(cx: &mut TestAppContext) {
+    fn a_long_input_and_a_body_keep_the_composer_in_view(cx: &mut TestAppContext) {
         let (view, events, cx) = open_chat(cx);
         cx.simulate_resize(size(px(320.0), px(480.0)));
-        // body が 0 まで縮んでも入らないカード。ボタンは枠からはみ出し得るが、キーでは答えられる
+        // body が 0 まで縮んでも入らないカード。カードは縮み、入力欄は押し出されない（横並びの
+        // ボタンは枠からはみ出し得る）。キーでは答えられる
         let mut ask = bodied_ask(&long_body(30), &[("Allow", false), ("Deny", false)]);
         ask.input = Some("cargo test\n".repeat(40));
         apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        assert_eq!(bounds(cx, "chat-ask-0-body".into()).size.height, px(0.0));
+        assert_composer_inside(cx);
         type_text(cx, "2");
         assert_eq!(*events.borrow(), [answer(0, 2, None)]);
     }

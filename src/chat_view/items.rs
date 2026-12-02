@@ -1,8 +1,8 @@
 //! transcript の項目（メッセージ・tool・diff・todo）の描画。
 
 use gpui::{
-    AnyElement, Context, FontStyle, FontWeight, Hsla, SharedString, StyledText, TextRun, TextStyle,
-    Window, div, font, prelude::*, px, relative, rgb, svg,
+    AnyElement, Context, Div, FontStyle, FontWeight, Hsla, SharedString, StyledText, TextRun,
+    TextStyle, Window, div, font, prelude::*, px, relative, rgb, svg,
 };
 
 use super::{CARD_RADIUS, ChatView, SMALL, TRANSCRIPT_PADDING};
@@ -91,22 +91,19 @@ impl ChatView {
     fn render_assistant(&self, blocks: &[Block], prefix: &str, window: &Window) -> AnyElement {
         let base = markdown_base(window.text_style(), self.colors.foreground);
         tagged(
-            self.render_markdown(blocks, &base, prefix),
+            self.render_markdown(blocks, base, prefix),
             format!("{prefix}-assistant"),
         )
         .into_any_element()
     }
 
     /// Markdown のブロックの列（assistant の項目とリクエストの body）。`base` は文字の土台の
-    /// 見た目で、[`markdown_base`] で作る。コードブロックには `{prefix}-code-N` の目印を付ける。
-    pub(super) fn render_markdown(
-        &self,
-        blocks: &[Block],
-        base: &TextStyle,
-        prefix: &str,
-    ) -> gpui::Div {
+    /// 見た目で、[`markdown_base`] で作る。コードブロックには `{prefix}-code-N`、ブロックの列には
+    /// 土台の色の `{prefix}-color:#rrggbb` の目印を付ける（呼ぶ側が外側に別の目印を付けられる
+    /// よう、列は 1 段内側の要素にする）。
+    pub(super) fn render_markdown(&self, blocks: &[Block], base: TextStyle, prefix: &str) -> Div {
         let prose = self.prose();
-        let base = base.clone();
+        let color = marker_hex(base.color);
         let mut code_blocks = 0;
         let children = blocks.iter().map(|block| match block {
             Block::Paragraph(spans) | Block::Heading { spans, .. } => prose
@@ -156,12 +153,14 @@ impl ChatView {
                 .bg(rgb(self.colors.bar_border))
                 .into_any_element(),
         });
-        div()
+        let blocks = div()
             .flex()
             .flex_col()
             .gap(px(8.0))
             .line_height(relative(1.6))
-            .children(children.collect::<Vec<_>>())
+            .children(children.collect::<Vec<_>>());
+        // テストで、run に渡した土台の色を確かめるための目印
+        div().child(tagged(blocks, format!("{prefix}-color:{color}")))
     }
 
     fn render_tool(
@@ -448,6 +447,18 @@ pub(super) fn markdown_base(window_style: TextStyle, foreground: u32) -> TextSty
         color: rgb(foreground).into(),
         ..window_style
     }
+}
+
+/// 目印に書く色の `#rrggbb`（テストで、テーマの `u32` の色と `{:06x}` で比べる）。
+fn marker_hex(color: Hsla) -> String {
+    let rgba = gpui::Rgba::from(color);
+    let byte = |channel: f32| (channel * 255.0).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        byte(rgba.r),
+        byte(rgba.g),
+        byte(rgba.b)
+    )
 }
 
 /// ブロックの文字の土台の見た目。見出しは太く、引用は薄い色にする。run は親の要素の文字の

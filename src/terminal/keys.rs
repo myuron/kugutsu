@@ -331,6 +331,8 @@ mod tests {
     #[test]
     fn copy_key_on_linux_is_ctrl_shift_c() {
         assert!(copy_key("ctrl-shift-c", false));
+        // キーが大文字で届いても同じ
+        assert!(copy_key("ctrl-shift-C", false));
         for other in [
             "cmd-c",
             "ctrl-c",

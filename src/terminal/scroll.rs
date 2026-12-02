@@ -35,7 +35,7 @@ pub enum Wheel {
 
 /// マウスレポート（xterm）でホイール 1 回分を送るバイト列。`col` / `row` は 0 始まりのセル位置。
 /// `sgr` は SGR 形式（DECSET 1006）が有効か。
-pub fn mouse_report(
+pub fn wheel_report(
     wheel: Wheel,
     col: usize,
     row: usize,
@@ -154,10 +154,8 @@ pub enum WheelMode {
 }
 
 pub fn wheel_mode(mode: TermMode) -> WheelMode {
-    if mode.intersects(TermMode::MOUSE_MODE) {
-        WheelMode::Report {
-            sgr: mode.contains(TermMode::SGR_MOUSE),
-        }
+    if let Some(reporting) = click_reporting(mode) {
+        WheelMode::Report { sgr: reporting.sgr }
     } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
         WheelMode::Arrows {
             app_cursor: mode.contains(TermMode::APP_CURSOR),
@@ -209,17 +207,17 @@ mod tests {
     }
 
     #[test]
-    fn sgr_mouse_report() {
+    fn sgr_wheel_report() {
         let none = Modifiers::default();
-        assert_eq!(mouse_report(Wheel::Up, 2, 4, &none, true), b"\x1b[<64;3;5M");
+        assert_eq!(wheel_report(Wheel::Up, 2, 4, &none, true), b"\x1b[<64;3;5M");
         assert_eq!(
-            mouse_report(Wheel::Down, 0, 0, &none, true),
+            wheel_report(Wheel::Down, 0, 0, &none, true),
             b"\x1b[<65;1;1M"
         );
     }
 
     #[test]
-    fn mouse_report_includes_modifiers() {
+    fn wheel_report_includes_modifiers() {
         let modifiers = Modifiers {
             shift: true,
             alt: true,
@@ -228,28 +226,28 @@ mod tests {
         };
         // Shift(4) + Alt(8) + Ctrl(16)
         assert_eq!(
-            mouse_report(Wheel::Up, 0, 0, &modifiers, true),
+            wheel_report(Wheel::Up, 0, 0, &modifiers, true),
             b"\x1b[<92;1;1M"
         );
     }
 
     #[test]
-    fn normal_mouse_report() {
+    fn normal_wheel_report() {
         let none = Modifiers::default();
         assert_eq!(
-            mouse_report(Wheel::Up, 2, 4, &none, false),
+            wheel_report(Wheel::Up, 2, 4, &none, false),
             [0x1b, b'[', b'M', 32 + 64, 32 + 3, 32 + 5]
         );
         assert_eq!(
-            mouse_report(Wheel::Down, 0, 0, &none, false),
+            wheel_report(Wheel::Down, 0, 0, &none, false),
             [0x1b, b'[', b'M', 32 + 65, 32 + 1, 32 + 1]
         );
     }
 
     #[test]
-    fn normal_mouse_report_clamps_far_positions() {
+    fn normal_wheel_report_clamps_far_positions() {
         // 通常形式は 1 バイトで座標を表すので 223 列（行）までしか送れない
-        let report = mouse_report(Wheel::Up, 500, 300, &Modifiers::default(), false);
+        let report = wheel_report(Wheel::Up, 500, 300, &Modifiers::default(), false);
         assert_eq!(report, [0x1b, b'[', b'M', 32 + 64, 255, 255]);
     }
 

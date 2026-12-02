@@ -899,7 +899,6 @@ mod tests {
 
     mod selection {
         use super::*;
-        use alacritty_terminal::selection::SelectionType;
 
         /// 1 から 20 までを 1 行ずつ出力して終わったターミナル（5 行の画面には 17 から 20 と、最後の改行の後の空行が残る）。
         fn numbers() -> Terminal {

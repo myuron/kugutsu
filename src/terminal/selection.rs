@@ -30,6 +30,7 @@ pub fn live_range<T>(term: &Term<T>) -> Option<SelectionRange> {
 
 /// コピーする選択の文字列。ソフトラップした行はつなぎ、各行の末尾の空白は除く。
 pub fn selection_text<T>(term: &Term<T>) -> Option<String> {
+    // 押し出された選択は、alacritty が端に丸めて別の行を含めてしまうので文字列にしない
     live_range(term)?;
     term.selection_to_string()
         .map(|text| trim_trailing_spaces(&text))
@@ -177,6 +178,14 @@ mod tests {
         screen.select(SelectionType::Simple, (0, 0), (0, 0));
         screen.write(b"\r\nd");
         assert_eq!(live_range(&screen.term), None);
+        assert_eq!(screen.text(), None);
+    }
+
+    #[test]
+    fn clearing_the_screen_clears_the_selection() {
+        let mut screen = Screen::new(10, 3, b"a\r\nb");
+        screen.select(SelectionType::Simple, (0, 0), (1, 0));
+        screen.write(b"\x1b[2J");
         assert_eq!(screen.text(), None);
     }
 

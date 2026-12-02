@@ -411,7 +411,7 @@ impl TerminalView {
                     self.terminal.size(),
                 );
                 let wheel = if lines > 0 { Wheel::Up } else { Wheel::Down };
-                let report = scroll::mouse_report(wheel, col, row, &event.modifiers, sgr);
+                let report = scroll::wheel_report(wheel, col, row, &event.modifiers, sgr);
                 self.terminal
                     .write(report.repeat(lines.unsigned_abs() as usize));
             }
@@ -818,6 +818,19 @@ fn cell_at(
     )
 }
 
+/// `origin` を左上とするセル格子で、`row` 行の `cols` の列（終端は含まない）を覆う矩形。
+fn selection_area(
+    origin: Point<Pixels>,
+    metrics: &CellMetrics,
+    row: usize,
+    cols: &Range<usize>,
+) -> Bounds<Pixels> {
+    Bounds::new(
+        cursor_cell_bounds(origin, metrics, row, cols.start).origin,
+        size(metrics.cell_width * cols.len() as f32, metrics.cell_height),
+    )
+}
+
 /// マウスの位置がセル格子の上端より上か、下端より下か。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Beyond {
@@ -899,10 +912,7 @@ fn paint_snapshot(
             }
         }
         if let Some(cols) = &row.selection {
-            let area = Bounds::new(
-                cell_origin(row_index, cols.start),
-                size(cell_width * cols.len() as f32, cell_height),
-            );
+            let area = selection_area(bounds.origin, metrics, row_index, cols);
             window.paint_quad(fill(area, selection_color));
         }
         for segment in &row.segments {
@@ -1199,6 +1209,15 @@ mod tests {
     }
 
     #[test]
+    fn selection_area_covers_the_selected_cells_of_the_row() {
+        let area = selection_area(point(px(5.0), px(5.0)), &test_metrics(), 2, &(3..7));
+        assert_eq!(
+            area,
+            Bounds::new(point(px(35.0), px(45.0)), size(px(40.0), px(20.0)))
+        );
+    }
+
+    #[test]
     fn pointer_cell_tells_the_side_of_the_cell() {
         let metrics = test_metrics();
         let origin = point(px(5.0), px(5.0));
@@ -1413,7 +1432,10 @@ mod tests {
         const LONG_OUTPUT: &str =
             "seq 1 200; printf ready; read line; printf \"got:$line|\"; sleep 30";
 
-        fn display_offset(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> usize {
+        pub(super) fn display_offset(
+            view: &Entity<TerminalView>,
+            cx: &mut VisualTestContext,
+        ) -> usize {
             view.read_with(cx, |view, _| view.terminal.display_offset())
         }
 
@@ -1425,7 +1447,7 @@ mod tests {
             view.read_with(cx, |view, _| view.scroll_position().is_some())
         }
 
-        fn top_row(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> String {
+        pub(super) fn top_row(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> String {
             view.read_with(cx, |view, _| {
                 view.terminal.snapshot(&view.colors).rows[0].text()
             })
@@ -1649,7 +1671,7 @@ mod tests {
 
     mod selection {
         use super::ime::{open_script, wait_for_screen};
-        use super::scroll_mode::wait_until;
+        use super::scroll_mode::{display_offset, top_row, wait_until};
         use super::*;
         use gpui::{
             Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta,
@@ -1702,16 +1724,9 @@ mod tests {
             view.read_with(cx, |view, _| view.terminal.selection_text())
         }
 
-        fn display_offset(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> usize {
-            view.read_with(cx, |view, _| view.terminal.display_offset())
-        }
-
-        fn top_row(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> String {
-            view.read_with(cx, |view, _| {
-                view.terminal.snapshot(&view.colors).rows[0].text()
-            })
-            .trim_end()
-            .to_string()
+        /// 画面の先頭行の文字列（行末の空白は除く）。
+        fn top_line(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> String {
+            top_row(view, cx).trim_end().to_string()
         }
 
         /// 実機と同じく、1 回目から `count` 回目までのクリックを down と up の順に送る。
@@ -1797,7 +1812,7 @@ mod tests {
         #[gpui::test]
         fn dragging_past_the_edges_scrolls_the_scrollback(cx: &mut TestAppContext) {
             let (view, cx) = open_script(cx, LONG_OUTPUT);
-            let top: usize = top_row(&view, cx).parse().unwrap();
+            let top: usize = top_line(&view, cx).parse().unwrap();
             let start = cell(&view, cx, 0, 0, 0.25);
             cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
             // 上端より上へ動かすたびに 1 行ずつさかのぼる
@@ -1847,7 +1862,7 @@ mod tests {
                 ..ScrollWheelEvent::default()
             });
             assert_eq!(display_offset(&view, cx), 5);
-            let top = top_row(&view, cx);
+            let top = top_line(&view, cx);
             let from = cell(&view, cx, 0, 0, 0.25);
             let to = cell(&view, cx, 2, 0, 0.75);
             drag(cx, from, to, Modifiers::none());
@@ -1886,7 +1901,7 @@ mod tests {
         fn copy_key_copies_in_scroll_mode(cx: &mut TestAppContext) {
             let (view, cx) = open_script(cx, LONG_OUTPUT);
             view.update(cx, |view, cx| view.enter_scroll_mode(cx));
-            let top = top_row(&view, cx);
+            let top = top_line(&view, cx);
             let from = cell(&view, cx, 0, 0, 0.25);
             let to = cell(&view, cx, 2, 0, 0.75);
             drag(cx, from, to, Modifiers::none());
@@ -2013,7 +2028,7 @@ mod tests {
             );
             let (view, cx) = open_script(cx, &script);
             view.update(cx, |view, cx| view.enter_scroll_mode(cx));
-            let top = top_row(&view, cx);
+            let top = top_line(&view, cx);
             let from = cell(&view, cx, 0, 0, 0.25);
             let to = cell(&view, cx, 2, 0, 0.75);
             drag(cx, from, to, Modifiers::none());

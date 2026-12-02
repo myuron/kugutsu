@@ -21,7 +21,7 @@ use crate::config::Config;
 use crate::font;
 use crate::terminal::content::{Cursor, Snapshot, Style};
 use crate::terminal::scroll::{
-    self, ButtonAction, PointerMode, Wheel, WheelAccumulator, WheelMode,
+    self, ButtonAction, ClickReporting, PointerMode, Wheel, WheelAccumulator, WheelMode,
 };
 use crate::terminal::scroll_mode::{Anchor, ScrollModeAction, scroll_mode_action};
 use crate::terminal::selection::selection_type;
@@ -68,7 +68,7 @@ pub struct TerminalView {
     scroll_mode: Option<Anchor>,
     /// 選択したテキストに重ねる色（テーマの `ui.accent` から作る）。
     selection_color: Hsla,
-    /// マウスのボタンを押したままの操作。
+    /// ボタンを押したままマウスを動かしている間の状態（押していなければ `None`）。
     drag: Option<Drag>,
     _events: Task<()>,
     _blur: Subscription,
@@ -77,9 +77,14 @@ pub struct TerminalView {
 /// マウスのボタンを押したままの操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Drag {
-    /// 左ボタンでテキストを選択している。`last` は最後に選択の終点にしたセル。
-    Selecting { last: PointerCell },
+    /// 左ボタンでテキストを選択している。`last` は最後に選択の終点にしたセル、`position` はそのときの
+    /// マウスの位置。
+    Selecting {
+        last: PointerCell,
+        position: Point<Pixels>,
+    },
     /// マウスを使うプログラムへ `button` の操作を報告している。`last` は最後に報告したセル（列, 行）。
+    /// 報告には左右どちらの半分か（`Side`）は関係ないので持たない。
     Reporting {
         button: MouseButton,
         last: (usize, usize),
@@ -449,15 +454,24 @@ impl TerminalView {
         action: ButtonAction,
         cell: PointerCell,
         modifiers: &Modifiers,
-        sgr: bool,
+        reporting: ClickReporting,
     ) -> bool {
         let Some(report) =
-            scroll::button_report(button, action, cell.col, cell.row, modifiers, sgr)
+            scroll::button_report(button, action, cell.col, cell.row, modifiers, reporting.sgr)
         else {
             return false;
         };
         self.terminal.write(report);
         true
+    }
+
+    /// プログラムへ報告している `button` のドラッグを終える。プログラムがまだマウスを使っていれば
+    /// 離しを送る（途中でやめていれば送らない）。
+    fn end_reporting(&mut self, button: MouseButton, cell: PointerCell, modifiers: &Modifiers) {
+        self.drag = None;
+        if let Some(reporting) = self.terminal.click_reporting() {
+            self.report_button(button, ButtonAction::Release, cell, modifiers, reporting);
+        }
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -468,12 +482,19 @@ impl TerminalView {
             .pointer_mode(event.modifiers.shift, self.scroll_mode.is_some());
         match mode {
             PointerMode::Report(reporting) => {
+                // 報告中に別のボタンを押したら、前のボタンは離したことにする（ドラッグは 1 つしか
+                // 追えないので、離しを送らずに捨てるとプログラムには押したままに見える）
+                if let Some(Drag::Reporting { button, .. }) = self.drag
+                    && button != event.button
+                {
+                    self.end_reporting(button, cell, &event.modifiers);
+                }
                 if self.report_button(
                     event.button,
                     ButtonAction::Press,
                     cell,
                     &event.modifiers,
-                    reporting.sgr,
+                    reporting,
                 ) {
                     self.drag = Some(Drag::Reporting {
                         button: event.button,
@@ -489,7 +510,10 @@ impl TerminalView {
                     cell.row,
                     cell.side,
                 );
-                self.drag = Some(Drag::Selecting { last: cell });
+                self.drag = Some(Drag::Selecting {
+                    last: cell,
+                    position: event.position,
+                });
                 cx.notify();
             }
             PointerMode::Select => {}
@@ -504,44 +528,43 @@ impl TerminalView {
         };
         let cell = self.pointer_cell(event.position);
         match drag {
-            Drag::Selecting { last } => {
+            Drag::Selecting { last, position } => {
+                // Wayland の gpui はどのボタンを離しても pressed_button を None にするので、選択中に
+                // 右ボタンを押して離しても選択のドラッグは終わる（up の取りこぼしに備えた判定の副作用）
                 if event.pressed_button != Some(MouseButton::Left) {
                     self.drag = None;
                     return;
                 }
-                // 上端・下端の外では、動かすたびにスクロールバックを 1 行動かして選択を伸ばす
+                // 上端・下端の外では、マウスを動かすたびにスクロールバックを 1 行動かして選択を伸ばす。
+                // macOS の gpui は止めている間も同じ位置の移動を送り直すので、位置が変わったときだけ動かす
                 let scroll = match cell.beyond {
                     Some(Beyond::Above) => 1,
                     Some(Beyond::Below) => -1,
                     None => 0,
                 };
-                if scroll != 0 {
+                if scroll != 0 && event.position != position {
                     self.scroll_scrollback(scroll);
                 } else if cell == last {
                     return;
                 }
                 self.terminal
                     .update_selection(cell.col, cell.row, cell.side);
-                self.drag = Some(Drag::Selecting { last: cell });
+                self.drag = Some(Drag::Selecting {
+                    last: cell,
+                    position: event.position,
+                });
                 cx.notify();
             }
             Drag::Reporting { button, last } => {
+                if event.pressed_button != Some(button) {
+                    self.end_reporting(button, cell, &event.modifiers);
+                    return;
+                }
                 // 途中でプログラムがマウスを使うのをやめていれば、もう送らない
                 let Some(reporting) = self.terminal.click_reporting() else {
                     self.drag = None;
                     return;
                 };
-                if event.pressed_button != Some(button) {
-                    self.report_button(
-                        button,
-                        ButtonAction::Release,
-                        cell,
-                        &event.modifiers,
-                        reporting.sgr,
-                    );
-                    self.drag = None;
-                    return;
-                }
                 if !reporting.drag || (cell.col, cell.row) == last {
                     return;
                 }
@@ -550,7 +573,7 @@ impl TerminalView {
                     ButtonAction::Drag,
                     cell,
                     &event.modifiers,
-                    reporting.sgr,
+                    reporting,
                 );
                 self.drag = Some(Drag::Reporting {
                     button,
@@ -565,17 +588,8 @@ impl TerminalView {
         match self.drag {
             Some(Drag::Selecting { .. }) if event.button == MouseButton::Left => self.drag = None,
             Some(Drag::Reporting { button, .. }) if event.button == button => {
-                self.drag = None;
-                if let Some(reporting) = self.terminal.click_reporting() {
-                    let cell = self.pointer_cell(event.position);
-                    self.report_button(
-                        button,
-                        ButtonAction::Release,
-                        cell,
-                        &event.modifiers,
-                        reporting.sgr,
-                    );
-                }
+                let cell = self.pointer_cell(event.position);
+                self.end_reporting(button, cell, &event.modifiers);
             }
             _ => {}
         }
@@ -1742,8 +1756,13 @@ mod tests {
             drag(cx, from, to, Modifiers::none());
             assert_eq!(selection_text(&view, cx).as_deref(), Some("world\nsecond"));
             // ハイライトに使う範囲もスナップショットに載る
-            let rows = view.read_with(cx, |view, _| view.terminal.snapshot(&view.colors).rows);
-            assert_eq!(rows[0].selection.as_ref().map(|cols| cols.start), Some(6));
+            let (rows, cols) = view.read_with(cx, |view, _| {
+                (
+                    view.terminal.snapshot(&view.colors).rows,
+                    usize::from(view.grid_size().cols),
+                )
+            });
+            assert_eq!(rows[0].selection, Some(6..cols));
             assert_eq!(rows[1].selection, Some(0..6));
         }
 
@@ -1794,11 +1813,29 @@ mod tests {
                 Some(expected.as_str())
             );
             // 下端より下へ動かすと最下部の方へ戻る
-            let below = point(start.x, px(10_000.0));
-            cx.simulate_mouse_move(below, Some(MouseButton::Left), Modifiers::none());
-            cx.simulate_mouse_move(below, Some(MouseButton::Left), Modifiers::none());
+            for y in [10_000.0, 10_001.0] {
+                let below = point(start.x, px(y));
+                cx.simulate_mouse_move(below, Some(MouseButton::Left), Modifiers::none());
+            }
             assert_eq!(display_offset(&view, cx), 1);
-            cx.simulate_mouse_up(below, MouseButton::Left, Modifiers::none());
+            // 終点は最下行（1 行さかのぼっているので ready の 1 行上の 200）の行頭
+            let expected: Vec<String> = (top..200).map(|n| n.to_string()).collect();
+            assert_eq!(selection_text(&view, cx), Some(expected.join("\n")));
+            cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::none());
+        }
+
+        #[gpui::test]
+        fn holding_still_past_the_edge_scrolls_only_once(cx: &mut TestAppContext) {
+            // macOS の gpui はボタンを押したまま止めている間も、同じ位置の移動を送り直す
+            let (view, cx) = open_script(cx, LONG_OUTPUT);
+            let start = cell(&view, cx, 0, 0, 0.25);
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+            let above = point(start.x, px(1.0));
+            for _ in 0..3 {
+                cx.simulate_mouse_move(above, Some(MouseButton::Left), Modifiers::none());
+            }
+            assert_eq!(display_offset(&view, cx), 1);
+            cx.simulate_mouse_up(above, MouseButton::Left, Modifiers::none());
         }
 
         #[gpui::test]
@@ -1809,6 +1846,7 @@ mod tests {
                 delta: ScrollDelta::Lines(point(0.0, 5.0)),
                 ..ScrollWheelEvent::default()
             });
+            assert_eq!(display_offset(&view, cx), 5);
             let top = top_row(&view, cx);
             let from = cell(&view, cx, 0, 0, 0.25);
             let to = cell(&view, cx, 2, 0, 0.75);
@@ -1886,13 +1924,50 @@ mod tests {
         }
 
         #[gpui::test]
-        fn right_click_is_reported_to_programs_using_the_mouse(cx: &mut TestAppContext) {
-            let script = reporting_script("\\033[?1000h\\033[?1006h", 18);
+        fn middle_and_right_clicks_are_reported_to_programs_using_the_mouse(
+            cx: &mut TestAppContext,
+        ) {
+            // 中ボタンの押下と離し、右ボタンの押下と離し（9 バイトずつ）
+            let script = reporting_script("\\033[?1000h\\033[?1006h", 36);
             let (view, cx) = open_script(cx, &script);
             let at = cell(&view, cx, 2, 1, 0.5);
+            for button in [MouseButton::Middle, MouseButton::Right] {
+                cx.simulate_mouse_down(at, button, Modifiers::none());
+                cx.simulate_mouse_up(at, button, Modifiers::none());
+            }
+            wait_for_screen(&view, cx, "got:[<1;3;2M[<1;3;2m[<2;3;2M[<2;3;2m|");
+        }
+
+        #[gpui::test]
+        fn pressing_another_button_releases_the_first_one(cx: &mut TestAppContext) {
+            // 左の押下、右を押したときに送る左の離し、右の押下（9 バイトずつ）
+            let script = reporting_script("\\033[?1002h\\033[?1006h", 27);
+            let (view, cx) = open_script(cx, &script);
+            let at = cell(&view, cx, 2, 1, 0.5);
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
             cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
-            cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
-            wait_for_screen(&view, cx, "got:[<2;3;2M[<2;3;2m|");
+            wait_for_screen(&view, cx, "got:[<0;3;2M[<0;3;2m[<2;3;2M|");
+        }
+
+        #[gpui::test]
+        fn drag_ends_when_the_program_stops_using_the_mouse(cx: &mut TestAppContext) {
+            // 押下の 9 バイトを読んだらマウスレポートをやめ、次に届いた 1 バイトを表示する
+            let script = "stty raw -echo; printf '\\033[?1002h\\033[?1006hready'; \
+                dd bs=1 count=9 >/dev/null 2>&1; printf '\\033[?1002l\\033[?1006loff'; \
+                reply=$(dd bs=1 count=1 2>/dev/null); printf 'got:%s|' \"$reply\"; sleep 30";
+            let (view, cx) = open_script(cx, script);
+            let from = cell(&view, cx, 2, 1, 0.5);
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            wait_for_screen(&view, cx, "off");
+            wait_until(&view, cx, "mouse reporting off", |view| {
+                view.terminal.click_reporting().is_none()
+            });
+            // 移動も離しも送らない（最初に届くのが目印の z）
+            let to = cell(&view, cx, 4, 1, 0.5);
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+            cx.simulate_keystrokes("z");
+            wait_for_screen(&view, cx, "got:z|");
         }
 
         #[gpui::test]
@@ -1918,10 +1993,12 @@ mod tests {
             let (view, cx) = open_script(cx, script);
             let from = cell(&view, cx, 0, 0, 0.25);
             let to = cell(&view, cx, 4, 0, 0.75);
-            cx.simulate_mouse_down(from, MouseButton::Right, Modifiers::none());
-            cx.simulate_mouse_move(to, Some(MouseButton::Right), Modifiers::none());
-            cx.simulate_mouse_up(to, MouseButton::Right, Modifiers::none());
-            assert_eq!(selection_text(&view, cx), None);
+            for button in [MouseButton::Middle, MouseButton::Right] {
+                cx.simulate_mouse_down(from, button, Modifiers::none());
+                cx.simulate_mouse_move(to, Some(button), Modifiers::none());
+                cx.simulate_mouse_up(to, button, Modifiers::none());
+                assert_eq!(selection_text(&view, cx), None, "{button:?}");
+            }
             cx.simulate_keystrokes("z");
             wait_for_screen(&view, cx, "got:z|");
         }
@@ -1936,10 +2013,11 @@ mod tests {
             );
             let (view, cx) = open_script(cx, &script);
             view.update(cx, |view, cx| view.enter_scroll_mode(cx));
+            let top = top_row(&view, cx);
             let from = cell(&view, cx, 0, 0, 0.25);
             let to = cell(&view, cx, 2, 0, 0.75);
             drag(cx, from, to, Modifiers::none());
-            assert!(selection_text(&view, cx).is_some());
+            assert_eq!(selection_text(&view, cx), Some(top));
             cx.simulate_keystrokes("q z");
             wait_for_screen(&view, cx, "got:z|");
         }

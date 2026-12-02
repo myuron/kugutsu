@@ -2234,6 +2234,7 @@ mod tests {
             "{wrapped_title:?} {tool:?} {card:?}"
         );
         // 長い header と長い tool は 1 行に切り詰めてカードからはみ出さず、タイトルは潰れない
+        // （1 行のときの高さは、ask 0 の header・タイトルと ask 1 の tool で比べる）
         type_text(cx, "1");
         let card = bounds(cx, "chat-ask-2".into());
         let clipped_header = bounds(cx, format!("chat-ask-2-header:{long_header}"));

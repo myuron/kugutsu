@@ -100,7 +100,7 @@ pub struct Ask {
     pub title: String,
     /// タイトルの上にチップで出す短いラベル（質問の "Auth method" など）。空や改行は含まない。
     pub header: Option<String>,
-    /// ツールの名前（カードの右上に出す）。
+    /// ツールの名前（タイトルの行の右端に出す。長ければ切り詰める）。
     pub tool: Option<String>,
     /// 実行するコマンドや入力。
     pub input: Option<String>,

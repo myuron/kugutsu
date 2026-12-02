@@ -477,18 +477,18 @@ impl TerminalView {
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         // ペインをアクティブにする親のハンドラにも届くよう、伝播は止めない
         let cell = self.pointer_cell(event.position);
+        // 報告中に別のボタンを押したら（Shift+左クリックで選択を始める場合も）、前のボタンは離したことに
+        // する。ドラッグは 1 つしか追えないので、離しを送らずに捨てるとプログラムには押したままに見える
+        if let Some(Drag::Reporting { button, .. }) = self.drag
+            && button != event.button
+        {
+            self.end_reporting(button, cell, &event.modifiers);
+        }
         let mode = self
             .terminal
             .pointer_mode(event.modifiers.shift, self.scroll_mode.is_some());
         match mode {
             PointerMode::Report(reporting) => {
-                // 報告中に別のボタンを押したら、前のボタンは離したことにする（ドラッグは 1 つしか
-                // 追えないので、離しを送らずに捨てるとプログラムには押したままに見える）
-                if let Some(Drag::Reporting { button, .. }) = self.drag
-                    && button != event.button
-                {
-                    self.end_reporting(button, cell, &event.modifiers);
-                }
                 if self.report_button(
                     event.button,
                     ButtonAction::Press,
@@ -2053,13 +2053,61 @@ mod tests {
 
         #[gpui::test]
         fn lost_mouse_up_sends_the_release_to_the_program(cx: &mut TestAppContext) {
-            // 押下 ESC[<0;3;2M と、ボタンが離れていたと分かったときの離し ESC[<0;3;2m（9 + 9 バイト）
-            let script = reporting_script("\\033[?1002h\\033[?1006h", 18);
+            // 押下 ESC[<0;3;2M と、ボタンが離れていたと分かったときの離し ESC[<0;3;2m（9 + 9 バイト）、
+            // 目印の z（1 バイト）
+            let script = reporting_script("\\033[?1002h\\033[?1006h", 19);
             let (view, cx) = open_script(cx, &script);
             let at = cell(&view, cx, 2, 1, 0.5);
             cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
             cx.simulate_mouse_move(at, None, Modifiers::none());
-            wait_for_screen(&view, cx, "got:[<0;3;2M[<0;3;2m|");
+            // 遅れて届いた up では離しを二重に送らない
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            cx.simulate_keystrokes("z");
+            wait_for_screen(&view, cx, "got:[<0;3;2M[<0;3;2mz|");
+        }
+
+        #[gpui::test]
+        fn shift_click_while_reporting_releases_the_reported_button(cx: &mut TestAppContext) {
+            // 右の押下と、Shift+左クリックで選択を始めるときに送る右の離し（9 + 9 バイト）。離しには
+            // そのとき押している Shift が付く（2 + 4）
+            let script = reporting_script("\\033[?1002h\\033[?1006h", 18);
+            let (view, cx) = open_script(cx, &script);
+            let at = cell(&view, cx, 2, 1, 0.5);
+            cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::shift());
+            wait_for_screen(&view, cx, "got:[<2;3;2M[<6;3;2m|");
+        }
+
+        /// ビューが描き直しを求めた（`cx.notify`）回数を数える。
+        fn count_notifications(
+            view: &Entity<TerminalView>,
+            cx: &mut VisualTestContext,
+        ) -> (Rc<Cell<usize>>, gpui::Subscription) {
+            let count = Rc::new(Cell::new(0));
+            let subscription = cx.update({
+                let count = count.clone();
+                |_, cx| cx.observe(view, move |_, _| count.set(count.get() + 1))
+            });
+            (count, subscription)
+        }
+
+        #[gpui::test]
+        fn selecting_redraws_only_when_the_end_moves(cx: &mut TestAppContext) {
+            let (view, cx) = open_script(cx, TWO_LINES);
+            let (count, _subscription) = count_notifications(&view, cx);
+            let from = cell(&view, cx, 0, 0, 0.25);
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            let after_down = count.get();
+            assert!(after_down > 0, "pressing starts a selection to draw");
+            let to = cell(&view, cx, 4, 0, 0.75);
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+            let after_move = count.get();
+            assert!(after_move > after_down, "moving to another cell redraws");
+            // 同じセルの同じ半分の中では描き直さない
+            let same = cell(&view, cx, 4, 0, 0.9);
+            cx.simulate_mouse_move(same, Some(MouseButton::Left), Modifiers::none());
+            assert_eq!(count.get(), after_move);
+            cx.simulate_mouse_up(same, MouseButton::Left, Modifiers::none());
         }
 
         #[gpui::test]

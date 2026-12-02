@@ -225,8 +225,8 @@ fn parse_dropdown_option(value: &Value, path: &str) -> Result<(DropdownOption, S
     }
 }
 
-/// 1 行の名前（補完の候補とチップの label、ドロップダウンの id・value・label、リクエストの header）。空と改行（入れると
-/// 複数行になる）はエラー。
+/// 1 行の名前（補完の候補とチップの label、ドロップダウンの id・value・label、リクエストの
+/// header）。空と改行（入れると複数行になる）はエラー。
 fn one_line_label(label: String, path: &str) -> Result<String, String> {
     if label.is_empty() {
         Err(format!("{path}: must not be empty"))
@@ -817,7 +817,8 @@ mod tests {
     fn asks() {
         assert_eq!(
             with(
-                r#"{ title = "Run this command?", header = "Auth method", tool = "Bash", input = "cargo test",
+                r#"{ title = "Run this command?", header = "Auth method",
+                     tool = "Bash", input = "cargo test",
                      description = "Runs the tests",
                      options = { { label = "Allow", description = "Run it once" },
                                  { label = "Deny", message = true },
@@ -921,33 +922,30 @@ mod tests {
 
     #[test]
     fn ask_headers() {
-        let header = |value: &str| {
-            with(
-                &format!(
-                    r#"{{ title = "t", header = {value}, options = {{ {{ label = "a" }} }} }}"#
-                ),
-                parse_ask,
-            )
-            .map(|ask| ask.header)
-        };
+        let header = |source: &str| with(source, parse_ask).map(|ask| ask.header);
         assert_eq!(
-            with(
-                r#"{ title = "t", options = { { label = "a" } } }"#,
-                parse_ask
-            )
-            .map(|ask| ask.header),
+            header(r#"{ title = "t", options = { { label = "a" } } }"#),
             Ok(None)
         );
         // 空白だけはチップの label と同じく許す
-        assert_eq!(header(r#"" ""#), Ok(Some(" ".into())));
-        assert_err(header("1"), "request.header: expected string, got number");
-        assert_err(header(r#""""#), "request.header: must not be empty");
+        assert_eq!(
+            header(r#"{ title = "t", header = " ", options = { { label = "a" } } }"#),
+            Ok(Some(" ".into()))
+        );
         assert_err(
-            header(r#""a\nb""#),
+            header(r#"{ title = "t", header = 1, options = { { label = "a" } } }"#),
+            "request.header: expected string, got number",
+        );
+        assert_err(
+            header(r#"{ title = "t", header = "", options = { { label = "a" } } }"#),
+            "request.header: must not be empty",
+        );
+        assert_err(
+            header(r#"{ title = "t", header = "a\nb", options = { { label = "a" } } }"#),
             "request.header: must not contain a newline",
         );
         assert_err(
-            header(r#""a\rb""#),
+            header(r#"{ title = "t", header = "a\rb", options = { { label = "a" } } }"#),
             "request.header: must not contain a newline",
         );
     }

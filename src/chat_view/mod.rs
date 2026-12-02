@@ -984,16 +984,20 @@ impl ChatView {
                                 format!("{prefix}-header:{header}"),
                             )
                         }))
+                        // 残りの幅を取って tool を右端に寄せ、長ければ折り返す（文字は折り返さない
+                        // 幅より縮まないので、`min_w(0)` で縮められるようにする）
                         .child(tagged(
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(ask.title.clone()),
                             format!("{prefix}-title-text"),
                         ))
-                        .child(div().flex_1())
                         .children(ask.tool.as_ref().map(|tool| {
                             tagged(
                                 div()
+                                    .flex_none()
                                     .text_size(small)
                                     .text_color(rgb(ui.inactive_foreground))
                                     .child(tool.clone()),
@@ -2139,22 +2143,31 @@ mod tests {
                 ..both
             },
         ];
+        let expected: Vec<_> = asks
+            .iter()
+            .map(|ask| (ask.tool.is_some(), ask.input.is_some()))
+            .collect();
         for (id, ask) in asks.into_iter().enumerate() {
-            let (tool, input) = (ask.tool.is_some(), ask.input.is_some());
             let ask_id = id as u64;
             apply(&view, cx, ChatChange::Ask { ask_id, ask });
+        }
+        for (id, (has_tool, has_input)) in expected.into_iter().enumerate() {
             if id > 0 {
                 // 前のリクエストに答えて、このリクエストを出す
                 type_text(cx, "1");
             }
+            assert!(
+                rendered(cx, format!("chat-ask-{id}-title-text")),
+                "ask {id}"
+            );
             assert_eq!(
                 rendered(cx, format!("chat-ask-{id}-tool:Bash")),
-                tool,
+                has_tool,
                 "ask {id}"
             );
             assert_eq!(
                 rendered(cx, format!("chat-ask-{id}-input")),
-                input,
+                has_input,
                 "ask {id}"
             );
         }
@@ -2180,18 +2193,16 @@ mod tests {
         let long_header = "x".repeat(200);
         let asks = [
             question("Which auth?", Some("Auth method")),
-            question(&long_title, Some("Auth method")),
+            Ask {
+                tool: Some("Bash".into()),
+                ..question(&long_title, Some("Auth method"))
+            },
             question("Which auth?", Some(&long_header)),
+            question("Which auth?", None),
         ];
         for (id, ask) in asks.into_iter().enumerate() {
-            apply(
-                &view,
-                cx,
-                ChatChange::Ask {
-                    ask_id: id as u64,
-                    ask,
-                },
-            );
+            let ask_id = id as u64;
+            apply(&view, cx, ChatChange::Ask { ask_id, ask });
         }
         // タイトルの左に、同じ行で並べる
         let header = bounds(cx, "chat-ask-0-header:Auth method".into());
@@ -2201,28 +2212,48 @@ mod tests {
             header.top() < title.bottom() && title.top() < header.bottom(),
             "{header:?} {title:?}"
         );
-        // 長いタイトルに押されても縮まない（タイトルのほうが折り返す）
+        // 長いタイトルは折り返してカードに収まり、header は縮まず、tool もカードの中に残る
         type_text(cx, "1");
-        let pushed = bounds(cx, "chat-ask-1-header:Auth method".into());
-        assert_eq!(pushed.size.width, header.size.width);
-        let wrapped = bounds(cx, "chat-ask-1-title-text".into());
-        assert!(pushed.right() <= wrapped.left(), "{pushed:?} {wrapped:?}");
-        // 長い header は切り詰め、カードからはみ出さない
+        let card = bounds(cx, "chat-ask-1".into());
+        let pushed_header = bounds(cx, "chat-ask-1-header:Auth method".into());
+        assert_eq!(pushed_header.size.width, header.size.width);
+        let wrapped_title = bounds(cx, "chat-ask-1-title-text".into());
+        assert!(
+            pushed_header.right() <= wrapped_title.left(),
+            "{pushed_header:?} {wrapped_title:?}"
+        );
+        assert!(
+            wrapped_title.right() <= card.right(),
+            "{wrapped_title:?} {card:?}"
+        );
+        assert!(
+            wrapped_title.size.height > title.size.height,
+            "{wrapped_title:?} {title:?}"
+        );
+        let tool = bounds(cx, "chat-ask-1-tool:Bash".into());
+        assert!(
+            wrapped_title.right() <= tool.left() && tool.right() <= card.right(),
+            "{wrapped_title:?} {tool:?} {card:?}"
+        );
+        // 長い header は 1 行に切り詰め、カードからはみ出さない
         type_text(cx, "1");
         let card = bounds(cx, "chat-ask-2".into());
-        let long = bounds(cx, format!("chat-ask-2-header:{long_header}"));
-        assert!(long.right() <= card.right(), "{long:?} {card:?}");
-        let title = bounds(cx, "chat-ask-2-title-text".into());
-        assert!(title.right() <= card.right(), "{title:?} {card:?}");
-        // header が無ければチップを描かない
-        apply(
-            &view,
-            cx,
-            ChatChange::Ask {
-                ask_id: 3,
-                ask: question("Which auth?", None),
-            },
+        let long_header = bounds(cx, format!("chat-ask-2-header:{long_header}"));
+        assert!(
+            long_header.right() <= card.right(),
+            "{long_header:?} {card:?}"
         );
+        // 折り返していれば 1 行分以上高くなる（切り詰めの有無で 0.5px ほど丸めが変わる）
+        assert!(
+            (long_header.size.height - header.size.height).abs() < px(1.0),
+            "{long_header:?} {header:?}"
+        );
+        let short_title = bounds(cx, "chat-ask-2-title-text".into());
+        assert!(
+            short_title.right() <= card.right(),
+            "{short_title:?} {card:?}"
+        );
+        // header が無ければチップを描かない
         type_text(cx, "1");
         assert!(rendered(cx, "chat-ask-3-title-text".into()));
         assert!(!rendered(cx, "chat-ask-3-header:Auth method".into()));

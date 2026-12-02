@@ -829,3 +829,7 @@ inputs.kugutsu.url = "github:myuron/kugutsu";
 - The name of each plugin must match its name in the spec (the last part of its URL without `.git`, or `name`). A plugin is loaded only when it is in the spec.
 - `fetchFromGitHub` names its result `source` unless `name` is given; pass `name`, or use the `{ name, src }` form.
 - Two plugins with the same name are an error.
+
+## License
+
+Kugutsu is licensed under the [MIT License](LICENSE).

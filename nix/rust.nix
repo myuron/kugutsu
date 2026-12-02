@@ -100,4 +100,8 @@ rustPlatform.buildRustPackage {
     + ''
       wrapProgram $out/bin/kugutsu ${gitPath}
     '';
+
+  meta = {
+    license = lib.licenses.mit;
+  };
 }

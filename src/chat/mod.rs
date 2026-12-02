@@ -98,7 +98,7 @@ pub struct Working {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ask {
     pub title: String,
-    /// タイトルの前にチップで出す短いラベル（質問の "Auth method" など）。空や改行は含まない。
+    /// タイトルの上にチップで出す短いラベル（質問の "Auth method" など）。空や改行は含まない。
     pub header: Option<String>,
     /// ツールの名前（カードの右上に出す）。
     pub tool: Option<String>,

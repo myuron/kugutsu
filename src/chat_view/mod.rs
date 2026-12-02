@@ -960,6 +960,14 @@ impl ChatView {
                 .border_1()
                 .border_color(rgb(tint))
                 .bg(with_alpha(tint, ASK_TINT))
+                // header はタイトルの行の上に、自分の行で出す（タイトルと幅を取り合わない）。
+                // 長ければカードの幅で 1 行に切り詰める
+                .children(ask.header.as_ref().map(|header| {
+                    div().flex().child(tagged(
+                        self.chip().truncate().child(header.clone()),
+                        format!("{prefix}-header:{header}"),
+                    ))
+                }))
                 .child(tagged(
                     div()
                         .flex()
@@ -972,21 +980,9 @@ impl ChatView {
                                 .size(px(16.0))
                                 .text_color(rgb(tint)),
                         )
-                        // header と tool は縮めず（タイトルが `flex_1` で残りの幅だけを取る）、
-                        // タイトルのほうを折り返す。長すぎるものは行の幅の一部で切って、
-                        // カードからはみ出さないようにする
-                        .children(ask.header.as_ref().map(|header| {
-                            tagged(
-                                self.chip()
-                                    .flex_none()
-                                    .max_w(relative(0.5))
-                                    .truncate()
-                                    .child(header.clone()),
-                                format!("{prefix}-header:{header}"),
-                            )
-                        }))
                         // 残りの幅を取って tool を右端に寄せ、長ければ折り返す（文字は折り返さない
-                        // 幅より縮まないので、`min_w(0)` で縮められるようにする）
+                        // 幅より縮まないので、`min_w(0)` で縮められるようにする）。tool は縮めず、
+                        // 長ければ行の 3 割で切り詰めて、タイトルの幅を残す
                         .child(tagged(
                             div()
                                 .flex_1()
@@ -2150,11 +2146,10 @@ mod tests {
             .iter()
             .map(|ask| (ask.tool.is_some(), ask.input.is_some()))
             .collect();
-        for (id, ask) in asks.into_iter().enumerate() {
-            let ask_id = id as u64;
+        for (ask_id, ask) in (0..).zip(asks) {
             apply(&view, cx, ChatChange::Ask { ask_id, ask });
         }
-        for (id, (has_tool, has_input)) in expected.into_iter().enumerate() {
+        for (id, (has_tool, has_input)) in (0..).zip(expected) {
             if id > 0 {
                 // 前のリクエストに答えて、このリクエストを出す
                 type_text(cx, "1");
@@ -2188,70 +2183,65 @@ mod tests {
         }
     }
 
+    /// 1 行のままか（切り詰めると 0.5px ほど丸めが変わるので、1px 未満の差は許す）。
+    fn same_height(a: gpui::Bounds<gpui::Pixels>, b: gpui::Bounds<gpui::Pixels>) -> bool {
+        (a.size.height - b.size.height).abs() < px(1.0)
+    }
+
     #[gpui::test]
-    fn ask_headers_are_drawn_as_chips_before_titles(cx: &mut TestAppContext) {
+    fn ask_cards_fit_headers_titles_and_tools(cx: &mut TestAppContext) {
         let (view, _events, cx) = open_chat(cx);
-        cx.simulate_resize(size(px(320.0), px(480.0)));
+        cx.simulate_resize(size(px(240.0), px(480.0)));
         let long_title = "Which way should we sign in ".repeat(10);
         let long_header = "x".repeat(200);
         // MCP のツールのような長い名前
         let long_tool = format!("mcp__server__{}", "y".repeat(100));
         let asks = [
-            question("Which auth?", Some("Auth method")),
+            question("Auth?", Some("Auth method")),
             Ask {
                 tool: Some("Bash".into()),
                 ..question(&long_title, Some("Auth method"))
             },
             Ask {
                 tool: Some(long_tool.clone()),
-                ..question("Which auth?", Some(&long_header))
+                ..question("Auth?", Some(&long_header))
             },
-            question("Which auth?", None),
+            question("Auth?", None),
         ];
-        for (id, ask) in asks.into_iter().enumerate() {
-            let ask_id = id as u64;
+        for (ask_id, ask) in (0..).zip(asks) {
             apply(&view, cx, ChatChange::Ask { ask_id, ask });
         }
-        // タイトルの左に、同じ行で並べる
+        // header はタイトルの行の上に、行の左端にそろえてチップで描く
         let header = bounds(cx, "chat-ask-0-header:Auth method".into());
+        let title_row = bounds(cx, "chat-ask-0-title".into());
         let title = bounds(cx, "chat-ask-0-title-text".into());
-        assert!(header.right() <= title.left(), "{header:?} {title:?}");
         assert!(
-            header.top() < title.bottom() && title.top() < header.bottom(),
-            "{header:?} {title:?}"
+            header.bottom() <= title_row.top(),
+            "{header:?} {title_row:?}"
         );
-        // 長いタイトルは折り返してカードに収まり、header は縮まず、tool もカードの中に残る
+        assert_eq!(header.left(), title_row.left());
+        // 長いタイトルは折り返してカードに収まり、tool はその右でカードの中に残る
         type_text(cx, "1");
         let card = bounds(cx, "chat-ask-1".into());
-        let pushed_header = bounds(cx, "chat-ask-1-header:Auth method".into());
-        assert_eq!(pushed_header.size.width, header.size.width);
         let wrapped_title = bounds(cx, "chat-ask-1-title-text".into());
-        assert!(
-            pushed_header.right() <= wrapped_title.left(),
-            "{pushed_header:?} {wrapped_title:?}"
-        );
-        assert!(
-            wrapped_title.right() <= card.right(),
-            "{wrapped_title:?} {card:?}"
-        );
+        let tool = bounds(cx, "chat-ask-1-tool:Bash".into());
         assert!(
             wrapped_title.size.height > title.size.height,
             "{wrapped_title:?} {title:?}"
         );
-        let tool = bounds(cx, "chat-ask-1-tool:Bash".into());
         assert!(
             wrapped_title.right() <= tool.left() && tool.right() <= card.right(),
             "{wrapped_title:?} {tool:?} {card:?}"
         );
-        // 長い header と長い tool は 1 行に切り詰め、カードからはみ出さない
+        // 長い header と長い tool は 1 行に切り詰めてカードからはみ出さず、タイトルは潰れない
         type_text(cx, "1");
         let card = bounds(cx, "chat-ask-2".into());
-        let long_header = bounds(cx, format!("chat-ask-2-header:{long_header}"));
-        let long_tool = bounds(cx, format!("chat-ask-2-tool:{long_tool}"));
+        let clipped_header = bounds(cx, format!("chat-ask-2-header:{long_header}"));
+        let clipped_tool = bounds(cx, format!("chat-ask-2-tool:{long_tool}"));
         let short_title = bounds(cx, "chat-ask-2-title-text".into());
         for (name, element) in [
-            ("header", long_header),
-            ("tool", long_tool),
+            ("header", clipped_header),
+            ("tool", clipped_tool),
             ("title", short_title),
         ] {
             assert!(
@@ -2259,24 +2249,15 @@ mod tests {
                 "{name} {element:?} {card:?}"
             );
         }
-        assert!(
-            long_header.right() <= short_title.left() && short_title.right() <= long_tool.left(),
-            "{long_header:?} {short_title:?} {long_tool:?}"
-        );
-        // 1 行のままなら短い header と高さがほぼ同じ（切り詰めると 0.5px ほど丸めが変わるので、
-        // 1px 未満の差は許す）
-        assert!(
-            (long_header.size.height - header.size.height).abs() < px(1.0),
-            "{long_header:?} {header:?}"
-        );
-        assert!(
-            (long_tool.size.height - tool.size.height).abs() < px(1.0),
-            "{long_tool:?} {tool:?}"
-        );
-        // header が無ければチップを描かない
+        assert!(short_title.right() <= clipped_tool.left());
+        assert!(same_height(clipped_header, header), "{clipped_header:?}");
+        assert!(same_height(clipped_tool, tool), "{clipped_tool:?}");
+        assert!(same_height(short_title, title), "{short_title:?} {title:?}");
+        // header が無ければチップを描かない（空のチップも描かない）
         type_text(cx, "1");
         assert!(rendered(cx, "chat-ask-3-title-text".into()));
         assert!(!rendered(cx, "chat-ask-3-header:Auth method".into()));
+        assert!(!rendered(cx, "chat-ask-3-header:".into()));
     }
 
     #[gpui::test]

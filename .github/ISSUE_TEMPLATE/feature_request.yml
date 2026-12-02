@@ -1,0 +1,34 @@
+name: Feature request
+description: Suggest a new feature or an improvement to an existing one
+title: ""
+labels: ["feature", "needs-triage"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem / motivation
+      description: What problem are you facing, and why is this feature needed?
+      placeholder: When I ..., I have to ..., which is tedious because ...
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: How should the feature behave? Describe the expected behavior as concretely as you can.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or workarounds you have considered.
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Screenshots, mockups, links to related issues or other tools, etc.
+    validations:
+      required: false

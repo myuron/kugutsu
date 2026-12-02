@@ -9,6 +9,7 @@ pub mod process;
 mod pty;
 pub mod scroll;
 pub mod scroll_mode;
+pub mod selection;
 pub mod size;
 
 use std::borrow::Cow;

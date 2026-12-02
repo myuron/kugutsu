@@ -42,6 +42,23 @@ pub fn keystroke_to_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec
     })
 }
 
+/// 選択をクリップボードへコピーするキーか（この OS の割り当て）。
+pub fn is_copy_key(keystroke: &Keystroke) -> bool {
+    is_copy_key_for(keystroke, cfg!(target_os = "macos"))
+}
+
+/// 選択をクリップボードへコピーするキーか。`mac` なら `Cmd-C`、それ以外は `Ctrl-Shift-C`。
+/// 修飾キーは完全に一致するものだけを扱う。
+pub fn is_copy_key_for(keystroke: &Keystroke, mac: bool) -> bool {
+    let m = &keystroke.modifiers;
+    let modifiers_match = if mac {
+        m.platform && !(m.control || m.alt || m.shift || m.function)
+    } else {
+        m.control && m.shift && !(m.alt || m.platform || m.function)
+    };
+    modifiers_match && keystroke.key.eq_ignore_ascii_case("c")
+}
+
 /// xterm の修飾パラメータ（1 + Shift(1) + Alt(2) + Ctrl(4)）。修飾なしは `None`。
 fn modifier_param(modifiers: &Modifiers) -> Option<u8> {
     let param = 1
@@ -290,5 +307,38 @@ mod tests {
     #[test]
     fn unknown_control_combination_sends_nothing() {
         assert_eq!(bytes("ctrl-f13"), None);
+    }
+
+    fn copy_key(source: &str, mac: bool) -> bool {
+        is_copy_key_for(&Keystroke::parse(source).unwrap(), mac)
+    }
+
+    #[test]
+    fn copy_key_on_macos_is_cmd_c() {
+        assert!(copy_key("cmd-c", true));
+        for other in [
+            "ctrl-shift-c",
+            "cmd-shift-c",
+            "cmd-alt-c",
+            "ctrl-c",
+            "c",
+            "cmd-v",
+        ] {
+            assert!(!copy_key(other, true), "{other}");
+        }
+    }
+
+    #[test]
+    fn copy_key_on_linux_is_ctrl_shift_c() {
+        assert!(copy_key("ctrl-shift-c", false));
+        for other in [
+            "cmd-c",
+            "ctrl-c",
+            "shift-c",
+            "ctrl-shift-alt-c",
+            "ctrl-shift-v",
+        ] {
+            assert!(!copy_key(other, false), "{other}");
+        }
     }
 }

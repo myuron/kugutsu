@@ -236,6 +236,7 @@ mod tests {
             options: vec![AskOption {
                 label: "Allow".into(),
                 message: false,
+                description: None,
             }],
         }
     }

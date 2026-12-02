@@ -3057,6 +3057,7 @@ mod tests {
                             options: vec![AskOption {
                                 label: "Allow".into(),
                                 message: false,
+                                description: None,
                             }],
                         },
                     },
@@ -3071,6 +3072,7 @@ mod tests {
                             options: vec![AskOption {
                                 label: "Deny".into(),
                                 message: true,
+                                description: None,
                             }],
                         },
                     },

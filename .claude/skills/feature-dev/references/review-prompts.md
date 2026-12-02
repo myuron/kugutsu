@@ -1,6 +1,6 @@
 # レビュー依頼のテンプレート
 
-レビュアーのサブエージェントは会話の文脈を持たない。依頼文に書いたことだけが手がかりになるので、パスや issue 番号は省略せずに埋める。`<...>` を埋めて使う。
+レビュアーのサブエージェントは会話の文脈を持たない。依頼文に書いたことだけが手がかりになるので、パスや issue 番号は省略せずに埋める。`<...>` を埋めて使う。`<upstream>` は SKILL.md 手順 1 で求めたリポジトリ（例: `myuron/kugutsu`）、`<upstream-main>` は手順 6 で求めた SHA に置き換える。
 
 レビュアーには自分の結論（「この計画で問題ないはず」など）を伝えない。先入観を与えると、レビュアーはそれを追認しがちになる。
 
@@ -12,7 +12,7 @@
 
 - リポジトリ（作業用 worktree）: <worktree の絶対パス>
 - 規約: <worktree>/CLAUDE.md
-- issue: #<番号>（`gh issue view <番号> --comments` で読めます。親 issue があればそれも）
+- issue: <upstream>#<番号>（`gh issue view -R <upstream> <番号> --json number,title,state,body,comments` で読めます。親 issue があればそれも）
 - 計画: <計画ファイルの絶対パス>
 
 この観点で見てほしいこと:
@@ -53,9 +53,9 @@ must <件数> / should <件数> / nit <件数>
 
 - リポジトリ（作業用 worktree）: <worktree の絶対パス>
 - 規約: <worktree>/CLAUDE.md
-- issue: #<番号>（`gh issue view <番号> --comments` で読めます）
+- issue: <upstream>#<番号>（`gh issue view -R <upstream> <番号> --json number,title,state,body,comments` で読めます）
 - 計画: <計画ファイルの絶対パス>
-- 変更: worktree で `git diff origin/main...HEAD` を実行すると見られます（未コミットの変更があれば `git diff` も）
+- 変更: worktree で `git diff <upstream-main>...HEAD` を実行すると見られます（未コミットの変更があれば `git diff` も）
 
 この観点で見てほしいこと:
 <SKILL.md の観点の説明をそのまま貼る>

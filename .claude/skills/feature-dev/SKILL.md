@@ -14,22 +14,36 @@ CLAUDE.md の規約（worktree で作業する、`nix develop --command` を付�
 
 ## 1. issue を確認する
 
+### 対象リポジトリ
+
+issue・PR・CI はこのリポジトリの upstream（フォークならフォーク元）にある。最初に 1 回だけ求め、以降の `<upstream>` に使う。
+
 ```bash
-gh issue view <番号> --comments
+gh repo view --json nameWithOwner,parent --jq 'if .parent then .parent.owner.login + "/" + .parent.name else .nameWithOwner end'
+```
+
+upstream のチェックアウトでは自分自身（例: `myuron/kugutsu`）、フォークでは直接の親が出る。引数無しの `gh repo view` が `upstream` という名前の git リモートや `gh repo set-default` で upstream に解決されても、upstream の `parent` は無いので結果は同じになる。何も出なければ（認証切れ、origin が GitHub でない、など）進めずに原因を調べ、解決できなければユーザーに相談する。以降、issue・PR・CI を扱う `gh` コマンド（`gh issue` / `gh pr` / `gh run`）には必ず `-R <upstream>` を付ける。付けないと、フォークでは issue が無効なフォーク自身や、CI の走らないフォーク側を見てしまう。
+
+### issue を読む
+
+```bash
+gh issue view -R <upstream> <番号> --json number,title,state,body,comments
 ```
 
 - 本文だけでなくコメントも読む。後から仕様が変わっていることがある
-- 本文に `Part of #74` のような親 issue や関連 issue があれば、それも `gh issue view` で読み、この issue が全体のどの部分を受け持つかを把握する
+- `--comments` オプションは使わない。stdout が端末でないとコメントだけを出力するので、コメントの無い issue では本文ごと何も出ない
+- 本文に `Part of #74` のような親 issue や関連 issue があれば、それも上と同じコマンドで読み、この issue が全体のどの部分を受け持つかを把握する
 - 受け入れ条件（何ができれば完了か）を箇条書きで書き出す。issue に明記がなければ本文から読み取って作る。これが後の計画とレビューの基準になる
 
 ## 2. 作業ディレクトリを用意し、影響範囲を調べる
 
-最新の main から worktree を作る。ブランチ名は `feat/<短い説明>` や `fix/<短い説明>` のように変更の種類に合わせる。
+upstream の最新の main から worktree を作る。フォークでは `origin` の main が upstream より遅れていることがあるので、`origin` からは作らない。ブランチ名は `feat/<短い説明>` や `fix/<短い説明>` のように変更の種類に合わせる。
 
 ```bash
-git fetch origin
-git worktree add ../kugutsu-<branch> -b <branch> origin/main
+git fetch https://github.com/<upstream>.git main && git worktree add ../kugutsu-<branch> -b <branch> FETCH_HEAD
 ```
+
+fetch と worktree の作成は 1 行で続けて実行する。間に別の fetch が入ると `FETCH_HEAD` が書き換わるため。
 
 以降の作業はすべてこの worktree のディレクトリで行う（Bash では絶対パスか `cd` を使う）。
 
@@ -47,7 +61,7 @@ git worktree add ../kugutsu-<branch> -b <branch> origin/main
 計画をスクラッチパッド（なければ `/tmp`）に `plan-issue-<番号>.md` として書く。リポジトリには入れない。レビュアーはこのファイルを読むので、計画だけで内容が分かるように書く。
 
 ```markdown
-# Issue #<番号>: <タイトル>
+# Issue <upstream>#<番号>: <タイトル>
 
 ## 受け入れ条件
 - [ ] ...（issue から抜き出したもの。後で PR 本文と照らし合わせる）
@@ -105,7 +119,13 @@ git worktree add ../kugutsu-<branch> -b <branch> origin/main
 
 ## 6. 実装とテストを観点別にレビューしてもらい、must が 0 になるまで直す
 
-手順 4 と同じやり方で、次の 4 観点のサブエージェント（Opus）を並列に立てる。依頼文は `references/review-prompts.md` の「実装レビュー」のテンプレートを使う。レビュー対象は `git diff origin/main...HEAD`。
+手順 4 と同じやり方で、次の 4 観点のサブエージェント（Opus）を並列に立てる。依頼文は `references/review-prompts.md` の「実装レビュー」のテンプレートを使う。
+
+レビュー対象は、upstream の最新の main からの差分 `git diff <upstream-main>...HEAD`。各ラウンドで依頼する直前に worktree で次を実行し、出た SHA を `<upstream-main>` としてテンプレートに埋める。レビュアーに fetch させないのは、4 体が同じ worktree の `FETCH_HEAD` を同時に書き換え合わないようにするため。
+
+```bash
+git fetch https://github.com/<upstream>.git main && git rev-parse FETCH_HEAD
+```
 
 1. **正しさ・バグ**: ロジックの誤り、エッジケース、エラー処理、並行性、パニックの可能性
 2. **テストの質**: テストが本当に振る舞いを確かめているか。抜けている場合、壊れやすいテスト、実装の詳細に依存しすぎたテスト
@@ -127,12 +147,29 @@ nix develop --command cargo test --all-targets --locked
 nix flake check
 ```
 
-すべて通ったら push して PR を作る。
+すべて通ったら push する。
 
 ```bash
 git push -u origin <branch>
-gh pr create --title "<Conventional Commits 形式の英語の件名> (#<issue番号>)" --body-file <本文ファイル>
 ```
+
+PR の head に使う push 先の owner を `origin` から求め、`<push-owner>` とする。
+
+```bash
+gh repo view "$(git remote get-url origin)" --json owner --jq .owner.login
+```
+
+- フォークなら自分のアカウント、upstream のチェックアウトなら upstream の owner が出る
+- ここでは引数無しの `gh repo view` を使わない。`upstream` という名前の git リモートや `gh repo set-default` があると upstream の owner を返し、push 先と食い違う
+- 何も出なければ（認証切れ、origin が GitHub でない、など）進めずに原因を調べ、解決できなければユーザーに相談する
+
+PR を作る。
+
+```bash
+gh pr create -R <upstream> --head <push-owner>:<branch> --title "<Conventional Commits 形式の英語の件名> (#<issue番号>)" --body-file <本文ファイル>
+```
+
+gh の `--head <owner>:<branch>` は organization 所有のフォークを扱えない（「止まるとき」を参照）。
 
 PR 本文は英語で、次の形にする。
 
@@ -154,14 +191,15 @@ Closes #<issue番号>.   ← 親 issue があれば先頭に "Part of #<親>. Cl
 ## 8. CI を監視し、すべて green なら完了
 
 ```bash
-gh pr checks <PR番号> --watch
+gh pr checks -R <upstream> <PR番号> --watch
 ```
 
 すべてのジョブが終わるまで見届ける。
 
-- **失敗したジョブがある**: `gh run view <run-id> --log-failed` でログを読み、原因を調べる
+- **失敗したジョブがある**: `gh run view -R <upstream> <run-id> --log-failed` でログを読み、原因を調べる
   - 変更が原因なら、ローカルで直して手順 7 のチェックを通してから push し、再び監視する
-  - 不安定なテストや CI 側の一時的な問題など変更と関係のない失敗なら、そう判断した根拠をユーザーに伝える（再実行は `gh run rerun <run-id> --failed`）
+  - 不安定なテストや CI 側の一時的な問題など変更と関係のない失敗なら、そう判断した根拠をユーザーに伝える（再実行は `gh run rerun -R <upstream> <run-id> --failed`）
+  - upstream への書き込み権限が無く再実行できなければ、再実行はせず、そのことも伝える
 - **すべて green**: 完了。ユーザーに次を報告する
   - PR の URL
   - 受け入れ条件ごとの対応状況
@@ -178,3 +216,5 @@ PR はマージしない。マージはユーザーが行う。worktree はマ�
 - issue の要求が既存の設計と衝突し、issue の範囲を超えた変更が必要になる
 - レビューが 5 ラウンドを超えても must が 0 にならない（指摘が堂々巡りしている、レビュアー同士の要求が矛盾しているなど）
 - CI の失敗が変更と関係なく、自分では直せない
+- `<upstream>` や `<push-owner>` を求めるコマンドが何も出さず、原因を解決できない
+- 手順 7 の PR 作成が、`--head <owner>:<branch>` で organization 所有のフォークを扱えないために失敗した

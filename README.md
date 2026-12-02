@@ -115,12 +115,14 @@ Known limitations:
 
 ### Selecting and copying
 
-| Input                                  | Action                                  |
-| -------------------------------------- | --------------------------------------- |
-| Drag with the left button              | Select text                             |
-| Double-click / triple-click            | Select a word / a line                  |
-| Click                                  | Clear the selection                     |
-| `Cmd-C` (macOS) / `Ctrl-Shift-C` (Linux) | Copy the selection to the clipboard   |
+| Input                                    | Action                              |
+| ---------------------------------------- | ----------------------------------- |
+| Drag with the left button                | Select text                         |
+| Double-click / triple-click              | Select a word / a line              |
+| Click                                    | Clear the selection                 |
+| `Cmd-C` (macOS) / `Ctrl-Shift-C` (Linux) | Copy the selection to the clipboard |
+
+In programs that use the mouse, these inputs work only while `Shift` is held (see below).
 
 - Dragging past the top or bottom of the pane scrolls the scrollback, one line each time the mouse moves, so the selection can extend into the scrollback.
 - The copy key copies only while there is a selection; otherwise it is sent to the terminal as before. The selection stays after copying.

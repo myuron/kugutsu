@@ -37,3 +37,16 @@ pub fn spinning(icon: Svg, id: impl Into<ElementId>) -> AnimationElement<Svg> {
         svg.with_transformation(Transformation::rotate(percentage(delta)))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_color_is_the_accent_made_translucent() {
+        let color = selection_color(0xff0000);
+        let opaque = Hsla::from(rgb(0xff0000));
+        assert_eq!((color.h, color.s, color.l), (opaque.h, opaque.s, opaque.l));
+        assert_eq!(color.a, 0.35);
+    }
+}

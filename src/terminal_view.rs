@@ -398,7 +398,7 @@ impl TerminalView {
         }
         // スクロールモード中はプログラムへ送らず、スクロールバックを動かす
         if self.scroll_mode.is_some() {
-            self.scroll_scrollback(lines);
+            self.scroll_in_mode(Scroll::Delta(lines));
             cx.notify();
             return;
         }
@@ -1673,10 +1673,7 @@ mod tests {
         use super::ime::{open_script, wait_for_screen};
         use super::scroll_mode::{display_offset, top_row, wait_until};
         use super::*;
-        use gpui::{
-            Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta,
-            ScrollWheelEvent, TestAppContext, VisualTestContext,
-        };
+        use gpui::{Entity, ScrollDelta, TestAppContext, VisualTestContext};
 
         /// 2 行の文字列を表示し、1 行読んで `got:<行>|` と表示する。
         const TWO_LINES: &str = "printf 'hello world\\r\\nsecond line\\r\\nready'; \

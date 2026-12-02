@@ -20,7 +20,7 @@ pub fn selection_type(click_count: usize) -> SelectionType {
 /// alacritty は出力でスクロールすると選択を内容と一緒に動かす（スクロールバックに残る間は残る）。
 /// バッファの上端より上へ出た部分は端に丸めて範囲を返すので、別の行を選んだことにならないよう
 /// ここで捨てる。
-pub fn live_range<T>(term: &Term<T>) -> Option<SelectionRange> {
+pub(super) fn live_range<T>(term: &Term<T>) -> Option<SelectionRange> {
     let selection = term.selection.as_ref()?;
     if selection.intersects_range(..term.topmost_line()) {
         return None;
@@ -37,7 +37,7 @@ pub fn selection_text<T>(term: &Term<T>) -> Option<String> {
 }
 
 /// 各行の末尾の空白を除く。
-pub fn trim_trailing_spaces(text: &str) -> String {
+fn trim_trailing_spaces(text: &str) -> String {
     text.split('\n')
         .map(|line| line.trim_end_matches(' '))
         .collect::<Vec<_>>()
@@ -45,7 +45,7 @@ pub fn trim_trailing_spaces(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::terminal::size::GridSize;
     use alacritty_terminal::event::VoidListener;
@@ -53,6 +53,19 @@ mod tests {
     use alacritty_terminal::selection::Selection;
     use alacritty_terminal::term::Config;
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+    /// `from`（行, 列）のセルの左端から `to` のセルの右端までを選択する（content のテストと共有）。
+    pub(crate) fn select<T>(
+        term: &mut Term<T>,
+        ty: SelectionType,
+        from: (i32, usize),
+        to: (i32, usize),
+    ) {
+        let point = |(line, col): (i32, usize)| Point::new(Line(line), Column(col));
+        let mut selection = Selection::new(ty, point(from), Side::Left);
+        selection.update(point(to), Side::Right);
+        term.selection = Some(selection);
+    }
 
     struct Screen {
         term: Term<VoidListener>,
@@ -79,12 +92,8 @@ mod tests {
             self.parser.advance(&mut self.term, bytes);
         }
 
-        /// `from`（行, 列）のセルの左端から `to` のセルの右端までを選択する。
         fn select(&mut self, ty: SelectionType, from: (i32, usize), to: (i32, usize)) {
-            let point = |(line, col): (i32, usize)| Point::new(Line(line), Column(col));
-            let mut selection = Selection::new(ty, point(from), Side::Left);
-            selection.update(point(to), Side::Right);
-            self.term.selection = Some(selection);
+            select(&mut self.term, ty, from, to);
         }
 
         fn text(&self) -> Option<String> {

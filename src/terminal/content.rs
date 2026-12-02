@@ -510,19 +510,16 @@ mod tests {
 
     mod selection {
         use super::*;
+        use crate::terminal::selection::tests;
         use alacritty_terminal::grid::Scroll;
-        use alacritty_terminal::index::{Column, Point, Side};
-        use alacritty_terminal::selection::{Selection, SelectionType};
+        use alacritty_terminal::selection::SelectionType;
 
-        /// `from`（行, 列）のセルの左端から `to` のセルの右端までを選択する。
+        /// `from`（行, 列）のセルの左端から `to` のセルの右端までを文字単位で選択する。
         fn select(term: &mut Term<VoidListener>, from: (i32, usize), to: (i32, usize)) {
-            let point = |(line, col): (i32, usize)| Point::new(Line(line), Column(col));
-            let mut selection = Selection::new(SelectionType::Simple, point(from), Side::Left);
-            selection.update(point(to), Side::Right);
-            term.selection = Some(selection);
+            tests::select(term, SelectionType::Simple, from, to);
         }
 
-        fn selected(term: &Term<VoidListener>) -> Vec<Option<std::ops::Range<usize>>> {
+        fn selected(term: &Term<VoidListener>) -> Vec<Option<Range<usize>>> {
             snapshot(term, &dark())
                 .rows
                 .into_iter()

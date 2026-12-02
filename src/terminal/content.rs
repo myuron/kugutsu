@@ -4,15 +4,18 @@
 //! - 半角セルが同じスタイルで続く区間は、1 文字 = 1 セルとして並べられる（`monospaced = true`）。
 //! - 全角文字や結合文字を含むセルは単独の区間にし、そのセル位置に置く（`monospaced = false`）。
 
+use std::ops::Range;
+
 use alacritty_terminal::Term;
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::Line;
+use alacritty_terminal::index::{Line, Point};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 
 use super::colors;
+use super::selection;
 use crate::theme::TerminalColors;
 
 /// セルの描画スタイル（色は 0xRRGGBB）。
@@ -57,6 +60,8 @@ pub struct Segment {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Row {
     pub segments: Vec<Segment>,
+    /// 選択されている列の範囲（終端は含まない）。選択が無ければ `None`。
+    pub selection: Option<Range<usize>>,
 }
 
 #[cfg(test)]
@@ -87,6 +92,8 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, colors: &TerminalColors) -> Sn
     let content = term.renderable_content();
     let display_offset = content.display_offset as i32;
     let palette = content.colors;
+    // 押し出された選択は描かない（[`selection::live_range`]）
+    let selected = selection::live_range(term);
     let mut rows = vec![Row::default(); term.screen_lines()];
 
     for indexed in content.display_iter {
@@ -100,6 +107,21 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, colors: &TerminalColors) -> Sn
         else {
             continue;
         };
+        if let Some(range) = selected {
+            let wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let point = indexed.point;
+            // 全角文字は後半セルだけが選択に入っていても 2 セルとも選択とする（alacritty と同じ）
+            let in_range = range.contains(point)
+                || (wide && range.contains(Point::new(point.line, point.column + 1)));
+            if in_range {
+                let col = point.column.0;
+                let end = col + if wide { 2 } else { 1 };
+                row.selection = Some(match row.selection.take() {
+                    Some(cols) => cols.start.min(col)..cols.end.max(end),
+                    None => col..end,
+                });
+            }
+        }
         push_cell(
             &mut row.segments,
             indexed.point.column.0,
@@ -484,5 +506,78 @@ mod tests {
     fn clear_screen() {
         let snap = snapshot_of(3, 1, b"abc\x1b[2J");
         assert_eq!(snap.rows[0].text(), "   ");
+    }
+
+    mod selection {
+        use super::*;
+        use alacritty_terminal::grid::Scroll;
+        use alacritty_terminal::index::{Column, Point, Side};
+        use alacritty_terminal::selection::{Selection, SelectionType};
+
+        /// `from`（行, 列）のセルの左端から `to` のセルの右端までを選択する。
+        fn select(term: &mut Term<VoidListener>, from: (i32, usize), to: (i32, usize)) {
+            let point = |(line, col): (i32, usize)| Point::new(Line(line), Column(col));
+            let mut selection = Selection::new(SelectionType::Simple, point(from), Side::Left);
+            selection.update(point(to), Side::Right);
+            term.selection = Some(selection);
+        }
+
+        fn selected(term: &Term<VoidListener>) -> Vec<Option<std::ops::Range<usize>>> {
+            snapshot(term, &dark())
+                .rows
+                .into_iter()
+                .map(|row| row.selection)
+                .collect()
+        }
+
+        #[test]
+        fn rows_carry_no_selection_by_default() {
+            let term = term_with(5, 2, b"hello");
+            assert_eq!(selected(&term), vec![None, None]);
+        }
+
+        #[test]
+        fn selection_within_a_row() {
+            let mut term = term_with(11, 2, b"hello world");
+            select(&mut term, (0, 0), (0, 4));
+            assert_eq!(selected(&term), vec![Some(0..5), None]);
+        }
+
+        #[test]
+        fn selection_over_rows_covers_whole_middle_rows() {
+            let mut term = term_with(5, 4, b"");
+            select(&mut term, (0, 2), (2, 1));
+            assert_eq!(
+                selected(&term),
+                vec![Some(2..5), Some(0..5), Some(0..2), None]
+            );
+        }
+
+        #[test]
+        fn selection_in_the_scrollback_follows_the_display_offset() {
+            // 2 行の画面に 4 行出力し、b はスクロールバックの最下行（Line(-1)）
+            let mut term = term_with(3, 2, b"a\r\nb\r\nc\r\nd");
+            select(&mut term, (-1, 0), (-1, 0));
+            assert_eq!(selected(&term), vec![None, None]);
+            term.scroll_display(Scroll::Delta(1));
+            assert_eq!(selected(&term), vec![Some(0..1), None]);
+        }
+
+        #[test]
+        fn wide_char_is_selected_as_a_whole() {
+            // 全角文字の後半セルだけ、または前半セルだけを選んでも 2 セルともハイライトする
+            let mut term = term_with(6, 1, "日本語".as_bytes());
+            select(&mut term, (0, 1), (0, 2));
+            assert_eq!(selected(&term), vec![Some(0..4)]);
+        }
+
+        #[test]
+        fn selection_pushed_out_is_not_shown() {
+            let mut term = term_with(3, 2, b"\x1b[?1049ha\r\nb");
+            select(&mut term, (0, 0), (1, 0));
+            let mut parser: Processor<StdSyncHandler> = Processor::new();
+            parser.advance(&mut term, b"\r\nc");
+            assert_eq!(selected(&term), vec![None, None]);
+        }
     }
 }

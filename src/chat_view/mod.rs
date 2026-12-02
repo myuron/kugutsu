@@ -10,6 +10,7 @@ use gpui::{
     SharedString, Subscription, Window, deferred, div, list, prelude::*, px, relative, rgb, svg,
 };
 
+use crate::chat::markdown::Block;
 use crate::chat::transcript::{ListSplice, Transcript};
 use crate::chat::{
     Ask, AskChoice, AskId, AskOption, Attachment, ChatChange, ChatEvent, Dropdown, Header, ItemId,
@@ -39,6 +40,8 @@ const SMALL: f32 = 0.85;
 const SMALLER: f32 = 0.75;
 /// 説明付きの選択肢を縦に並べた列の高さの上限（本文の文字の大きさの何倍か）。
 const ASK_OPTIONS_MAX_HEIGHT: f32 = 18.0;
+/// 許可のリクエストの body（Markdown）の高さの上限（本文の文字の大きさの何倍か）。
+const ASK_BODY_MAX_HEIGHT: f32 = 16.0;
 /// 許可のリクエストのカードに敷く色の濃さ。
 const ASK_TINT: f32 = 0.08;
 
@@ -863,12 +866,44 @@ impl ChatView {
         )
     }
 
-    fn render_ask(&self, ask_id: AskId, ask: &Ask, cx: &mut Context<Self>) -> AnyElement {
+    /// リクエストの body（解析した Markdown）。高さに上限があり、長ければカードの中で
+    /// スクロールする。低いペインでは縮んで、選択肢と入力欄を押し出さない。
+    fn render_ask_body(&self, prefix: &str, body: &[Block], window: &Window) -> AnyElement {
+        // カードは `Render::render` の中で組み立てるので、window の文字の見た目にはまだ
+        // ルートの文字色が積まれていない。色は明示する
+        let base = items::markdown_base(window.text_style(), self.colors.foreground);
+        let color = hex(base.color);
+        let name = format!("{prefix}-body");
+        tagged(
+            div()
+                .id(SharedString::from(name.clone()))
+                .max_h(px(self.font_size * ASK_BODY_MAX_HEIGHT))
+                .overflow_y_scroll()
+                .child(tagged(
+                    self.render_markdown(body, &base, &name),
+                    // テストで色を確かめるための目印を兼ねる
+                    format!("{name}-color:{color}"),
+                )),
+            name,
+        )
+        .into_any_element()
+    }
+
+    fn render_ask(
+        &self,
+        ask_id: AskId,
+        ask: &Ask,
+        body: &[Block],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let ui = &self.colors;
         let tint = ui.agent_blocked;
         let prefix = format!("chat-ask-{ask_id}");
         let small = px(self.font_size * SMALL);
         let stacked = stacks_options(ask);
+        let has_body = !body.is_empty();
+        let body = has_body.then(|| self.render_ask_body(&prefix, body, window));
         let options = ask
             .options
             .iter()
@@ -911,9 +946,11 @@ impl ChatView {
             div()
                 .flex()
                 .flex_col()
-                // 縦に並べた列が縮めるよう、カードも中身より小さくなれるようにする。横並びの
-                // ボタンは縮められないので、そのときは縮めない（中身が枠からはみ出さない）
-                .when(stacked, |card| card.min_h(px(0.0)))
+                // 縦に並べた列や body が縮めるよう、カードも中身より小さくなれるようにする。
+                // どちらも無ければ横並びのボタンは縮められないので縮めない（中身が枠からはみ出さ
+                // ない）。body があれば縮むのは body で、0 まで縮んでも足りない低いペインでは
+                // 横並びのボタンが枠からはみ出す
+                .when(stacked || has_body, |card| card.min_h(px(0.0)))
                 .gap(px(10.0))
                 .mx(px(TRANSCRIPT_PADDING))
                 .mb(px(10.0))
@@ -922,7 +959,7 @@ impl ChatView {
                 .border_1()
                 .border_color(rgb(tint))
                 .bg(with_alpha(tint, ASK_TINT))
-                .child(
+                .child(tagged(
                     div()
                         .flex()
                         .items_center()
@@ -946,18 +983,24 @@ impl ChatView {
                                 .text_color(rgb(ui.inactive_foreground))
                                 .child(tool)
                         })),
-                )
-                .children(
-                    ask.input
-                        .as_ref()
-                        .map(|input| self.prose().code_block(input, self.font_size * SMALL)),
-                )
-                .children(ask.description.clone().map(|description| {
-                    div()
-                        .text_size(small)
-                        .text_color(rgb(ui.inactive_foreground))
-                        .child(description)
+                    format!("{prefix}-title"),
+                ))
+                .children(ask.input.as_ref().map(|input| {
+                    tagged(
+                        self.prose().code_block(input, self.font_size * SMALL),
+                        format!("{prefix}-input"),
+                    )
                 }))
+                .children(ask.description.clone().map(|description| {
+                    tagged(
+                        div()
+                            .text_size(small)
+                            .text_color(rgb(ui.inactive_foreground))
+                            .child(description),
+                        format!("{prefix}-description"),
+                    )
+                }))
+                .children(body)
                 .child(options)
                 .children(submit_below.map(|submit| div().flex().flex_none().child(submit)))
                 .children(
@@ -1177,6 +1220,18 @@ fn mono_family(config: &Config, window: &Window) -> SharedString {
     .into()
 }
 
+/// 色の `#rrggbb`（テストの目印で、テーマの `u32` の色と比べる）。
+fn hex(color: gpui::Hsla) -> String {
+    let rgba = gpui::Rgba::from(color);
+    let byte = |channel: f32| (channel * 255.0).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        byte(rgba.r),
+        byte(rgba.g),
+        byte(rgba.b)
+    )
+}
+
 /// 選択肢を縦に並べるか（説明のある選択肢が 1 つでもあれば並べる）。
 fn stacks_options(ask: &Ask) -> bool {
     ask.options
@@ -1193,15 +1248,14 @@ impl Focusable for ChatView {
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = self
             .transcript
             .header()
             .map(|header| self.render_header(header, cx));
-        let ask = self
-            .transcript
-            .front_ask()
-            .map(|(id, ask)| self.render_ask(id, ask, cx));
+        let ask = self.transcript.front_ask().map(|(id, ask)| {
+            self.render_ask(id, ask, self.transcript.front_ask_body(), window, cx)
+        });
         let transcript = list(
             self.list.clone(),
             cx.processor(|this, index, window, cx| this.render_entry(index, window, cx)),
@@ -1959,6 +2013,126 @@ mod tests {
         at_top(cx, 2);
     }
 
+    /// 6 種類のブロックをすべて含む body。
+    const PLAN: &str = "# Plan\n\nSome **bold** text.\n\n- step one\n- step two\n\n\
+                        > quoted\n\n```\ncargo test\n```\n\n---\n\nAfter the rule.";
+
+    fn bodied_ask(body: &str, options: &[(&str, bool)]) -> Ask {
+        Ask {
+            body: Some(body.into()),
+            ..ask(options)
+        }
+    }
+
+    fn bodied_ask_change(ask_id: u64, body: &str, options: &[(&str, bool)]) -> ChatChange {
+        ChatChange::Ask {
+            ask_id,
+            ask: bodied_ask(body, options),
+        }
+    }
+
+    /// 段落が `paragraphs` 個の body。
+    fn long_body(paragraphs: usize) -> String {
+        "A paragraph of the plan.\n\n".repeat(paragraphs)
+    }
+
+    #[gpui::test]
+    fn ask_bodies_are_drawn_as_markdown(cx: &mut TestAppContext) {
+        let (view, events, cx) = open_chat(cx);
+        apply(&view, cx, bodied_ask_change(0, PLAN, &[("Approve", false)]));
+        // タイトル → input → description → body → 選択肢 の順に並ぶ
+        let title = bounds(cx, "chat-ask-0-title".into());
+        let input = bounds(cx, "chat-ask-0-input".into());
+        let description = bounds(cx, "chat-ask-0-description".into());
+        let body = bounds(cx, "chat-ask-0-body".into());
+        let option = bounds(cx, "chat-ask-0-option-1".into());
+        assert!(title.bottom() <= input.top(), "{title:?} {input:?}");
+        assert!(
+            input.bottom() <= description.top(),
+            "{input:?} {description:?}"
+        );
+        assert!(
+            description.bottom() <= body.top(),
+            "{description:?} {body:?}"
+        );
+        assert!(body.bottom() <= option.top(), "{body:?} {option:?}");
+        // assistant の項目と同じく描く（コード以外のブロックは共通の描画で担保する）
+        let code = bounds(cx, "chat-ask-0-body-code-1".into());
+        assert!(body.top() < code.top() && code.bottom() <= body.bottom());
+        // 文字はテーマの前景色で描く（run は文字色を焼き込むので、土台の色を目印で確かめる）
+        let dark = Config::default().theme.ui.foreground;
+        assert!(rendered(cx, format!("chat-ask-0-body-color:#{dark:06x}")));
+        let light = Config {
+            theme: crate::theme::builtin("kugutsu-light").unwrap().clone(),
+            ..Config::default()
+        };
+        let foreground = light.theme.ui.foreground;
+        assert_ne!(foreground, dark);
+        view.update_in(cx, |view, window, cx| view.apply_config(&light, window, cx));
+        assert!(rendered(
+            cx,
+            format!("chat-ask-0-body-color:#{foreground:06x}")
+        ));
+        // input も description も無く、body だけのリクエスト（計画の承認など）
+        apply(
+            &view,
+            cx,
+            ChatChange::Ask {
+                ask_id: 1,
+                ask: Ask {
+                    input: None,
+                    description: None,
+                    ..bodied_ask("Only the plan", &[("Approve", false)])
+                },
+            },
+        );
+        type_text(cx, "1");
+        assert_eq!(*events.borrow(), [answer(0, 1, None)]);
+        assert!(rendered(cx, "chat-ask-1-body".into()));
+        assert!(!rendered(cx, "chat-ask-1-input".into()));
+    }
+
+    #[gpui::test]
+    fn asks_without_a_body_draw_no_body(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        apply(&view, cx, ask_change(0, &[("Allow", false)]));
+        assert!(!rendered(cx, "chat-ask-0-body".into()));
+        let height = bounds(cx, "chat-ask-0".into()).size.height;
+        // 空や空白だけの body は、body が無いのと同じ
+        for (id, body) in [(1, ""), (2, "\n\n")] {
+            apply(&view, cx, bodied_ask_change(id, body, &[("Allow", false)]));
+            type_text(cx, "1");
+            assert!(!rendered(cx, format!("chat-ask-{id}-body")));
+            assert_eq!(bounds(cx, format!("chat-ask-{id}")).size.height, height);
+        }
+    }
+
+    #[gpui::test]
+    fn an_empty_body_keeps_a_row_of_buttons_inside_the_card(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        cx.simulate_resize(size(px(320.0), px(480.0)));
+        let mut ask = bodied_ask("", &[("Allow", false)]);
+        ask.input = Some("cargo test\n".repeat(40));
+        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        // body の無いカードと同じく縮めない
+        let card = bounds(cx, "chat-ask-0".into());
+        let option = bounds(cx, "chat-ask-0-option-1".into());
+        assert!(option.bottom() <= card.bottom(), "{option:?} {card:?}");
+    }
+
+    #[gpui::test]
+    fn a_long_body_stops_growing_at_a_limit(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        apply(
+            &view,
+            cx,
+            bodied_ask_change(0, &long_body(100), &[("Allow", false)]),
+        );
+        // 高いウィンドウでも、body は上限の高さで止まり、残りはスクロールで見る
+        let limit = px(Config::default().font_size * ASK_BODY_MAX_HEIGHT);
+        assert_eq!(bounds(cx, "chat-ask-0-body".into()).size.height, limit);
+    }
+
     #[gpui::test]
     fn the_ninth_option_is_picked_with_nine(cx: &mut TestAppContext) {
         let (view, events, cx) = open_chat(cx);
@@ -2080,7 +2254,6 @@ mod tests {
         ChatChange::Ask {
             ask_id,
             ask: Ask {
-                body: None,
                 multiple: true,
                 ..ask(options)
             },
@@ -2260,7 +2433,6 @@ mod tests {
                 ChatChange::Ask {
                     ask_id: 0,
                     ask: Ask {
-                        body: None,
                         multiple: true,
                         ..described_ask(&options)
                     },

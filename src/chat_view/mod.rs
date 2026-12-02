@@ -2133,6 +2133,105 @@ mod tests {
         assert_eq!(bounds(cx, "chat-ask-0-body".into()).size.height, limit);
     }
 
+    /// 入力欄がビューの中にあるか（カードに押し出されていない）。
+    fn assert_composer_inside(cx: &mut VisualTestContext) {
+        let composer = bounds(cx, "chat-composer-disabled".into());
+        let root = bounds(cx, "chat-view".into());
+        assert!(composer.bottom() <= root.bottom(), "{composer:?} {root:?}");
+    }
+
+    #[gpui::test]
+    fn a_long_body_shrinks_and_scrolls_inside_the_card(cx: &mut TestAppContext) {
+        let (view, events, cx) = open_chat(cx);
+        cx.simulate_resize(size(px(320.0), px(440.0)));
+        let mut ask = bodied_ask(
+            &format!("{}```\nthe end\n```", long_body(30)),
+            &[("Allow", false), ("Deny", false)],
+        );
+        ask.input = Some("cargo test\n".repeat(4));
+        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        // 低いペインでは body が縮み、横並びのボタンと入力欄は押し出されない
+        let body = bounds(cx, "chat-ask-0-body".into());
+        let limit = px(Config::default().font_size * ASK_BODY_MAX_HEIGHT);
+        assert!(
+            px(0.0) < body.size.height && body.size.height < limit,
+            "{body:?}"
+        );
+        let card = bounds(cx, "chat-ask-0".into());
+        let option = bounds(cx, "chat-ask-0-option-2".into());
+        let composer = bounds(cx, "chat-composer-disabled".into());
+        assert!(option.bottom() <= card.bottom(), "{option:?} {card:?}");
+        assert!(card.bottom() <= composer.top(), "{card:?} {composer:?}");
+        assert_composer_inside(cx);
+        // 末尾は body の中でスクロールして見る
+        let end = bounds(cx, "chat-ask-0-body-code-1".into());
+        assert!(end.top() >= body.bottom(), "{end:?} {body:?}");
+        scroll_at(cx, "chat-ask-0-body".into(), -10000.0);
+        let end = bounds(cx, "chat-ask-0-body-code-1".into());
+        assert!(end.bottom() <= body.bottom(), "{end:?} {body:?}");
+        click(cx, "chat-ask-0-option-2".into());
+        assert_eq!(*events.borrow(), [answer(0, 2, None)]);
+    }
+
+    #[gpui::test]
+    fn a_long_body_keeps_stacked_options_reachable(cx: &mut TestAppContext) {
+        let (view, events, cx) = open_chat(cx);
+        cx.simulate_resize(size(px(320.0), px(480.0)));
+        let options: Vec<_> = (1..=9)
+            .map(|_| ("x", false, Some("a description on two lines or so")))
+            .collect();
+        let ask = Ask {
+            body: Some(long_body(30)),
+            ..described_ask(&options)
+        };
+        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        assert_composer_inside(cx);
+        // body と選択肢の列はどちらも縮んで見えたまま
+        let body = bounds(cx, "chat-ask-0-body".into());
+        let list = bounds(cx, "chat-ask-0-options".into());
+        assert!(body.size.height > px(0.0), "{body:?}");
+        assert!(list.size.height > px(0.0), "{list:?}");
+        // 列の中でスクロールすれば、最後の選択肢にも届く
+        scroll_at(cx, "chat-ask-0-options".into(), -10000.0);
+        let ninth = bounds(cx, "chat-ask-0-option-9".into());
+        assert!(
+            list.top() <= ninth.top() && ninth.bottom() <= list.bottom(),
+            "{ninth:?} {list:?}"
+        );
+        click(cx, "chat-ask-0-option-9".into());
+        assert_eq!(*events.borrow(), [answer(0, 9, None)]);
+    }
+
+    #[gpui::test]
+    fn a_long_body_keeps_the_submit_button_in_the_card(cx: &mut TestAppContext) {
+        let (view, events, cx) = open_chat(cx);
+        cx.simulate_resize(size(px(320.0), px(480.0)));
+        let ask = Ask {
+            multiple: true,
+            ..bodied_ask(&long_body(30), &[("A", false), ("B", false)])
+        };
+        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        assert_composer_inside(cx);
+        click(cx, "chat-ask-0-option-1".into());
+        let card = bounds(cx, "chat-ask-0".into());
+        let submit = bounds(cx, "chat-ask-0-submit:enabled".into());
+        assert!(submit.bottom() <= card.bottom(), "{submit:?} {card:?}");
+        click(cx, "chat-ask-0-submit:enabled".into());
+        assert_eq!(*events.borrow(), [answer_many(0, &[1], None)]);
+    }
+
+    #[gpui::test]
+    fn a_long_input_and_a_body_still_answer_with_keys(cx: &mut TestAppContext) {
+        let (view, events, cx) = open_chat(cx);
+        cx.simulate_resize(size(px(320.0), px(480.0)));
+        // body が 0 まで縮んでも入らないカード。ボタンは枠からはみ出し得るが、キーでは答えられる
+        let mut ask = bodied_ask(&long_body(30), &[("Allow", false), ("Deny", false)]);
+        ask.input = Some("cargo test\n".repeat(40));
+        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        type_text(cx, "2");
+        assert_eq!(*events.borrow(), [answer(0, 2, None)]);
+    }
+
     #[gpui::test]
     fn the_ninth_option_is_picked_with_nine(cx: &mut TestAppContext) {
         let (view, events, cx) = open_chat(cx);

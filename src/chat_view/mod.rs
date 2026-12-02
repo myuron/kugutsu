@@ -972,8 +972,9 @@ impl ChatView {
                                 .size(px(16.0))
                                 .text_color(rgb(tint)),
                         )
-                        // 短いラベルなので縮めず、タイトルのほうを折り返す。長すぎるものは
-                        // 行の半分で切ってカードからはみ出さないようにする
+                        // header と tool は縮めず（タイトルが `flex_1` で残りの幅だけを取る）、
+                        // タイトルのほうを折り返す。長すぎるものは行の幅の一部で切って、
+                        // カードからはみ出さないようにする
                         .children(ask.header.as_ref().map(|header| {
                             tagged(
                                 self.chip()
@@ -998,6 +999,8 @@ impl ChatView {
                             tagged(
                                 div()
                                     .flex_none()
+                                    .max_w(relative(0.3))
+                                    .truncate()
                                     .text_size(small)
                                     .text_color(rgb(ui.inactive_foreground))
                                     .child(tool.clone()),
@@ -2191,13 +2194,18 @@ mod tests {
         cx.simulate_resize(size(px(320.0), px(480.0)));
         let long_title = "Which way should we sign in ".repeat(10);
         let long_header = "x".repeat(200);
+        // MCP のツールのような長い名前
+        let long_tool = format!("mcp__server__{}", "y".repeat(100));
         let asks = [
             question("Which auth?", Some("Auth method")),
             Ask {
                 tool: Some("Bash".into()),
                 ..question(&long_title, Some("Auth method"))
             },
-            question("Which auth?", Some(&long_header)),
+            Ask {
+                tool: Some(long_tool.clone()),
+                ..question("Which auth?", Some(&long_header))
+            },
             question("Which auth?", None),
         ];
         for (id, ask) in asks.into_iter().enumerate() {
@@ -2235,23 +2243,35 @@ mod tests {
             wrapped_title.right() <= tool.left() && tool.right() <= card.right(),
             "{wrapped_title:?} {tool:?} {card:?}"
         );
-        // 長い header は 1 行に切り詰め、カードからはみ出さない
+        // 長い header と長い tool は 1 行に切り詰め、カードからはみ出さない
         type_text(cx, "1");
         let card = bounds(cx, "chat-ask-2".into());
         let long_header = bounds(cx, format!("chat-ask-2-header:{long_header}"));
+        let long_tool = bounds(cx, format!("chat-ask-2-tool:{long_tool}"));
+        let short_title = bounds(cx, "chat-ask-2-title-text".into());
+        for (name, element) in [
+            ("header", long_header),
+            ("tool", long_tool),
+            ("title", short_title),
+        ] {
+            assert!(
+                element.right() <= card.right(),
+                "{name} {element:?} {card:?}"
+            );
+        }
         assert!(
-            long_header.right() <= card.right(),
-            "{long_header:?} {card:?}"
+            long_header.right() <= short_title.left() && short_title.right() <= long_tool.left(),
+            "{long_header:?} {short_title:?} {long_tool:?}"
         );
-        // 折り返していれば 1 行分以上高くなる（切り詰めの有無で 0.5px ほど丸めが変わる）
+        // 1 行のままなら短い header と高さがほぼ同じ（切り詰めると 0.5px ほど丸めが変わるので、
+        // 1px 未満の差は許す）
         assert!(
             (long_header.size.height - header.size.height).abs() < px(1.0),
             "{long_header:?} {header:?}"
         );
-        let short_title = bounds(cx, "chat-ask-2-title-text".into());
         assert!(
-            short_title.right() <= card.right(),
-            "{short_title:?} {card:?}"
+            (long_tool.size.height - tool.size.height).abs() < px(1.0),
+            "{long_tool:?} {tool:?}"
         );
         // header が無ければチップを描かない
         type_text(cx, "1");

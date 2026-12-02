@@ -3035,7 +3035,8 @@ mod tests {
             let (runtime, changes) = chat_changes(&format!(
                 r#"{OPEN}
                 a = view:ask({{ title = "t", options = {{ {{ label = "Allow" }} }} }}, function() end)
-                b = view:ask({{ title = "u", options = {{ {{ label = "Deny", message = true }} }} }},
+                b = view:ask({{ title = "u", body = "Plan **now**",
+                    options = {{ {{ label = "Deny", message = true }} }} }},
                     function() end)
                 view:cancel_ask(a)
                 view:cancel_ask(a)
@@ -3053,6 +3054,7 @@ mod tests {
                             tool: None,
                             input: None,
                             description: None,
+                            body: None,
                             multiple: false,
                             options: vec![AskOption {
                                 label: "Allow".into(),
@@ -3068,6 +3070,7 @@ mod tests {
                             tool: None,
                             input: None,
                             description: None,
+                            body: Some("Plan **now**".into()),
                             multiple: false,
                             options: vec![AskOption {
                                 label: "Deny".into(),

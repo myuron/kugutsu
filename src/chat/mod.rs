@@ -103,6 +103,8 @@ pub struct Ask {
     /// 実行するコマンドや入力。
     pub input: Option<String>,
     pub description: Option<String>,
+    /// 判断の材料になる長い文（Markdown。assistant の項目と同じく描く）。
+    pub body: Option<String>,
     /// option をいくつでもチェックして答える（チェックリスト）。
     pub multiple: bool,
     /// 1–9 個。

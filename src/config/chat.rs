@@ -440,6 +440,7 @@ pub(super) fn parse_ask(value: &Value) -> Result<Ask, String> {
         "tool",
         "input",
         "description",
+        "body",
         "multiple",
         "options",
     ])?;
@@ -478,6 +479,7 @@ pub(super) fn parse_ask(value: &Value) -> Result<Ask, String> {
         tool: fields.optional_string("tool")?,
         input: fields.optional_string("input")?,
         description: fields.optional_string("description")?,
+        body: fields.optional_string("body")?,
         multiple: fields.optional_bool("multiple")?.unwrap_or(false),
         options,
     })
@@ -823,6 +825,7 @@ mod tests {
                 tool: Some("Bash".into()),
                 input: Some("cargo test".into()),
                 description: Some("Runs the tests".into()),
+                body: None,
                 multiple: false,
                 options: vec![
                     AskOption {
@@ -907,6 +910,31 @@ mod tests {
                 parse_ask,
             ),
             "request: unknown key 'x'",
+        );
+    }
+
+    #[test]
+    fn ask_bodies() {
+        let body = |source: &str| with(source, parse_ask).map(|ask| ask.body);
+        assert_eq!(
+            body(r##"{ title = "t", body = "# Plan\n- step", options = { { label = "a" } } }"##),
+            Ok(Some("# Plan\n- step".into()))
+        );
+        // 空は description と同じく許し、何も描かない
+        assert_eq!(
+            body(r#"{ title = "t", body = "", options = { { label = "a" } } }"#),
+            Ok(Some(String::new()))
+        );
+        assert_eq!(
+            body(r#"{ title = "t", options = { { label = "a" } } }"#),
+            Ok(None)
+        );
+        assert_err(
+            with(
+                r#"{ title = "t", body = 1, options = { { label = "a" } } }"#,
+                parse_ask,
+            ),
+            "request.body: expected string, got number",
         );
     }
 

@@ -1336,6 +1336,7 @@ mod tests {
             tool: Some("Bash".into()),
             input: Some("cargo test".into()),
             description: Some("Runs the tests".into()),
+            body: None,
             multiple: false,
             options: options
                 .iter()
@@ -2079,6 +2080,7 @@ mod tests {
         ChatChange::Ask {
             ask_id,
             ask: Ask {
+                body: None,
                 multiple: true,
                 ..ask(options)
             },
@@ -2258,6 +2260,7 @@ mod tests {
                 ChatChange::Ask {
                     ask_id: 0,
                     ask: Ask {
+                        body: None,
                         multiple: true,
                         ..described_ask(&options)
                     },

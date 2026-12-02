@@ -30,11 +30,15 @@ use alacritty_terminal::tty::{self, Options, Shell};
 use futures::channel::mpsc::{self, UnboundedReceiver};
 
 pub use alacritty_terminal::grid::Scroll;
+pub use alacritty_terminal::index::Side;
+pub use alacritty_terminal::selection::SelectionType;
 use content::{Cursor, Snapshot};
 use listener::Listener;
 use process::ProcessInfo;
 use pty::ScanningPty;
-use scroll::WheelMode;
+use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::selection::Selection;
+use scroll::{ClickReporting, PointerMode, WheelMode};
 use scroll_mode::Anchor;
 use size::GridSize;
 
@@ -251,7 +255,47 @@ impl Terminal {
         }
         self.size = size;
         self.notifier.on_resize(size.window_size());
-        self.term.lock().resize(size);
+        let mut term = self.term.lock();
+        term.resize(size);
+        // alacritty は列数が変わったときだけ選択を消すが、行数だけの変化でも消す
+        term.selection = None;
+    }
+
+    /// プログラムがマウスを使っていれば、クリックの送り方。
+    pub fn click_reporting(&self) -> Option<ClickReporting> {
+        scroll::click_reporting(*self.term.lock().mode())
+    }
+
+    /// マウスのボタンを今どう扱うか（[`scroll::pointer_mode`]）。
+    pub fn pointer_mode(&self, shift: bool, scroll_mode: bool) -> PointerMode {
+        scroll::pointer_mode(*self.term.lock().mode(), shift, scroll_mode)
+    }
+
+    /// 表示中の `row` 行 `col` 列のセルから選択を始める（それまでの選択は捨てる）。
+    /// スクロールバックを表示中なら、選択はスクロールバックの行から始まる。
+    pub fn start_selection(&self, ty: SelectionType, col: usize, row: usize, side: Side) {
+        let mut term = self.term.lock();
+        let point = view_point(&term, col, row);
+        term.selection = Some(Selection::new(ty, point, side));
+    }
+
+    /// 選択の終点を表示中の `row` 行 `col` 列のセルに動かす。選択が無ければ（出力やリサイズで
+    /// 消えていれば）何もしない。
+    pub fn update_selection(&self, col: usize, row: usize, side: Side) {
+        let mut term = self.term.lock();
+        let point = view_point(&term, col, row);
+        if let Some(selection) = term.selection.as_mut() {
+            selection.update(point, side);
+        }
+    }
+
+    pub fn clear_selection(&self) {
+        self.term.lock().selection = None;
+    }
+
+    /// コピーする選択の文字列（[`selection::selection_text`]）。有効な選択が無ければ `None`。
+    pub fn selection_text(&self) -> Option<String> {
+        selection::selection_text(&self.term.lock())
     }
 
     pub fn size(&self) -> GridSize {
@@ -305,6 +349,13 @@ fn keep_position(term: &mut Term<Listener>, base: Anchor) -> Anchor {
         term.scroll_display(Scroll::Delta(lines.try_into().unwrap_or(i32::MAX)));
     }
     now
+}
+
+/// 表示中の `row` 行 `col` 列のセルのグリッド上の位置（スクロールバックは負の行）。
+fn view_point(term: &Term<Listener>, col: usize, row: usize) -> Point {
+    let offset = term.grid().display_offset() as i32;
+    let row = i32::try_from(row).unwrap_or(i32::MAX);
+    Point::new(Line(row - offset), Column(col))
 }
 
 fn anchor_of(term: &Term<Listener>) -> Anchor {
@@ -848,5 +899,81 @@ mod tests {
             next_event(&mut events, deadline),
             PtyEvent::Term(Event::Exit)
         ) {}
+    }
+
+    mod selection {
+        use super::*;
+        use alacritty_terminal::selection::SelectionType;
+
+        /// 1 から 20 までを 1 行ずつ出力して終わったターミナル（5 行の画面には 17 から 20 と、最後の改行の後の空行が残る）。
+        fn numbers() -> Terminal {
+            let (terminal, mut events) = Terminal::spawn(sh("seq 1 20"), SIZE).unwrap();
+            run_until_exit(&terminal, &mut events);
+            terminal
+        }
+
+        #[test]
+        fn selection_uses_rows_of_the_view() {
+            let terminal = numbers();
+            // 最下部を見ていれば 2 行目は 18
+            terminal.start_selection(SelectionType::Simple, 0, 1, Side::Left);
+            terminal.update_selection(1, 1, Side::Right);
+            assert_eq!(terminal.selection_text().as_deref(), Some("18"));
+        }
+
+        #[test]
+        fn selection_started_in_the_scrollback() {
+            let terminal = numbers();
+            // 3 行さかのぼると画面の先頭は 14
+            terminal.scroll(Scroll::Delta(3));
+            terminal.start_selection(SelectionType::Simple, 0, 0, Side::Left);
+            terminal.update_selection(1, 1, Side::Right);
+            assert_eq!(terminal.selection_text().as_deref(), Some("14\n15"));
+            // 選択を伸ばす前に最下部へ戻っても、始点はスクロールバックの 14 のまま
+            terminal.scroll(Scroll::Bottom);
+            terminal.update_selection(1, 0, Side::Right);
+            assert_eq!(
+                terminal.selection_text().as_deref(),
+                Some("14\n15\n16\n17")
+            );
+        }
+
+        #[test]
+        fn clear_and_update_without_selection() {
+            let terminal = numbers();
+            terminal.start_selection(SelectionType::Lines, 0, 0, Side::Left);
+            assert_eq!(terminal.selection_text().as_deref(), Some("17\n"));
+            terminal.clear_selection();
+            assert_eq!(terminal.selection_text(), None);
+            // 選択が無ければ何もしない
+            terminal.update_selection(1, 1, Side::Right);
+            assert_eq!(terminal.selection_text(), None);
+        }
+
+        #[test]
+        fn resizing_clears_the_selection() {
+            let mut terminal = numbers();
+            terminal.start_selection(SelectionType::Lines, 0, 0, Side::Left);
+            // alacritty は行数だけの変化では選択を残すが、ここでは消す
+            terminal.resize(GridSize { rows: 6, ..SIZE });
+            assert_eq!(terminal.selection_text(), None);
+        }
+
+        #[test]
+        fn pointer_mode_follows_the_program() {
+            let script = "printf '\\033[?1002h\\033[?1006h'";
+            let (terminal, mut events) = Terminal::spawn(sh(script), SIZE).unwrap();
+            run_until_exit(&terminal, &mut events);
+            let reporting = scroll::ClickReporting {
+                sgr: true,
+                drag: true,
+            };
+            assert_eq!(terminal.click_reporting(), Some(reporting));
+            assert_eq!(
+                terminal.pointer_mode(false, false),
+                scroll::PointerMode::Report(reporting)
+            );
+            assert_eq!(terminal.pointer_mode(true, false), scroll::PointerMode::Select);
+        }
     }
 }

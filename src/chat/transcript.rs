@@ -63,7 +63,16 @@ pub struct Transcript {
     header: Option<Header>,
     /// 作業中の表示と、その経過時間の時計。
     working: Option<(Working, Clock)>,
-    asks: VecDeque<(AskId, Ask)>,
+    asks: VecDeque<PendingAsk>,
+}
+
+/// 待ち行列の許可のリクエストと、描くために解析しておいた body。
+#[derive(Debug)]
+struct PendingAsk {
+    id: AskId,
+    ask: Ask,
+    /// `ask.body` の Markdown。body が無ければ空。
+    body: Vec<Block>,
 }
 
 impl Transcript {
@@ -118,11 +127,16 @@ impl Transcript {
                 None
             }
             ChatChange::Ask { ask_id, ask } => {
-                self.asks.push_back((ask_id, ask));
+                let body = ask.body.as_deref().map(markdown::parse).unwrap_or_default();
+                self.asks.push_back(PendingAsk {
+                    id: ask_id,
+                    ask,
+                    body,
+                });
                 None
             }
             ChatChange::CancelAsk(ask_id) => {
-                self.asks.retain(|(id, _)| *id != ask_id);
+                self.asks.retain(|pending| pending.id != ask_id);
                 None
             }
             // 入力欄の候補・チップ・ドロップダウン。ChatView が先に取るので、ここには来ない
@@ -154,12 +168,19 @@ impl Transcript {
 
     /// 表示する許可のリクエスト（待ち行列の先頭）。
     pub fn front_ask(&self) -> Option<(AskId, &Ask)> {
-        self.asks.front().map(|(id, ask)| (*id, ask))
+        self.asks.front().map(|pending| (pending.id, &pending.ask))
+    }
+
+    /// 表示するリクエストの body を解析したもの。リクエストや body が無ければ空。
+    pub fn front_ask_body(&self) -> &[Block] {
+        self.asks
+            .front()
+            .map_or(&[], |pending| pending.body.as_slice())
     }
 
     /// 表示中のリクエストに答えたので、待ち行列から外す。外したリクエストの番号を返す。
     pub fn answer(&mut self) -> Option<AskId> {
-        self.asks.pop_front().map(|(id, _)| id)
+        self.asks.pop_front().map(|pending| pending.id)
     }
 
     /// 項目 `item` の tool の output を開閉する。開閉できなければ `None`。描いた後に clear や
@@ -451,6 +472,57 @@ mod tests {
         transcript.apply(ChatChange::CancelAsk(0), now);
         transcript.apply(ChatChange::CancelAsk(9), now);
         assert_eq!(transcript.front_ask().map(|(id, _)| id), Some(2));
+    }
+
+    #[test]
+    fn ask_bodies_are_parsed_as_markdown() {
+        let mut transcript = Transcript::default();
+        let now = Instant::now();
+        let with_body = |body: Option<&str>| Ask {
+            body: body.map(Into::into),
+            ..ask("t")
+        };
+        let bodies = [
+            Some("# Plan\n\n- step"),
+            None,
+            Some(""),
+            Some("\n\n"),
+            Some("cancelled"),
+            Some("last"),
+        ];
+        for (ask_id, body) in bodies.into_iter().enumerate() {
+            transcript.apply(
+                ChatChange::Ask {
+                    ask_id: ask_id as AskId,
+                    ask: with_body(body),
+                },
+                now,
+            );
+        }
+        assert_eq!(
+            transcript.front_ask_body(),
+            markdown::parse("# Plan\n\n- step").as_slice()
+        );
+        // 後ろのものを取り消しても、表示中の body はそのまま
+        transcript.apply(ChatChange::CancelAsk(4), now);
+        assert_eq!(
+            transcript.front_ask_body(),
+            markdown::parse("# Plan\n\n- step").as_slice()
+        );
+        // body 無し・空・空白だけは空。答えても取り消しても次の body に替わる
+        transcript.answer();
+        assert!(transcript.front_ask_body().is_empty());
+        transcript.apply(ChatChange::CancelAsk(1), now);
+        assert!(transcript.front_ask_body().is_empty());
+        transcript.answer();
+        assert!(transcript.front_ask_body().is_empty());
+        transcript.answer();
+        assert_eq!(
+            transcript.front_ask_body(),
+            markdown::parse("last").as_slice()
+        );
+        transcript.detach();
+        assert!(transcript.front_ask_body().is_empty());
     }
 
     #[test]

@@ -20,6 +20,7 @@ use crate::completion::{self, CompletionMenu, Completions, token_at};
 use crate::composer::{EditKey, TextBuffer, edit_key, normalize_newlines};
 use crate::config::Config;
 use crate::theme::UiColors;
+use crate::ui;
 use crate::utf16;
 
 /// これより多い行はスクロールして見せる。
@@ -27,7 +28,6 @@ const MAX_LINES: usize = 8;
 const CURSOR_WIDTH: f32 = 1.5;
 /// 改行を選択したときに行末に足して見せる幅。
 const NEWLINE_SELECTION_WIDTH: f32 = 4.0;
-const SELECTION_OPACITY: f32 = 0.35;
 
 /// 入力欄が親に知らせること。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1048,7 +1048,7 @@ impl ComposerView {
     fn text_paint(&self, layout: &Layout, window: &mut Window) -> TextPaint {
         let bounds = layout.bounds;
         let line_height = layout.line_height();
-        let selection_color = Hsla::from(rgb(self.colors.accent)).opacity(SELECTION_OPACITY);
+        let selection_color = ui::selection_color(self.colors.accent);
         let cursor_color = rgb(self.colors.accent).into();
         let placeholder = self.shows_placeholder().then(|| {
             let run = text_run(

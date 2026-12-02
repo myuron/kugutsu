@@ -2773,6 +2773,29 @@ mod tests {
     }
 
     #[gpui::test]
+    fn clicking_a_terminal_pane_makes_it_active(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace(cx);
+        let active = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .active_tab()
+                    .and_then(Tab::active_terminal)
+                    .map(|view| view.entity_id())
+            })
+        };
+        let first = active(cx);
+        cx.simulate_keystrokes("ctrl-b v");
+        cx.run_until_parked();
+        let second = active(cx);
+        assert_ne!(first, second);
+        // ターミナルがクリックで選択を始めても、親がペインをアクティブにする
+        click(cx, "pane-0");
+        assert_eq!(active(cx), first);
+        click(cx, "pane-1");
+        assert_eq!(active(cx), second);
+    }
+
+    #[gpui::test]
     fn panes_use_the_configured_theme(cx: &mut TestAppContext) {
         let theme = light();
         let config = Loaded {

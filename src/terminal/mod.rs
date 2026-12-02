@@ -31,13 +31,13 @@ use futures::channel::mpsc::{self, UnboundedReceiver};
 
 pub use alacritty_terminal::grid::Scroll;
 pub use alacritty_terminal::index::Side;
+use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::selection::Selection;
 pub use alacritty_terminal::selection::SelectionType;
 use content::{Cursor, Snapshot};
 use listener::Listener;
 use process::ProcessInfo;
 use pty::ScanningPty;
-use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::selection::Selection;
 use scroll::{ClickReporting, PointerMode, WheelMode};
 use scroll_mode::Anchor;
 use size::GridSize;
@@ -932,10 +932,7 @@ mod tests {
             // 選択を伸ばす前に最下部へ戻っても、始点はスクロールバックの 14 のまま
             terminal.scroll(Scroll::Bottom);
             terminal.update_selection(1, 0, Side::Right);
-            assert_eq!(
-                terminal.selection_text().as_deref(),
-                Some("14\n15\n16\n17")
-            );
+            assert_eq!(terminal.selection_text().as_deref(), Some("14\n15\n16\n17"));
         }
 
         #[test]
@@ -973,7 +970,10 @@ mod tests {
                 terminal.pointer_mode(false, false),
                 scroll::PointerMode::Report(reporting)
             );
-            assert_eq!(terminal.pointer_mode(true, false), scroll::PointerMode::Select);
+            assert_eq!(
+                terminal.pointer_mode(true, false),
+                scroll::PointerMode::Select
+            );
         }
     }
 }

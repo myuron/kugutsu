@@ -3,9 +3,12 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationElement, AnimationExt, ElementId, InteractiveElement, Rgba, Svg,
+    Animation, AnimationElement, AnimationExt, ElementId, Hsla, InteractiveElement, Rgba, Svg,
     Transformation, percentage, rgb,
 };
+
+/// 選択したテキストに重ねる色の不透明度。
+const SELECTION_OPACITY: f32 = 0.35;
 
 /// working のスピナーが 1 回転する時間。
 const SPINNER_PERIOD: Duration = Duration::from_millis(1200);
@@ -21,6 +24,11 @@ pub fn with_alpha(color: u32, alpha: f32) -> Rgba {
         a: alpha,
         ..rgb(color)
     }
+}
+
+/// 選択したテキストに重ねる色（強調色 `accent` を半透明にしたもの。入力欄とターミナルで共通）。
+pub fn selection_color(accent: u32) -> Hsla {
+    Hsla::from(rgb(accent)).opacity(SELECTION_OPACITY)
 }
 
 /// アイコンを回し続ける（working のスピナー）。

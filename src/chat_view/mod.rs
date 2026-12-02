@@ -118,6 +118,9 @@ pub struct ChatView {
     menu_scroll: ScrollHandle,
     /// 許可のリクエストで、縦に並べた選択肢の列のスクロール（リクエストが替わったら先頭に戻す）。
     ask_scroll: ScrollHandle,
+    /// 許可のリクエストの body のスクロール。ビューごとに持ち、タブを切り替えても位置を保つ
+    /// （リクエストが替わったら先頭に戻す）。
+    ask_body_scroll: ScrollHandle,
     /// reload で Lua から切り離された。
     detached: bool,
     _composer_events: Subscription,
@@ -168,6 +171,7 @@ impl ChatView {
             menu: None,
             menu_scroll: ScrollHandle::new(),
             ask_scroll: ScrollHandle::new(),
+            ask_body_scroll: ScrollHandle::new(),
             detached: false,
             _composer_events: composer_events,
             _composer_blur: composer_blur,
@@ -496,9 +500,10 @@ impl ChatView {
         });
     }
 
-    /// 次に出すリクエストの選択肢を先頭から見せる。
+    /// 次に出すリクエストの選択肢と body を先頭から見せる。
     fn reset_ask_scroll(&mut self) {
         self.ask_scroll = ScrollHandle::new();
+        self.ask_body_scroll = ScrollHandle::new();
     }
 
     /// メッセージを書くのをやめ、書きかけを捨てる（本文は `sync_composer` が戻す）。
@@ -879,6 +884,7 @@ impl ChatView {
                 .id(SharedString::from(name.clone()))
                 .max_h(px(self.font_size * ASK_BODY_MAX_HEIGHT))
                 .overflow_y_scroll()
+                .track_scroll(&self.ask_body_scroll)
                 .child(tagged(
                     self.render_markdown(body, &base, &name),
                     // テストで色を確かめるための目印を兼ねる
@@ -2218,6 +2224,88 @@ mod tests {
         assert!(submit.bottom() <= card.bottom(), "{submit:?} {card:?}");
         click(cx, "chat-ask-0-submit:enabled".into());
         assert_eq!(*events.borrow(), [answer_many(0, &[1], None)]);
+    }
+
+    /// 先頭がコードブロックの長い body（スクロールしたかを、先頭のコードの位置で見る）。
+    fn code_first_body() -> String {
+        format!("```\nfirst\n```\n\n{}", long_body(30))
+    }
+
+    /// body が先頭から出ているか（先頭のコードブロックの上端が body の上端にある）。
+    fn body_at_top(cx: &mut VisualTestContext, ask: u64) -> bool {
+        let first = bounds(cx, format!("chat-ask-{ask}-body-code-1"));
+        let body = bounds(cx, format!("chat-ask-{ask}-body"));
+        first.top() == body.top()
+    }
+
+    #[gpui::test]
+    fn a_new_ask_shows_its_body_from_the_top(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        for id in 0..3 {
+            apply(
+                &view,
+                cx,
+                bodied_ask_change(id, &code_first_body(), &[("Allow", false)]),
+            );
+        }
+        let scroll_down = |cx: &mut VisualTestContext, id: u64| {
+            scroll_at(cx, format!("chat-ask-{id}-body"), -100.0);
+            assert!(!body_at_top(cx, id));
+        };
+        // 答えて替わったとき
+        scroll_down(cx, 0);
+        type_text(cx, "1");
+        assert!(body_at_top(cx, 1));
+        // 取り消して替わったとき
+        scroll_down(cx, 1);
+        apply(&view, cx, ChatChange::CancelAsk(1));
+        assert!(body_at_top(cx, 2));
+    }
+
+    /// 2 つのチャットビューのうち 1 つだけを描く（タブの切り替え相当）。
+    struct Tabs {
+        chats: [Entity<ChatView>; 2],
+        shown: usize,
+    }
+
+    impl Render for Tabs {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.chats[self.shown].clone())
+        }
+    }
+
+    #[gpui::test]
+    fn body_scroll_survives_switching_views(cx: &mut TestAppContext) {
+        let (tabs, cx) = cx.add_window_view(|window, cx| Tabs {
+            chats: [
+                cx.new(|cx| ChatView::new(&Config::default(), window, cx)),
+                cx.new(|cx| ChatView::new(&Config::default(), window, cx)),
+            ],
+            shown: 0,
+        });
+        let chats = tabs.read_with(cx, |tabs, _| tabs.chats.clone());
+        for chat in &chats {
+            apply(
+                chat,
+                cx,
+                bodied_ask_change(0, &code_first_body(), &[("Allow", false)]),
+            );
+        }
+        let show = |cx: &mut VisualTestContext, index: usize| {
+            tabs.update(cx, |tabs, cx| {
+                tabs.shown = index;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        scroll_at(cx, "chat-ask-0-body".into(), -100.0);
+        assert!(!body_at_top(cx, 0));
+        // 別のビューの同じ番号のリクエストは先頭から
+        show(cx, 1);
+        assert!(body_at_top(cx, 0));
+        // 戻るとスクロールした位置のまま
+        show(cx, 0);
+        assert!(!body_at_top(cx, 0));
     }
 
     #[gpui::test]

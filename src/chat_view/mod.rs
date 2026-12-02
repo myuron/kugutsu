@@ -36,13 +36,13 @@ const TRANSCRIPT_PADDING: f32 = 20.0;
 const CARD_RADIUS: f32 = 8.0;
 /// 補足の文字を本文より小さくする割合。
 const SMALL: f32 = 0.85;
-/// 許可のリクエストの選択肢に添える説明の大きさ（label の `SMALL` よりさらに小さくする）。
+/// リクエストの選択肢に添える説明の大きさ（label の `SMALL` よりさらに小さくする）。
 const SMALLER: f32 = 0.75;
 /// 説明付きの選択肢を縦に並べた列の高さの上限（本文の文字の大きさの何倍か）。
 const ASK_OPTIONS_MAX_HEIGHT: f32 = 18.0;
-/// 許可のリクエストの body（Markdown）の高さの上限（本文の文字の大きさの何倍か）。
+/// リクエストの body（Markdown）の高さの上限（本文の文字の大きさの何倍か）。
 const ASK_BODY_MAX_HEIGHT: f32 = 16.0;
-/// 許可のリクエストのカードに敷く色の濃さ。
+/// リクエストのカードに敷く色の濃さ。
 const ASK_TINT: f32 = 0.08;
 
 /// 入力欄の使い方。チャットビューの状態から決まり、[`ChatView::sync_composer`] が入力欄を
@@ -51,7 +51,7 @@ const ASK_TINT: f32 = 0.08;
 enum ComposerMode {
     /// 本文を書く。`draft` は空。
     Normal,
-    /// 許可のリクエストに答えるのを待つ。入力欄は空で使えず、本文は `draft` に退避する。
+    /// リクエストに答えるのを待つ。入力欄は空で使えず、本文は `draft` に退避する。
     Waiting,
     /// リクエストの option に付けるメッセージを書く。本文は `draft` に退避したまま。
     Message,
@@ -100,7 +100,7 @@ pub struct ChatView {
     composer: Entity<ComposerView>,
     /// 入力欄を今どう使っているか（`sync_composer` が最後に合わせたもの）。
     composer_mode: ComposerMode,
-    /// 許可のリクエストで、メッセージを書いている option（1 始まり）。`multiple` のリクエストでは、
+    /// リクエストで、メッセージを書いている option（1 始まり）。`multiple` のリクエストでは、
     /// 送った後にメッセージを書いていることを表し、チェックした中で最初の message の option になる。
     message_option: Option<usize>,
     /// `multiple` のリクエストでチェックした option（1 始まり、昇順）と、そのリクエストの番号。
@@ -116,9 +116,9 @@ pub struct ChatView {
     menu: Option<OpenMenu>,
     /// 開いているメニューのスクロール（開くたびに選んでいる行が見える位置に合わせる）。
     menu_scroll: ScrollHandle,
-    /// 許可のリクエストで、縦に並べた選択肢の列のスクロール（リクエストが替わったら先頭に戻す）。
+    /// リクエストで、縦に並べた選択肢の列のスクロール（リクエストが替わったら先頭に戻す）。
     ask_scroll: ScrollHandle,
-    /// 許可のリクエストの body のスクロール。ビューが持ち、タブを切り替えて戻っても位置を保つ
+    /// リクエストの body のスクロール。ビューが持ち、タブを切り替えて戻っても位置を保つ
     /// （リクエストが替わったら先頭に戻す）。
     ask_body_scroll: ScrollHandle,
     /// reload で Lua から切り離された。
@@ -778,7 +778,7 @@ impl ChatView {
         )
     }
 
-    /// 許可のリクエストの選択肢 1 つ分のボタン。1 段目に label と番号（`multiple` のリクエストでは
+    /// リクエストの選択肢 1 つ分のボタン。1 段目に label と番号（`multiple` のリクエストでは
     /// 先頭にチェックボックス）、2 段目に説明。
     fn render_ask_option(
         &self,
@@ -972,17 +972,33 @@ impl ChatView {
                                 .size(px(16.0))
                                 .text_color(rgb(tint)),
                         )
-                        .child(
+                        // 短いラベルなので縮めず、タイトルのほうを折り返す。長すぎるものは
+                        // 行の半分で切ってカードからはみ出さないようにする
+                        .children(ask.header.as_ref().map(|header| {
+                            tagged(
+                                self.chip()
+                                    .flex_none()
+                                    .max_w(relative(0.5))
+                                    .truncate()
+                                    .child(header.clone()),
+                                format!("{prefix}-header:{header}"),
+                            )
+                        }))
+                        .child(tagged(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(ask.title.clone()),
-                        )
+                            format!("{prefix}-title-text"),
+                        ))
                         .child(div().flex_1())
-                        .children(ask.tool.clone().map(|tool| {
-                            div()
-                                .text_size(small)
-                                .text_color(rgb(ui.inactive_foreground))
-                                .child(tool)
+                        .children(ask.tool.as_ref().map(|tool| {
+                            tagged(
+                                div()
+                                    .text_size(small)
+                                    .text_color(rgb(ui.inactive_foreground))
+                                    .child(tool.clone()),
+                                format!("{prefix}-tool:{tool}"),
+                            )
                         })),
                     format!("{prefix}-title"),
                 ))
@@ -1076,7 +1092,7 @@ impl ChatView {
             .into_any_element()
     }
 
-    /// チップの土台（transcript の user のチップと入力欄のチップで共用する）。
+    /// チップの土台（transcript の user のチップ、入力欄のチップ、リクエストの header で共用する）。
     fn chip(&self) -> Div {
         div()
             .px(px(6.0))
@@ -2100,6 +2116,116 @@ mod tests {
             assert!(!rendered(cx, format!("chat-ask-{id}-body")));
             assert_eq!(bounds(cx, format!("chat-ask-{id}")).size.height, height);
         }
+    }
+
+    #[gpui::test]
+    fn ask_tool_and_input_are_drawn_only_when_given(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        let both = ask(&[("Allow", false)]);
+        let asks = [
+            both.clone(),
+            Ask {
+                input: None,
+                ..both.clone()
+            },
+            Ask {
+                tool: None,
+                ..both.clone()
+            },
+            // 質問（AskUserQuestion など）のように、ツールもコマンドも無いリクエスト
+            Ask {
+                tool: None,
+                input: None,
+                ..both
+            },
+        ];
+        for (id, ask) in asks.into_iter().enumerate() {
+            let (tool, input) = (ask.tool.is_some(), ask.input.is_some());
+            let ask_id = id as u64;
+            apply(&view, cx, ChatChange::Ask { ask_id, ask });
+            if id > 0 {
+                // 前のリクエストに答えて、このリクエストを出す
+                type_text(cx, "1");
+            }
+            assert_eq!(
+                rendered(cx, format!("chat-ask-{id}-tool:Bash")),
+                tool,
+                "ask {id}"
+            );
+            assert_eq!(
+                rendered(cx, format!("chat-ask-{id}-input")),
+                input,
+                "ask {id}"
+            );
+        }
+    }
+
+    /// AskUserQuestion のような質問（header があり、ツールもコマンドも無い）。
+    fn question(title: &str, header: Option<&str>) -> Ask {
+        Ask {
+            title: title.into(),
+            header: header.map(Into::into),
+            tool: None,
+            input: None,
+            description: None,
+            ..ask(&[("OAuth", false), ("Token", false)])
+        }
+    }
+
+    #[gpui::test]
+    fn ask_headers_are_drawn_as_chips_before_titles(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        cx.simulate_resize(size(px(320.0), px(480.0)));
+        let long_title = "Which way should we sign in ".repeat(10);
+        let long_header = "x".repeat(200);
+        let asks = [
+            question("Which auth?", Some("Auth method")),
+            question(&long_title, Some("Auth method")),
+            question("Which auth?", Some(&long_header)),
+        ];
+        for (id, ask) in asks.into_iter().enumerate() {
+            apply(
+                &view,
+                cx,
+                ChatChange::Ask {
+                    ask_id: id as u64,
+                    ask,
+                },
+            );
+        }
+        // タイトルの左に、同じ行で並べる
+        let header = bounds(cx, "chat-ask-0-header:Auth method".into());
+        let title = bounds(cx, "chat-ask-0-title-text".into());
+        assert!(header.right() <= title.left(), "{header:?} {title:?}");
+        assert!(
+            header.top() < title.bottom() && title.top() < header.bottom(),
+            "{header:?} {title:?}"
+        );
+        // 長いタイトルに押されても縮まない（タイトルのほうが折り返す）
+        type_text(cx, "1");
+        let pushed = bounds(cx, "chat-ask-1-header:Auth method".into());
+        assert_eq!(pushed.size.width, header.size.width);
+        let wrapped = bounds(cx, "chat-ask-1-title-text".into());
+        assert!(pushed.right() <= wrapped.left(), "{pushed:?} {wrapped:?}");
+        // 長い header は切り詰め、カードからはみ出さない
+        type_text(cx, "1");
+        let card = bounds(cx, "chat-ask-2".into());
+        let long = bounds(cx, format!("chat-ask-2-header:{long_header}"));
+        assert!(long.right() <= card.right(), "{long:?} {card:?}");
+        let title = bounds(cx, "chat-ask-2-title-text".into());
+        assert!(title.right() <= card.right(), "{title:?} {card:?}");
+        // header が無ければチップを描かない
+        apply(
+            &view,
+            cx,
+            ChatChange::Ask {
+                ask_id: 3,
+                ask: question("Which auth?", None),
+            },
+        );
+        type_text(cx, "1");
+        assert!(rendered(cx, "chat-ask-3-title-text".into()));
+        assert!(!rendered(cx, "chat-ask-3-header:Auth method".into()));
     }
 
     #[gpui::test]

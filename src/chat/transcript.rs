@@ -1,4 +1,4 @@
-//! チャットビューが持つ中身。項目の並び・見出し・作業中の表示・許可のリクエストの待ち行列。
+//! チャットビューが持つ中身。項目の並び・見出し・作業中の表示・リクエストの待ち行列。
 //!
 //! [`ChatChange`] を当てると、transcript の list のどこが変わったか（[`ListSplice`]）を返す。
 //! 時刻は呼ぶ側から渡す（gpui のテストの時計で進められるように）。
@@ -66,7 +66,7 @@ pub struct Transcript {
     asks: VecDeque<PendingAsk>,
 }
 
-/// 待ち行列の許可のリクエストと、描くために解析しておいた body。
+/// 待ち行列のリクエストと、描くために解析しておいた body。
 #[derive(Debug)]
 struct PendingAsk {
     id: AskId,
@@ -166,7 +166,7 @@ impl Transcript {
             .map(|(working, clock)| (working, *clock))
     }
 
-    /// 表示する許可のリクエスト（待ち行列の先頭）。
+    /// 表示するリクエスト（待ち行列の先頭）。
     pub fn front_ask(&self) -> Option<(AskId, &Ask)> {
         self.asks.front().map(|pending| (pending.id, &pending.ask))
     }

@@ -12,7 +12,7 @@ pub const MAX_LINES: usize = 200;
 
 /// transcript の項目の番号。ビューごとに 0 から振る。
 pub type ItemId = u64;
-/// 許可のリクエスト（`view:ask`）の番号。ビューごとに 0 から振る。
+/// リクエスト（`view:ask`）の番号。ビューごとに 0 から振る。
 pub type AskId = u64;
 
 /// transcript の 1 項目。
@@ -94,7 +94,7 @@ pub struct Working {
     pub elapsed: Option<Duration>,
 }
 
-/// 許可のリクエストや質問（`view:ask`）。
+/// 許可の確認や質問のリクエスト（`view:ask`）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ask {
     pub title: String,
@@ -113,7 +113,7 @@ pub struct Ask {
     pub options: Vec<AskOption>,
 }
 
-/// 許可のリクエストへの答えで選んだ option（1 始まり）。
+/// リクエストへの答えで選んだ option（1 始まり）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AskChoice {
     /// 1 つだけ選ぶリクエストで選んだ option。
@@ -261,7 +261,7 @@ pub enum ChatEvent {
     Interrupt,
     /// リンクのクリック（`on_link`）。`item` は項目の番号で、見出しなら `None`。
     Link { item: Option<ItemId>, label: String },
-    /// 許可のリクエストへの答え（`view:ask` の callback）。
+    /// リクエストへの答え（`view:ask` の callback）。
     Answer {
         ask: AskId,
         choice: AskChoice,

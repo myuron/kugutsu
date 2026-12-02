@@ -77,7 +77,7 @@ pub struct UiColors {
     // 以下はテーマファイルで省略でき、省略すると上の色から導出する
     /// UI の文字色（既定: `terminal.foreground`）。
     pub foreground: u32,
-    /// アクティブなペインの枠・グローなどの強調色（既定: `active_pane_border`）。
+    /// アクティブなペインの枠・グロー、選択したテキストなどの強調色（既定: `active_pane_border`）。
     pub accent: u32,
     /// アクティブな項目の背景（既定: `bar_background` を `foreground` へ少し寄せた色）。
     pub raised_background: u32,

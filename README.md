@@ -100,7 +100,7 @@ Press `Ctrl-b` `[` to browse the scrollback of the focused pane with the keyboar
 | `g` / `G`                   | Jump to the top / bottom of the scrollback |
 | `q` / `Esc`                 | Leave scroll mode and return to the bottom |
 
-- Keys pressed in scroll mode are not sent to the terminal; keys without a binding are discarded. The mouse wheel scrolls the scrollback too, even in programs that use the mouse.
+- Keys pressed in scroll mode are not sent to the terminal; keys without a binding are discarded. The mouse wheel scrolls the scrollback too, and dragging selects text, even in programs that use the mouse.
 - The keys above take priority over the prefix and over mappings without `<prefix>`. Other mappings without `<prefix>` keep working in scroll mode.
 - With the default prefix, `Ctrl-b` scrolls up a page, so leave scroll mode before using the prefix. With another prefix (`kugutsu.opt.prefix`), the prefix also keeps working in scroll mode.
 - New output keeps the current position.
@@ -112,6 +112,22 @@ Known limitations:
 - With an input method turned on, keys such as `j` and `k` may go to the input method instead. Turn it off while in scroll mode.
 - When the scrollback is full (10000 lines) and you are at the bottom, new output scrolls the view.
 - If a program switches to the full screen while in scroll mode, the status line shows `[0/0]` and nothing scrolls until it exits.
+
+### Selecting and copying
+
+| Input                                  | Action                                  |
+| -------------------------------------- | --------------------------------------- |
+| Drag with the left button              | Select text                             |
+| Double-click / triple-click            | Select a word / a line                  |
+| Click                                  | Clear the selection                     |
+| `Cmd-C` (macOS) / `Ctrl-Shift-C` (Linux) | Copy the selection to the clipboard   |
+
+- Dragging past the top or bottom of the pane scrolls the scrollback, one line each time the mouse moves, so the selection can extend into the scrollback.
+- The copy key copies only while there is a selection; otherwise it is sent to the terminal as before. The selection stays after copying.
+- Copied text joins lines that were wrapped to fit the pane and drops trailing spaces of each line. A line selected with a triple-click ends with a newline.
+- The selection moves with its text when new output scrolls it into the scrollback. It is cleared when its lines are pushed out of the scrollback (or off the screen of full-screen programs such as `vim`, which have no scrollback), when the screen is cleared, and when the pane is resized.
+- Programs that use the mouse (such as `vim` with `mouse=a`, or `htop`) receive clicks and drags instead. Hold `Shift` while dragging to select text in them.
+- The selection is highlighted with the theme's `accent` color.
 
 ## Configuration
 
@@ -274,7 +290,7 @@ return {
 
     -- Optional
     foreground = "#c9c9c9",          -- UI text
-    accent = "#b5b5b5",              -- glow around the active pane
+    accent = "#b5b5b5",              -- glow around the active pane and selected text
     raised_background = "#111213",   -- active items
     overlay_background = "#18191b",  -- which-key and the key binding list
     strong_border = "#222326",       -- borders of panes and floating panels

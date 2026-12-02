@@ -196,9 +196,11 @@ gh pr checks -R <upstream> <PR番号> --watch
 
 すべてのジョブが終わるまで見届ける。
 
-- **CI 対象外の PR**（`gh pr diff -R <upstream> <PR番号> --name-only` の変更ファイルがすべて、base ブランチの `.github/workflows/ci.yml` の `paths-ignore` に当たる）: CI は起動せず、`gh pr checks` は no checks reported で終わる。完了とし、下の「すべて green」と同じ項目に加えて、CI が起動しなかったことと理由を報告する
+- **CI 対象外の PR**（変更ファイルがすべて、base ブランチの `.github/workflows/ci.yml` の `paths-ignore` に当たる）: CI は起動せず、`gh pr checks` は no checks reported で終わる。完了とし、下の「すべて green」と同じ項目に加えて、CI が起動しなかったことと理由を報告する
+  - 変更ファイルは `gh api repos/<upstream>/pulls/<PR番号>/files --paginate --jq '.[] | .filename, (.previous_filename // empty)'` で求める。GitHub はリネームの移動元も判定に使うので、移動先しか出さない `gh pr diff --name-only` は使わない
+  - 変更ファイルを求められなければ、CI 対象の PR として扱う
 - **CI 対象の PR なのに no checks reported と出る**: ランの登録待ち。少し待ってから再び監視する
-  - 10 分待ってもランが現れなければ、マージコンフリクト（`gh pr view -R <upstream> <PR番号> --json mergeable`）と、ワークフローの承認待ち（`gh run list -R <upstream> --commit <head SHA> --json status,conclusion` に `action_required` がある）を調べる。解消できなければ「止まるとき」に従う
+  - 10 分待ってもランが現れなければ、マージコンフリクト（`gh pr view -R <upstream> <PR番号> --json mergeable`）と、ワークフローの承認待ち（`gh run list -R <upstream> --commit <head SHA> --json status,conclusion` に `action_required` がある。head SHA は `gh pr view -R <upstream> <PR番号> --json headRefOid --jq .headRefOid`）を調べる。解消できなければ「止まるとき」に従う
 - **失敗したジョブがある**: `gh run view -R <upstream> <run-id> --log-failed` でログを読み、原因を調べる
   - 変更が原因なら、ローカルで直して手順 7 のチェックを通してから push し、再び監視する
   - 不安定なテストや CI 側の一時的な問題など変更と関係のない失敗なら、そう判断した根拠をユーザーに伝える（再実行は `gh run rerun -R <upstream> <run-id> --failed`）

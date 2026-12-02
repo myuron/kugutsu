@@ -153,14 +153,14 @@ impl ChatView {
                 .bg(rgb(self.colors.bar_border))
                 .into_any_element(),
         });
-        let blocks = div()
+        let column = div()
             .flex()
             .flex_col()
             .gap(px(8.0))
             .line_height(relative(1.6))
             .children(children.collect::<Vec<_>>());
         // テストで、run に渡した土台の色を確かめるための目印
-        div().child(tagged(blocks, format!("{prefix}-color:{color}")))
+        div().child(tagged(column, format!("{prefix}-color:{color}")))
     }
 
     fn render_tool(

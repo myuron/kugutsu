@@ -118,7 +118,7 @@ pub struct ChatView {
     menu_scroll: ScrollHandle,
     /// 許可のリクエストで、縦に並べた選択肢の列のスクロール（リクエストが替わったら先頭に戻す）。
     ask_scroll: ScrollHandle,
-    /// 許可のリクエストの body のスクロール。ビューごとに持ち、タブを切り替えても位置を保つ
+    /// 許可のリクエストの body のスクロール。ビューが持ち、タブを切り替えて戻っても位置を保つ
     /// （リクエストが替わったら先頭に戻す）。
     ask_body_scroll: ScrollHandle,
     /// reload で Lua から切り離された。
@@ -949,8 +949,8 @@ impl ChatView {
                 .flex_col()
                 // 縦に並べた列や body が縮めるよう、カードも中身より小さくなれるようにする。
                 // どちらも無ければ横並びのボタンは縮められないので縮めない（中身が枠からはみ出さ
-                // ない）。body があれば縮むのは body で、0 まで縮んでも足りない低いペインでは
-                // 横並びのボタンが枠からはみ出す
+                // ない）。body があれば縮むのは body（縦の列もあれば列も）で、横並びのボタンは、body が
+                // 0 まで縮んでも足りない低いペインでは枠からはみ出す
                 .when(stacked || has_body, |card| card.min_h(px(0.0)))
                 .gap(px(10.0))
                 .mx(px(TRANSCRIPT_PADDING))
@@ -2045,19 +2045,15 @@ mod tests {
             "{description:?} {body:?}"
         );
         assert!(body.bottom() <= option.top(), "{body:?} {option:?}");
+        let dark = ui_foreground();
         // assistant の項目と同じく描く（ブロックごとの見た目は共通の描画で担保する）。コードの
         // 上（見出し・段落・箇条書き・引用）と下（罫線・段落）にもブロックが描かれている
-        let blocks = bounds(
-            cx,
-            format!("chat-ask-0-body-color:#{:06x}", ui_foreground()),
-        );
+        let blocks = bounds(cx, format!("chat-ask-0-body-color:#{dark:06x}"));
         let code = bounds(cx, "chat-ask-0-body-code-1".into());
         assert!(blocks.top() < code.top(), "{blocks:?} {code:?}");
         assert!(code.bottom() < blocks.bottom(), "{blocks:?} {code:?}");
         // 文字はテーマの前景色で描く（run は文字色を焼き込むので、run に渡した土台の色を目印で
         // 確かめる）
-        let dark = ui_foreground();
-        assert!(rendered(cx, format!("chat-ask-0-body-color:#{dark:06x}")));
         let light = Config {
             theme: crate::theme::builtin("kugutsu-light").unwrap().clone(),
             ..Config::default()
@@ -2306,7 +2302,7 @@ mod tests {
         };
         scroll_at(cx, "chat-ask-0-body".into(), -100.0);
         assert!(!body_at_top(cx, 0));
-        // 別のビューの同じ番号のリクエストは先頭から
+        // 別のビュー（同じ番号のリクエスト）を出す。こちらはスクロールしていない
         show(cx, 1);
         assert!(body_at_top(cx, 0));
         // 戻るとスクロールした位置のまま

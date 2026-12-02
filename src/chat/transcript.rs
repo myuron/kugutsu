@@ -250,6 +250,7 @@ mod tests {
     fn ask(title: &str) -> Ask {
         Ask {
             title: title.into(),
+            header: None,
             tool: None,
             input: None,
             description: None,

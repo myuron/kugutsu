@@ -1376,6 +1376,7 @@ mod tests {
     fn described_ask(options: &[(&str, bool, Option<&str>)]) -> Ask {
         Ask {
             title: "Run this command?".into(),
+            header: None,
             tool: Some("Bash".into()),
             input: Some("cargo test".into()),
             description: Some("Runs the tests".into()),

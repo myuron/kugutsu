@@ -3034,7 +3034,7 @@ mod tests {
         fn asks_queue_and_can_be_cancelled() {
             let (runtime, changes) = chat_changes(&format!(
                 r#"{OPEN}
-                a = view:ask({{ title = "t", options = {{ {{ label = "Allow" }} }} }}, function() end)
+                a = view:ask({{ title = "t", header = "Auth method", options = {{ {{ label = "Allow" }} }} }}, function() end)
                 b = view:ask({{ title = "u", body = "Plan **now**",
                     options = {{ {{ label = "Deny", message = true }} }} }},
                     function() end)
@@ -3051,6 +3051,7 @@ mod tests {
                         ask_id: 0,
                         ask: Ask {
                             title: "t".into(),
+                            header: Some("Auth method".into()),
                             tool: None,
                             input: None,
                             description: None,
@@ -3067,6 +3068,7 @@ mod tests {
                         ask_id: 1,
                         ask: Ask {
                             title: "u".into(),
+                            header: None,
                             tool: None,
                             input: None,
                             description: None,

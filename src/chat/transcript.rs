@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use super::diff::{self, Diff};
 use super::markdown::{self, Block};
-use super::{Ask, AskId, ChatChange, ChatItem, Header, ItemId, TodoItem, TodoStatus, Working};
+use super::{
+    AskId, AskRequest, ChatChange, ChatItem, Header, ItemId, TodoItem, TodoStatus, Working,
+};
 
 /// transcript の 1 項目と、描くために作っておいたもの。
 #[derive(Debug, Clone, PartialEq)]
@@ -70,9 +72,9 @@ pub struct Transcript {
 #[derive(Debug)]
 struct PendingAsk {
     id: AskId,
-    ask: Ask,
-    /// `ask.body` の Markdown。body が無ければ空。
-    body: Vec<Block>,
+    ask: AskRequest,
+    /// question ごとの body の Markdown（question の順）。body が無ければ空。
+    bodies: Vec<Vec<Block>>,
 }
 
 impl Transcript {
@@ -127,11 +129,21 @@ impl Transcript {
                 None
             }
             ChatChange::Ask { ask_id, ask } => {
-                let body = ask.body.as_deref().map(markdown::parse).unwrap_or_default();
+                let bodies = ask
+                    .questions()
+                    .iter()
+                    .map(|question| {
+                        question
+                            .body
+                            .as_deref()
+                            .map(markdown::parse)
+                            .unwrap_or_default()
+                    })
+                    .collect();
                 self.asks.push_back(PendingAsk {
                     id: ask_id,
                     ask,
-                    body,
+                    bodies,
                 });
                 None
             }
@@ -167,15 +179,17 @@ impl Transcript {
     }
 
     /// 表示するリクエスト（待ち行列の先頭）。
-    pub fn front_ask(&self) -> Option<(AskId, &Ask)> {
+    pub fn front_ask(&self) -> Option<(AskId, &AskRequest)> {
         self.asks.front().map(|pending| (pending.id, &pending.ask))
     }
 
-    /// 表示するリクエストの body を解析したもの。リクエストや body が無ければ空。
-    pub fn front_ask_body(&self) -> &[Block] {
+    /// 表示するリクエストの `question` 番目（0 始まり）の body を解析したもの。リクエストや body が
+    /// 無いときと、`question` が範囲外のときは空。
+    pub fn front_ask_body(&self, question: usize) -> &[Block] {
         self.asks
             .front()
-            .map_or(&[], |pending| pending.body.as_slice())
+            .and_then(|pending| pending.bodies.get(question))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// 表示中のリクエストに答えたので、待ち行列から外す。外したリクエストの番号を返す。
@@ -231,7 +245,7 @@ pub fn todo_progress(items: &[TodoItem]) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::{AskOption, ToolCall, ToolStatus};
+    use crate::chat::{Ask, AskOption, ToolCall, ToolStatus};
 
     fn assistant(text: &str) -> ChatItem {
         ChatItem::Assistant(text.into())
@@ -320,7 +334,7 @@ mod tests {
         transcript.apply(
             ChatChange::Ask {
                 ask_id: 0,
-                ask: ask("t"),
+                ask: ask("t").into(),
             },
             Instant::now(),
         );
@@ -420,20 +434,20 @@ mod tests {
         transcript.apply(
             ChatChange::Ask {
                 ask_id: 0,
-                ask: ask("first"),
+                ask: ask("first").into(),
             },
             now,
         );
         transcript.apply(
             ChatChange::Ask {
                 ask_id: 1,
-                ask: ask("second"),
+                ask: ask("second").into(),
             },
             now,
         );
-        assert_eq!(transcript.front_ask(), Some((0, &ask("first"))));
+        assert_eq!(transcript.front_ask(), Some((0, &ask("first").into())));
         assert_eq!(transcript.answer(), Some(0));
-        assert_eq!(transcript.front_ask(), Some((1, &ask("second"))));
+        assert_eq!(transcript.front_ask(), Some((1, &ask("second").into())));
         assert_eq!(transcript.answer(), Some(1));
         assert_eq!(transcript.answer(), None);
     }
@@ -445,21 +459,21 @@ mod tests {
         transcript.apply(
             ChatChange::Ask {
                 ask_id: 0,
-                ask: ask("first"),
+                ask: ask("first").into(),
             },
             now,
         );
         transcript.apply(
             ChatChange::Ask {
                 ask_id: 1,
-                ask: ask("second"),
+                ask: ask("second").into(),
             },
             now,
         );
         transcript.apply(
             ChatChange::Ask {
                 ask_id: 2,
-                ask: ask("third"),
+                ask: ask("third").into(),
             },
             now,
         );
@@ -495,35 +509,35 @@ mod tests {
             transcript.apply(
                 ChatChange::Ask {
                     ask_id,
-                    ask: with_body(body),
+                    ask: with_body(body).into(),
                 },
                 now,
             );
         }
         assert_eq!(
-            transcript.front_ask_body(),
+            transcript.front_ask_body(0),
             markdown::parse("# Plan\n\n- step").as_slice()
         );
         // 後ろのものを取り消しても、表示中の body はそのまま
         transcript.apply(ChatChange::CancelAsk(4), now);
         assert_eq!(
-            transcript.front_ask_body(),
+            transcript.front_ask_body(0),
             markdown::parse("# Plan\n\n- step").as_slice()
         );
         // body 無し・空・空白だけは空。答えても取り消しても次の body に替わる
         transcript.answer();
-        assert!(transcript.front_ask_body().is_empty());
+        assert!(transcript.front_ask_body(0).is_empty());
         transcript.apply(ChatChange::CancelAsk(1), now);
-        assert!(transcript.front_ask_body().is_empty());
+        assert!(transcript.front_ask_body(0).is_empty());
         transcript.answer();
-        assert!(transcript.front_ask_body().is_empty());
+        assert!(transcript.front_ask_body(0).is_empty());
         transcript.answer();
         assert_eq!(
-            transcript.front_ask_body(),
+            transcript.front_ask_body(0),
             markdown::parse("last").as_slice()
         );
         transcript.detach();
-        assert!(transcript.front_ask_body().is_empty());
+        assert!(transcript.front_ask_body(0).is_empty());
     }
 
     #[test]
@@ -581,7 +595,7 @@ mod tests {
         transcript.apply(
             ChatChange::Ask {
                 ask_id: 0,
-                ask: ask("t"),
+                ask: ask("t").into(),
             },
             now,
         );

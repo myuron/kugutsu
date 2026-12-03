@@ -2672,8 +2672,9 @@ mod tests {
     mod chat {
         use super::*;
         use crate::chat::{
-            Ask, AskChoice, AskOption, Attachment, ChatChange, ChatEvent, ChatItem, CompletionItem,
-            Dropdown, DropdownOption, Header, ToolCall, ToolStatus, Trigger, Working,
+            Ask, AskChoice, AskOption, AskRequest, Attachment, ChatChange, ChatEvent, ChatItem,
+            CompletionItem, Dropdown, DropdownOption, Header, ToolCall, ToolStatus, Trigger,
+            Working,
         };
         use crate::config::view::{ViewId, dispatch_chat_event};
 
@@ -3050,7 +3051,7 @@ mod tests {
                 [
                     ChatChange::Ask {
                         ask_id: 0,
-                        ask: Ask {
+                        ask: AskRequest::One(Ask {
                             title: "t".into(),
                             header: Some("Auth method".into()),
                             tool: None,
@@ -3063,11 +3064,11 @@ mod tests {
                                 message: false,
                                 description: None,
                             }],
-                        },
+                        }),
                     },
                     ChatChange::Ask {
                         ask_id: 1,
-                        ask: Ask {
+                        ask: AskRequest::One(Ask {
                             title: "u".into(),
                             header: None,
                             tool: None,
@@ -3080,7 +3081,7 @@ mod tests {
                                 message: true,
                                 description: None,
                             }],
-                        },
+                        }),
                     },
                     ChatChange::CancelAsk(0),
                 ]

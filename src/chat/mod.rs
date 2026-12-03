@@ -94,7 +94,29 @@ pub struct Working {
     pub elapsed: Option<Duration>,
 }
 
-/// 許可の確認や質問のリクエスト（`view:ask`）。
+/// `view:ask` のリクエスト。
+#[derive(Debug, Clone, PartialEq)]
+pub enum AskRequest {
+    /// `questions` の無いリクエスト。option を選ぶとすぐ答える。
+    One(Ask),
+}
+
+impl AskRequest {
+    /// リクエストの question（`One` なら 1 つ）。
+    pub fn questions(&self) -> &[Ask] {
+        match self {
+            Self::One(ask) => std::slice::from_ref(ask),
+        }
+    }
+}
+
+impl From<Ask> for AskRequest {
+    fn from(ask: Ask) -> Self {
+        Self::One(ask)
+    }
+}
+
+/// 許可の確認や質問（`view:ask` のリクエスト、または `questions` の 1 問）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ask {
     pub title: String,
@@ -193,7 +215,7 @@ pub enum ChatChange {
     Working(Option<Working>),
     Ask {
         ask_id: AskId,
-        ask: Ask,
+        ask: AskRequest,
     },
     CancelAsk(AskId),
     /// 入力欄の補完の候補を置き換える（`view:set_completions`）。空なら消す。

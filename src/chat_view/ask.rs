@@ -42,10 +42,16 @@ impl ChatView {
         }
     }
 
+    /// 表示中の question（リクエストの番号と、その question）。
+    pub(super) fn shown_question(&self) -> Option<(AskId, &Ask)> {
+        let (ask_id, request) = self.transcript.front_ask()?;
+        Some((ask_id, request.questions().first()?))
+    }
+
     /// 表示中のリクエストの `option`（1 始まり）を選ぶ。
     /// `multiple` のリクエストでは option のチェックを切り替える。
     pub(super) fn pick(&mut self, option: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((ask_id, ask)) = self.transcript.front_ask() else {
+        let Some((ask_id, ask)) = self.shown_question() else {
             return;
         };
         let Some(picked) = option
@@ -58,8 +64,9 @@ impl ChatView {
             self.toggle_check(ask_id, option, cx);
         } else if picked.message {
             // 既にメッセージを書いているなら option を切り替えるだけ（書きかけはそのまま）
+            let stacked = stacks_options(ask);
             self.message_option = Some(option);
-            if stacks_options(ask) {
+            if stacked {
                 self.scroll_to_ask_option(option, window, cx);
             }
             self.sync_composer(cx);
@@ -88,15 +95,13 @@ impl ChatView {
 
     /// 表示中のリクエストが `multiple`（チェックリスト）か。
     pub(super) fn shows_checklist(&self) -> bool {
-        self.transcript
-            .front_ask()
-            .is_some_and(|(_, ask)| ask.multiple)
+        self.shown_question().is_some_and(|(_, ask)| ask.multiple)
     }
 
     /// 表示中の `multiple` のリクエストでチェックしている option（昇順）。答えた・取り消された
     /// リクエストのチェックは、番号が違うので残っていても使わない。
     pub(super) fn checked_options(&self) -> &[usize] {
-        match (&self.checked, self.transcript.front_ask()) {
+        match (&self.checked, self.shown_question()) {
             (Some((ask, checked)), Some((shown, _))) if *ask == shown => checked,
             _ => &[],
         }
@@ -116,7 +121,7 @@ impl ChatView {
         if !self.can_confirm() {
             return;
         }
-        let Some((_, ask)) = self.transcript.front_ask() else {
+        let Some((_, ask)) = self.shown_question() else {
             return;
         };
         let checked = self.checked_options();

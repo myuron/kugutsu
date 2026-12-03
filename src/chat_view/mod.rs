@@ -784,8 +784,8 @@ impl Render for ChatView {
             .transcript
             .header()
             .map(|header| self.render_header(header, cx));
-        let ask = self.transcript.front_ask().map(|(id, ask)| {
-            self.render_ask(id, ask, self.transcript.front_ask_body(), window, cx)
+        let ask = self.shown_question().map(|(id, ask)| {
+            self.render_ask(id, ask, self.transcript.front_ask_body(0), window, cx)
         });
         let transcript = list(
             self.list.clone(),
@@ -848,8 +848,8 @@ mod tests {
 
     use super::*;
     use crate::chat::{
-        Ask, AskChoice, AskOption, Attachment, ChatItem, DiffItem, Header, ItemId, TodoItem,
-        TodoStatus, ToolCall, ToolStatus, UserMessage, Working,
+        Ask, AskChoice, AskOption, AskRequest, Attachment, ChatItem, DiffItem, Header, ItemId,
+        TodoItem, TodoStatus, ToolCall, ToolStatus, UserMessage, Working,
     };
     use crate::test_support::{is_rendered, selector};
     use gpui::EntityInputHandler;
@@ -946,14 +946,14 @@ mod tests {
     fn ask_change(ask_id: u64, options: &[(&str, bool)]) -> ChatChange {
         ChatChange::Ask {
             ask_id,
-            ask: ask(options),
+            ask: ask(options).into(),
         }
     }
 
     fn described_ask_change(ask_id: u64, options: &[(&str, bool, Option<&str>)]) -> ChatChange {
         ChatChange::Ask {
             ask_id,
-            ask: described_ask(options),
+            ask: described_ask(options).into(),
         }
     }
 
@@ -1448,7 +1448,14 @@ mod tests {
         cx.simulate_resize(size(px(320.0), px(480.0)));
         let mut ask = ask(&[("Allow", false)]);
         ask.input = Some("cargo test\n".repeat(40));
-        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        apply(
+            &view,
+            cx,
+            ChatChange::Ask {
+                ask_id: 0,
+                ask: ask.into(),
+            },
+        );
         // 説明の無い ask のカードは縮めない（中身が枠からはみ出さない）
         let card = bounds(cx, "chat-ask-0".into());
         let option = bounds(cx, "chat-ask-0-option-1".into());
@@ -1559,7 +1566,7 @@ mod tests {
     fn bodied_ask_change(ask_id: u64, body: &str, options: &[(&str, bool)]) -> ChatChange {
         ChatChange::Ask {
             ask_id,
-            ask: bodied_ask(body, options),
+            ask: bodied_ask(body, options).into(),
         }
     }
 
@@ -1614,11 +1621,11 @@ mod tests {
             cx,
             ChatChange::Ask {
                 ask_id: 1,
-                ask: Ask {
+                ask: AskRequest::One(Ask {
                     input: None,
                     description: None,
                     ..bodied_ask("Only the plan", &[("Approve", false)])
-                },
+                }),
             },
         );
         type_text(cx, "1");
@@ -1670,7 +1677,14 @@ mod tests {
             .map(|ask| (ask.tool.is_some(), ask.input.is_some()))
             .collect();
         for (ask_id, ask) in (0..).zip(asks) {
-            apply(&view, cx, ChatChange::Ask { ask_id, ask });
+            apply(
+                &view,
+                cx,
+                ChatChange::Ask {
+                    ask_id,
+                    ask: ask.into(),
+                },
+            );
         }
         for (id, (has_tool, has_input)) in (0..).zip(expected) {
             if id > 0 {
@@ -1732,7 +1746,14 @@ mod tests {
             question("Auth?", None),
         ];
         for (ask_id, ask) in (0..).zip(asks) {
-            apply(&view, cx, ChatChange::Ask { ask_id, ask });
+            apply(
+                &view,
+                cx,
+                ChatChange::Ask {
+                    ask_id,
+                    ask: ask.into(),
+                },
+            );
         }
         // header はタイトルの行の上に、行の左端にそろえてチップで描く
         let header = bounds(cx, "chat-ask-0-header:Auth method".into());
@@ -1790,7 +1811,14 @@ mod tests {
         cx.simulate_resize(size(px(320.0), px(480.0)));
         let mut ask = bodied_ask("", &[("Allow", false)]);
         ask.input = Some("cargo test\n".repeat(40));
-        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        apply(
+            &view,
+            cx,
+            ChatChange::Ask {
+                ask_id: 0,
+                ask: ask.into(),
+            },
+        );
         // body の無いカードと同じく縮めない
         let card = bounds(cx, "chat-ask-0".into());
         let option = bounds(cx, "chat-ask-0-option-1".into());
@@ -1838,7 +1866,14 @@ mod tests {
             &[("Allow", false), ("Deny", false)],
         );
         ask.input = Some("cargo test\n".repeat(4));
-        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        apply(
+            &view,
+            cx,
+            ChatChange::Ask {
+                ask_id: 0,
+                ask: ask.into(),
+            },
+        );
         // 低いペインでは body が縮み、横並びのボタンと入力欄は押し出されない
         let body = bounds(cx, "chat-ask-0-body".into());
         let limit = body_limit();
@@ -1873,7 +1908,14 @@ mod tests {
             body: Some(long_body(30)),
             ..described_ask(&options)
         };
-        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        apply(
+            &view,
+            cx,
+            ChatChange::Ask {
+                ask_id: 0,
+                ask: ask.into(),
+            },
+        );
         assert_composer_inside(cx);
         // body と選択肢の列はどちらも縮んで見えたまま
         let body = bounds(cx, "chat-ask-0-body".into());
@@ -1899,7 +1941,14 @@ mod tests {
             multiple: true,
             ..bodied_ask(&long_body(30), &[("A", false), ("B", false)])
         };
-        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        apply(
+            &view,
+            cx,
+            ChatChange::Ask {
+                ask_id: 0,
+                ask: ask.into(),
+            },
+        );
         assert_composer_inside(cx);
         click(cx, "chat-ask-0-option-1".into());
         let card = bounds(cx, "chat-ask-0".into());
@@ -2001,7 +2050,14 @@ mod tests {
         // ボタンは枠からはみ出し得る）。キーでは答えられる
         let mut ask = bodied_ask(&long_body(30), &[("Allow", false), ("Deny", false)]);
         ask.input = Some("cargo test\n".repeat(40));
-        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        apply(
+            &view,
+            cx,
+            ChatChange::Ask {
+                ask_id: 0,
+                ask: ask.into(),
+            },
+        );
         assert_eq!(bounds(cx, "chat-ask-0-body".into()).size.height, px(0.0));
         assert_composer_inside(cx);
         type_text(cx, "2");
@@ -2128,10 +2184,10 @@ mod tests {
     fn multiple_ask_change(ask_id: u64, options: &[(&str, bool)]) -> ChatChange {
         ChatChange::Ask {
             ask_id,
-            ask: Ask {
+            ask: AskRequest::One(Ask {
                 multiple: true,
                 ..ask(options)
-            },
+            }),
         }
     }
 
@@ -2307,10 +2363,10 @@ mod tests {
                 cx,
                 ChatChange::Ask {
                     ask_id: 0,
-                    ask: Ask {
+                    ask: AskRequest::One(Ask {
                         multiple: true,
                         ..described_ask(&options)
-                    },
+                    }),
                 },
             );
             // 縦に並べた列でもチェックボックスを出し、数字キーで切り替える

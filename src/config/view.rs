@@ -328,7 +328,10 @@ fn chat_functions(lua: &Lua, functions: &Table) -> mlua::Result<()> {
             chat.asks.insert(ask_id, callback);
             requests.push(ViewRequest::Chat {
                 id,
-                change: ChatChange::Ask { ask_id, ask },
+                change: ChatChange::Ask {
+                    ask_id,
+                    ask: ask.into(),
+                },
             });
             Ok(ask_id)
         })))

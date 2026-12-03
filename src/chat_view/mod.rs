@@ -4795,7 +4795,7 @@ mod tests {
         #[gpui::test]
         fn stale_clicks_are_ignored(cx: &mut TestAppContext) {
             let (view, events, cx) = open_chat(cx);
-            let click = |cx: &mut VisualTestContext, ask_id, click: CardClick| {
+            let send = |cx: &mut VisualTestContext, ask_id, click: CardClick| {
                 view.update_in(cx, |view, window, cx| {
                     view.click_card(ask_id, 1, click, window, cx)
                 });
@@ -4813,24 +4813,24 @@ mod tests {
             type_text(cx, "1");
             for stale in [
                 CardClick::Option(1),
-                CardClick::Next,
+                CardClick::Confirm,
                 CardClick::Tab(1),
                 CardClick::Finish,
             ] {
-                click(cx, 0, stale);
+                send(cx, 0, stale);
             }
             assert_eq!(tab_states(cx, 1, 1), ["current"]);
             assert!(rendered(cx, "chat-ask-1-option-1:checked".into()));
             // 表示中のリクエストのクリックは効く
-            click(cx, 1, CardClick::Next);
+            send(cx, 1, CardClick::Confirm);
             assert!(on_submit_tab(cx, 1));
-            click(cx, 0, CardClick::Finish);
+            send(cx, 0, CardClick::Finish);
             assert!(events.borrow().is_empty());
-            click(cx, 1, CardClick::Finish);
+            send(cx, 1, CardClick::Finish);
             assert_eq!(*events.borrow(), [answers(1, vec![many(&[1], None)])]);
-            // questions の無いリクエストに、前のリクエストのタブのクリックが届いた
+            // questions の無いリクエストでは、タブのクリックが届いても question は動かず、答えられるまま
             apply(&view, cx, ask_change(2, &[("Allow", false)]));
-            click(cx, 2, CardClick::Tab(1));
+            send(cx, 2, CardClick::Tab(1));
             type_text(cx, "1");
             assert_eq!(events.borrow()[1], answer(2, 1, None));
         }

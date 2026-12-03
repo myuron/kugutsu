@@ -41,8 +41,8 @@ pub(super) struct AskState {
 pub(super) enum CardClick {
     /// option（1 始まり）。
     Option(usize),
-    /// チェックリストの確定ボタン。
-    Next,
+    /// チェックリストの確定ボタン（`questions` のリクエストでは Next）。
+    Confirm,
     /// `questions` のリクエストのタブ（0 始まり。question の数なら Submit タブ）。
     Tab(usize),
     /// Submit タブの送信ボタン。
@@ -148,9 +148,9 @@ impl ChatView {
 
     /// `questions` のリクエストの question `question`（0 始まり。question の数なら Submit タブ）に
     /// 移る。範囲外なら端で止まる。メッセージを書いていれば捨てる（記録は変えない）。今の question
-    /// なら何もしない（書きかけも残す）。`questions` のリクエストでなければ何もしない（描いた後に
-    /// 表示中のリクエストが替わってから、前のタブのクリックが届いたとき）。
-    pub(super) fn go_to_question(&mut self, question: usize, cx: &mut Context<Self>) {
+    /// なら何もしない（書きかけも残す）。`questions` のリクエストでなければ何もしない（念のため。
+    /// 呼ぶ側はどれも `questions` のリクエストのときだけ呼ぶ）。
+    fn go_to_question(&mut self, question: usize, cx: &mut Context<Self>) {
         let question = question.min(self.question_count());
         if !self.is_tabbed() || question == self.ask_state.question {
             return;
@@ -388,7 +388,7 @@ impl ChatView {
         }
         match click {
             CardClick::Option(number) => self.pick(number, window, cx),
-            CardClick::Next => self.confirm(cx),
+            CardClick::Confirm => self.confirm(cx),
             CardClick::Tab(question) => self.go_to_question(question, cx),
             CardClick::Finish => self.finish(cx),
         }
@@ -466,7 +466,7 @@ impl ChatView {
             format!("chat-ask-{ask_id}-submit"),
             label,
             self.can_confirm(),
-            CardClick::Next,
+            CardClick::Confirm,
             cx,
         )
     }

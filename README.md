@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/kugutsu.png" alt="Kugutsu" width="480">
+  <img src="assets/kugutsu-detail.png" alt="Kugutsu" width="480">
 </p>
 
 # Kugutsu(傀儡)

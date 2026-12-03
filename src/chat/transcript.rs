@@ -541,6 +541,61 @@ mod tests {
     }
 
     #[test]
+    fn question_bodies_are_parsed_per_question_in_one_request() {
+        let mut transcript = Transcript::default();
+        let now = Instant::now();
+        let with_body = |body: Option<&str>| Ask {
+            body: body.map(Into::into),
+            ..ask("t")
+        };
+        let questions = AskRequest::Questions(vec![
+            with_body(Some("first")),
+            with_body(None),
+            with_body(Some("# third")),
+        ]);
+        transcript.apply(
+            ChatChange::Ask {
+                ask_id: 0,
+                ask: questions.clone(),
+            },
+            now,
+        );
+        transcript.apply(
+            ChatChange::Ask {
+                ask_id: 1,
+                ask: ask("next").into(),
+            },
+            now,
+        );
+        assert_eq!(transcript.front_ask(), Some((0, &questions)));
+        assert_eq!(
+            transcript.front_ask_body(0),
+            markdown::parse("first").as_slice()
+        );
+        assert!(transcript.front_ask_body(1).is_empty());
+        assert_eq!(
+            transcript.front_ask_body(2),
+            markdown::parse("# third").as_slice()
+        );
+        // 範囲外（Submit タブ）は空
+        assert!(transcript.front_ask_body(3).is_empty());
+        // リクエスト全体が待ち行列の 1 件
+        transcript.answer();
+        assert_eq!(transcript.front_ask(), Some((1, &ask("next").into())));
+        transcript.apply(
+            ChatChange::Ask {
+                ask_id: 2,
+                ask: questions.clone(),
+            },
+            now,
+        );
+        transcript.apply(ChatChange::CancelAsk(1), now);
+        assert_eq!(transcript.front_ask(), Some((2, &questions)));
+        transcript.apply(ChatChange::CancelAsk(2), now);
+        assert_eq!(transcript.front_ask(), None);
+    }
+
+    #[test]
     fn working_counts_from_when_it_is_shown() {
         let mut transcript = Transcript::default();
         let start = Instant::now();

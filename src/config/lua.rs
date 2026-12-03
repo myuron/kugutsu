@@ -2672,9 +2672,9 @@ mod tests {
     mod chat {
         use super::*;
         use crate::chat::{
-            Ask, AskChoice, AskOption, AskRequest, Attachment, ChatChange, ChatEvent, ChatItem,
-            CompletionItem, Dropdown, DropdownOption, Header, ToolCall, ToolStatus, Trigger,
-            Working,
+            Ask, AskAnswer, AskChoice, AskOption, AskRequest, Attachment, ChatChange, ChatEvent,
+            ChatItem, CompletionItem, Dropdown, DropdownOption, Header, ToolCall, ToolStatus,
+            Trigger, Working,
         };
         use crate::config::view::{ViewId, dispatch_chat_event};
 
@@ -3321,6 +3321,112 @@ mod tests {
             assert_eq!(
                 text(&runtime, "log"),
                 "first:table2:integer1,integer3:nil;second:table1:integer2:why;"
+            );
+        }
+
+        #[test]
+        fn asks_with_questions_queue_as_one_request() {
+            let (runtime, changes) = chat_changes(&format!(
+                r#"{OPEN}
+                a = view:ask({{ questions = {{
+                    {{ header = "Color", title = "Which color?", options = {{ {{ label = "Red" }} }} }},
+                    {{ title = "Which fruit?", multiple = true, options = {{ {{ label = "Apple" }} }} }},
+                  }} }}, function() end)
+                view:cancel_ask(a)"#
+            ));
+            assert_eq!(global(&runtime, "a"), 0);
+            let question = |title: &str, header: Option<&str>, multiple, label: &str| Ask {
+                title: title.into(),
+                header: header.map(Into::into),
+                tool: None,
+                input: None,
+                description: None,
+                body: None,
+                multiple,
+                options: vec![AskOption {
+                    label: label.into(),
+                    message: false,
+                    description: None,
+                }],
+            };
+            assert_eq!(
+                changes,
+                [
+                    ChatChange::Ask {
+                        ask_id: 0,
+                        ask: AskRequest::Questions(vec![
+                            question("Which color?", Some("Color"), false, "Red"),
+                            question("Which fruit?", None, true, "Apple"),
+                        ]),
+                    },
+                    ChatChange::CancelAsk(0),
+                ]
+            );
+        }
+
+        #[test]
+        fn answers_to_questions_call_the_callback_once_with_a_list() {
+            let (runtime, _) = view_requests(&format!(
+                r#"{OPEN}
+                log = ""
+                local function show(answer)
+                  local text = tostring(answer.option)
+                  if answer.options then
+                    local options = {{}}
+                    for _, option in ipairs(answer.options) do
+                      table.insert(options, math.type(option) .. option)
+                    end
+                    text = "{{" .. table.concat(options, ",") .. "}}"
+                  else
+                    text = math.type(answer.option) .. text
+                  end
+                  local keys = 0
+                  for _ in pairs(answer) do keys = keys + 1 end
+                  return text .. ":" .. tostring(answer.message) .. ":" .. keys
+                end
+                local function ask(name)
+                  return view:ask({{ questions = {{
+                      {{ title = "q1", options = {{ {{ label = "a" }}, {{ label = "b" }} }} }},
+                      {{ title = "q2", multiple = true,
+                         options = {{ {{ label = "a" }}, {{ label = "b" }}, {{ label = "c" }} }} }},
+                    }} }},
+                    function(answers, extra)
+                      local shown = {{}}
+                      for _, answer in ipairs(answers) do table.insert(shown, show(answer)) end
+                      log = log .. name .. ":" .. #answers .. ":" .. table.concat(shown, "|")
+                        .. ":" .. tostring(extra) .. ";"
+                    end)
+                end
+                first = ask("first")
+                second = ask("second")
+                third = ask("third")"#
+            ));
+            let answers = |ask, message: Option<&str>| ChatEvent::AnswerQuestions {
+                ask,
+                answers: vec![
+                    AskAnswer {
+                        choice: AskChoice::One(2),
+                        message: None,
+                    },
+                    AskAnswer {
+                        choice: AskChoice::Many(vec![1, 3]),
+                        message: message.map(Into::into),
+                    },
+                ],
+            };
+            dispatch(&runtime, 0, answers(0, Some("why")));
+            // 答えた後の答えと cancel_ask では呼ばない
+            dispatch(&runtime, 0, answers(0, None));
+            run(&runtime, "view:cancel_ask(first)");
+            dispatch(&runtime, 0, answers(1, None));
+            // cancel_ask の後や、知らない番号の答えでは呼ばない
+            run(&runtime, "view:cancel_ask(third)");
+            dispatch(&runtime, 0, answers(2, None));
+            dispatch(&runtime, 0, answers(99, None));
+            assert_eq!(
+                text(&runtime, "log"),
+                "first:2:integer2:nil:1|{integer1,integer3}:why:2:nil;\
+                 second:2:integer2:nil:1|{integer1,integer3}:nil:1:nil;"
             );
         }
 

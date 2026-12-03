@@ -148,6 +148,14 @@ pub enum AskChoice {
     Many(Vec<usize>),
 }
 
+/// question 1 つへの答え。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskAnswer {
+    pub choice: AskChoice,
+    /// message の option に書いたメッセージ。空白だけなら `None`。
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AskOption {
     pub label: String,
@@ -293,6 +301,8 @@ pub enum ChatEvent {
         choice: AskChoice,
         message: Option<String>,
     },
+    /// `questions` のリクエストへの答え（`view:ask` の callback）。question の順に 1 つずつ。
+    AnswerQuestions { ask: AskId, answers: Vec<AskAnswer> },
     /// ドロップダウンで今と違う option を選んだ（`on_select`）。`dropdown` はドロップダウンの id。
     Select { dropdown: String, value: String },
 }

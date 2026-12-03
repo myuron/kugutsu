@@ -150,7 +150,7 @@ impl ChatCallbacks {
             ChatEvent::Submit { .. } => "on_submit",
             ChatEvent::Interrupt => "on_interrupt",
             ChatEvent::Link { .. } => "on_link",
-            ChatEvent::Answer { .. } => return None,
+            ChatEvent::Answer { .. } | ChatEvent::AnswerQuestions { .. } => return None,
             ChatEvent::Select { .. } => "on_select",
         };
         // 位置ではなく名前で引くので、NAMES の並びを変えても取り違えない
@@ -713,7 +713,9 @@ pub fn dispatch_chat_event(lua: &Lua, id: ViewId, event: ChatEvent) -> mlua::Res
         };
         match &event {
             // 取り除いてから呼ぶので、callback は 1 回だけ
-            ChatEvent::Answer { ask, .. } => chat.asks.remove(ask),
+            ChatEvent::Answer { ask, .. } | ChatEvent::AnswerQuestions { ask, .. } => {
+                chat.asks.remove(ask)
+            }
             other => chat.callbacks.for_event(other),
         }
     };
@@ -746,6 +748,24 @@ pub fn dispatch_chat_event(lua: &Lua, id: ViewId, event: ChatEvent) -> mlua::Res
                 callback.call((lua.create_sequence_from(options)?, message))
             }
         },
+        // question の順に `{ option = n, message = m }`（`multiple` なら `options = { ... }`）
+        ChatEvent::AnswerQuestions { answers, .. } => {
+            let answers = answers
+                .into_iter()
+                .map(|answer| {
+                    let table = lua.create_table()?;
+                    match answer.choice {
+                        AskChoice::One(option) => table.set("option", option)?,
+                        AskChoice::Many(options) => {
+                            table.set("options", lua.create_sequence_from(options)?)?
+                        }
+                    }
+                    table.set("message", answer.message)?;
+                    Ok(table)
+                })
+                .collect::<mlua::Result<Vec<_>>>()?;
+            callback.call(lua.create_sequence_from(answers)?)
+        }
         ChatEvent::Select { dropdown, value } => callback.call((dropdown, value)),
     }
 }

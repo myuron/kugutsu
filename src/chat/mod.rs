@@ -112,6 +112,11 @@ impl AskRequest {
             Self::Questions(questions) => questions,
         }
     }
+
+    /// question をタブで切り替えるリクエスト（`questions`）か。
+    pub fn is_tabbed(&self) -> bool {
+        matches!(self, Self::Questions(_))
+    }
 }
 
 impl From<Ask> for AskRequest {

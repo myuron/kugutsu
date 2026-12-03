@@ -2190,6 +2190,15 @@ mod tests {
         }
     }
 
+    /// 押し続けたときの OS のリピートで届くキー。
+    fn held(cx: &mut VisualTestContext, key: &str) {
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            is_held: true,
+        });
+        cx.run_until_parked();
+    }
+
     fn answer_many(ask: u64, options: &[usize], message: Option<&str>) -> ChatEvent {
         ChatEvent::Answer {
             ask,
@@ -2223,15 +2232,6 @@ mod tests {
         fn submit_button(ask: u64, enabled: bool) -> String {
             let state = if enabled { "enabled" } else { "disabled" };
             format!("chat-ask-{ask}-submit:{state}")
-        }
-
-        /// 押し続けたときの OS のリピートで届くキー。
-        fn held(cx: &mut VisualTestContext, key: &str) {
-            cx.simulate_event(gpui::KeyDownEvent {
-                keystroke: gpui::Keystroke::parse(key).unwrap(),
-                is_held: true,
-            });
-            cx.run_until_parked();
         }
 
         const ABC: [(&str, bool); 3] = [("A", false), ("B", false), ("C", false)];
@@ -4195,7 +4195,7 @@ mod tests {
             assert!(current(cx, 1));
             // メッセージを書いている間は、今までどおりドロップダウンのキーが先に効く
             type_text(cx, "2 shift-tab");
-            assert_eq!(events.borrow().len(), 2);
+            assert_eq!(events.borrow()[1..], [select("mode", "auto")]);
             assert!(current(cx, 1));
             assert!(rendered(cx, "chat-ask-0-message:2".into()));
             // key に tab を割り当てたドロップダウンも、答えを待つ間は開かない
@@ -4213,14 +4213,15 @@ mod tests {
                 ChatEvent::AnswerQuestions { ask: 0, .. }
             ));
             type_text(cx, "shift-tab");
-            assert_eq!(events.borrow().len(), 4);
+            // set_dropdowns で選択は default に戻っている
+            assert_eq!(events.borrow()[3..], [select("mode", "plan")]);
             apply(
                 &view,
                 cx,
                 ask_change(1, &[("Allow", false), ("Deny", false)]),
             );
             type_text(cx, "shift-tab");
-            assert_eq!(events.borrow().len(), 5);
+            assert_eq!(events.borrow()[4..], [select("mode", "auto")]);
         }
 
         #[gpui::test]
@@ -4489,15 +4490,6 @@ mod tests {
             ChatEvent::AnswerQuestions { ask, answers }
         }
 
-        /// 押し続けたときの OS のリピートで届くキー。
-        fn held(cx: &mut VisualTestContext, key: &str) {
-            cx.simulate_event(gpui::KeyDownEvent {
-                keystroke: gpui::Keystroke::parse(key).unwrap(),
-                is_held: true,
-            });
-            cx.run_until_parked();
-        }
-
         #[gpui::test]
         fn question_tabs_are_drawn_with_headers_or_numbers(cx: &mut TestAppContext) {
             let (view, _events, cx) = open_chat(cx);
@@ -4700,7 +4692,7 @@ mod tests {
         }
 
         #[gpui::test]
-        fn switching_questions_shows_options_and_bodies_from_the_top(cx: &mut TestAppContext) {
+        fn switching_questions_shows_options_from_the_top(cx: &mut TestAppContext) {
             let (view, _events, cx) = open_chat(cx);
             cx.simulate_resize(size(px(320.0), px(480.0)));
             let long = "a long description ".repeat(20);
@@ -4725,6 +4717,86 @@ mod tests {
             assert_eq!(first.top(), list.top());
         }
 
+        #[gpui::test]
+        fn each_question_draws_its_own_body(cx: &mut TestAppContext) {
+            let (view, _events, cx) = open_chat(cx);
+            let with_body = |paragraphs: usize| Ask {
+                body: Some(long_body(paragraphs)),
+                ..question(None, &[("A", false)])
+            };
+            apply(
+                &view,
+                cx,
+                questions_change(
+                    0,
+                    vec![with_body(1), question(None, &[("A", false)]), with_body(4)],
+                ),
+            );
+            let first = bounds(cx, "chat-ask-0-body".into()).size.height;
+            type_text(cx, "right");
+            assert!(!rendered(cx, "chat-ask-0-body".into()));
+            type_text(cx, "right");
+            let third = bounds(cx, "chat-ask-0-body".into()).size.height;
+            assert!(third > first, "{first:?} {third:?}");
+            // Submit タブには body を描かない
+            type_text(cx, "right");
+            assert!(!rendered(cx, "chat-ask-0-body".into()));
+        }
+
+        #[gpui::test]
+        fn switching_questions_shows_bodies_from_the_top(cx: &mut TestAppContext) {
+            let (view, _events, cx) = open_chat(cx);
+            cx.simulate_resize(size(px(320.0), px(440.0)));
+            let tall = Ask {
+                body: Some(format!("```\ntop\n```\n\n{}", long_body(30))),
+                ..question(None, &[("A", false)])
+            };
+            apply(&view, cx, questions_change(0, vec![tall.clone(), tall]));
+            scroll_at(cx, "chat-ask-0-body".into(), -10000.0);
+            assert!(!body_at_top(cx, 0));
+            type_text(cx, "right");
+            assert!(body_at_top(cx, 0));
+        }
+
+        #[gpui::test]
+        fn a_long_summary_scrolls_inside_the_card(cx: &mut TestAppContext) {
+            let (view, _events, cx) = open_chat(cx);
+            cx.simulate_resize(size(px(320.0), px(440.0)));
+            apply(&view, cx, questions_change(0, plain(20)));
+            click(cx, "chat-ask-0-tab-submit:other".into());
+            let limit = px(Config::default().font_size * ASK_BODY_MAX_HEIGHT);
+            let list = bounds(cx, "chat-ask-0-summary".into());
+            assert!(list.size.height <= limit, "{list:?}");
+            assert!(bounds(cx, summary(0, 20, "Not answered")).bottom() > list.bottom());
+            // 送信ボタンと入力欄はカードとビューの中に残る
+            let card = bounds(cx, "chat-ask-0".into());
+            let button = bounds(cx, finish(0, false));
+            assert!(button.bottom() <= card.bottom(), "{button:?} {card:?}");
+            assert_composer_inside(cx);
+        }
+
+        #[gpui::test]
+        fn stale_clicks_do_not_move_a_single_request(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            apply(&view, cx, ask_change(0, &[("Allow", false)]));
+            // 描いた後に表示中のリクエストが替わってから、前のリクエストのタブのクリックが届いた
+            view.update(cx, |view, cx| view.go_to_question(1, cx));
+            cx.run_until_parked();
+            type_text(cx, "1");
+            assert_eq!(*events.borrow(), [answer(0, 1, None)]);
+        }
+
+        #[gpui::test]
+        fn detaching_drops_a_question_request(cx: &mut TestAppContext) {
+            let (view, _events, cx) = open_chat(cx);
+            apply(&view, cx, questions_change(0, three()));
+            type_text(cx, "right 2 h i");
+            view.update(cx, |view, cx| view.detach(cx));
+            cx.run_until_parked();
+            assert!(!rendered(cx, "chat-ask-0".into()));
+            assert!(rendered(cx, "chat-composer-detached".into()));
+            assert_composer_matches(&view, cx);
+        }
         fn summary(ask: u64, number: usize, text: &str) -> String {
             format!("chat-ask-{ask}-summary-{number}:{text}")
         }

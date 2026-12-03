@@ -447,41 +447,41 @@ const QUESTION_KEYS: &[&str] = &[
 pub(super) fn parse_ask_request(value: &Value) -> Result<AskRequest, String> {
     let path = "request";
     let fields = Fields::of(value, path)?;
-    let Value::Nil = fields.get("questions")? else {
-        // ほかのキーとは一緒に書けない
-        fields.only(&["questions"])?;
-        let questions_path = format!("{path}.questions");
-        let questions = list(&fields.required("questions")?, &questions_path, "tables")?;
-        if questions.is_empty() {
-            return Err(format!(
-                "{questions_path}: expected at least 1 question, got 0"
-            ));
-        }
-        return questions
-            .iter()
-            .enumerate()
-            .map(|(index, question)| {
-                let path = format!("{questions_path}[{}]", index + 1);
-                let fields = Fields::of(question, &path)?;
-                fields.only(QUESTION_KEYS)?;
-                parse_question(&fields)
-            })
-            .collect::<Result<_, String>>()
-            .map(AskRequest::Questions);
+    let questions = match fields.get("questions")? {
+        Value::Nil => return parse_single_ask(&fields).map(AskRequest::One),
+        questions => questions,
     };
-    parse_ask(value).map(AskRequest::One)
+    // ほかのキーとは一緒に書けない
+    fields.only(&["questions"])?;
+    let questions_path = format!("{path}.questions");
+    let questions = list(&questions, &questions_path, "tables")?;
+    if questions.is_empty() {
+        return Err(format!(
+            "{questions_path}: expected at least 1 question, got 0"
+        ));
+    }
+    questions
+        .iter()
+        .enumerate()
+        .map(|(index, question)| {
+            let path = format!("{questions_path}[{}]", index + 1);
+            let fields = Fields::of(question, &path)?;
+            fields.only(QUESTION_KEYS)?;
+            parse_question(&fields)
+        })
+        .collect::<Result<_, String>>()
+        .map(AskRequest::Questions)
 }
 
-/// `view:ask(request, callback)` の `questions` の無いリクエスト。
-fn parse_ask(value: &Value) -> Result<Ask, String> {
-    let fields = Fields::of(value, "request")?;
+/// `view:ask(request, callback)` の `questions` の無いリクエスト（`fields` はリクエストの table）。
+fn parse_single_ask(fields: &Fields) -> Result<Ask, String> {
     let mut keys = QUESTION_KEYS.to_vec();
     keys.extend(["tool", "input"]);
     fields.only(&keys)?;
     Ok(Ask {
         tool: fields.optional_string("tool")?,
         input: fields.optional_string("input")?,
-        ..parse_question(&fields)?
+        ..parse_question(fields)?
     })
 }
 
@@ -544,6 +544,14 @@ mod tests {
     };
 
     /// `source` を評価した値で `parse` を呼ぶ。
+    /// `questions` の無いリクエスト。
+    fn parse_ask(value: &Value) -> Result<Ask, String> {
+        parse_ask_request(value).map(|request| match request {
+            AskRequest::One(ask) => ask,
+            other => panic!("expected a single request, got {other:?}"),
+        })
+    }
+
     fn with<T>(source: &str, parse: fn(&Value) -> Result<T, String>) -> Result<T, String> {
         let lua = Lua::new();
         let value: Value = lua.load(format!("return {source}")).eval().unwrap();
@@ -1047,7 +1055,14 @@ mod tests {
         let single = r#"{ title = "t", tool = "Bash", options = { { label = "a" } } }"#;
         assert_eq!(
             request(single),
-            Ok(AskRequest::One(with(single, parse_ask).unwrap()))
+            Ok(AskRequest::One(Ask {
+                tool: Some("Bash".into()),
+                ..with(
+                    r#"{ title = "t", options = { { label = "a" } } }"#,
+                    parse_ask
+                )
+                .unwrap()
+            }))
         );
         assert_err(
             request(r#"{ title = "t", options = {} }"#),

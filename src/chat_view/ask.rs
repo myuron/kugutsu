@@ -14,7 +14,7 @@ use super::{
     TRANSCRIPT_PADDING, items,
 };
 use crate::chat::markdown::Block;
-use crate::chat::{Ask, AskAnswer, AskChoice, AskId, AskOption, AskRequest, ChatEvent};
+use crate::chat::{Ask, AskAnswer, AskChoice, AskId, AskOption, ChatEvent};
 use crate::icons::Icon;
 use crate::tabs::prefix::same_key;
 use crate::ui::{tagged, with_alpha};
@@ -44,13 +44,6 @@ impl AskState {
             checked: vec![Vec::new(); questions],
         }
     }
-}
-
-/// タブの移動。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Step {
-    Previous,
-    Next,
 }
 
 impl ChatView {
@@ -85,44 +78,38 @@ impl ChatView {
         }
     }
 
-    /// `questions` のリクエストの答えを待つ間、question を切り替えるキー（←→・Tab・Shift-Tab）。
-    /// 扱ったら true。メッセージを書いている間は入力欄のキーなので扱わない。
+    /// `questions` のリクエストの答えを待つ間（メニューが閉じているとき）、question を切り替える
+    /// キー（←→・Tab・Shift-Tab）。扱ったら true。メッセージを書いている間は入力欄のキー、
+    /// メニューが開いている間はメニューのキーなので扱わない。
     pub(super) fn question_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
-        if self.composer_mode != ComposerMode::Waiting || !self.is_tabbed() {
+        if self.menu.is_some() || self.composer_mode != ComposerMode::Waiting || !self.is_tabbed() {
             return false;
         }
         // key_char は比べず、修飾キーまで同じものだけ（alt-left や ctrl-tab は取らない）
         let is = |text: &str| Keystroke::parse(text).is_ok_and(|key| same_key(keystroke, &key));
-        let step = if is("left") || is("shift-tab") {
-            Step::Previous
+        let question = self.ask_state.question;
+        let question = if is("left") || is("shift-tab") {
+            question.saturating_sub(1)
         } else if is("right") || is("tab") {
-            Step::Next
+            question + 1
         } else {
             return false;
-        };
-        let question = self.ask_state.question;
-        let question = match step {
-            Step::Previous => question.saturating_sub(1),
-            Step::Next => question + 1,
         };
         self.go_to_question(question, cx);
         true
     }
 
-    /// 表示中のリクエスト。
-    fn shown_request(&self) -> Option<(AskId, &AskRequest)> {
-        self.transcript.front_ask()
-    }
-
     /// 表示中のリクエストが `questions` のリクエスト（タブで切り替える）か。
-    pub(super) fn is_tabbed(&self) -> bool {
-        self.shown_request()
-            .is_some_and(|(_, request)| matches!(request, AskRequest::Questions(_)))
+    fn is_tabbed(&self) -> bool {
+        self.transcript
+            .front_ask()
+            .is_some_and(|(_, request)| request.is_tabbed())
     }
 
     /// 表示中のリクエストの question の数。
     fn question_count(&self) -> usize {
-        self.shown_request()
+        self.transcript
+            .front_ask()
             .map_or(0, |(_, request)| request.questions().len())
     }
 
@@ -131,10 +118,10 @@ impl ChatView {
         self.is_tabbed() && self.ask_state.question >= self.question_count()
     }
 
-    /// 表示中の question（リクエストの番号と、その question）。Submit タブでは `None`。
-    pub(super) fn shown_question(&self) -> Option<(AskId, &Ask)> {
-        let (ask_id, request) = self.shown_request()?;
-        Some((ask_id, request.questions().get(self.ask_state.question)?))
+    /// 表示中の question。Submit タブでは `None`。
+    fn shown_question(&self) -> Option<&Ask> {
+        let (_, request) = self.transcript.front_ask()?;
+        request.questions().get(self.ask_state.question)
     }
 
     /// 表示中のリクエストが替わった（答えた・取り消された・次が出た・切り離された）。
@@ -147,13 +134,16 @@ impl ChatView {
     }
 
     /// `questions` のリクエストの question `question`（0 始まり。question の数なら Submit タブ）に
-    /// 移る。範囲外なら端で止まる。メッセージを書いていれば捨てる（記録は変えない）。
+    /// 移る。範囲外なら端で止まる。メッセージを書いていれば捨てる（記録は変えない）。今の question
+    /// なら何もしない（書きかけも残す）。`questions` のリクエストでなければ何もしない（描いた後に
+    /// 表示中のリクエストが替わってから、前のタブのクリックが届いたとき）。
     pub(super) fn go_to_question(&mut self, question: usize, cx: &mut Context<Self>) {
         let question = question.min(self.question_count());
-        if question != self.ask_state.question {
-            self.ask_state.question = question;
-            self.reset_ask_scroll();
+        if !self.is_tabbed() || question == self.ask_state.question {
+            return;
         }
+        self.ask_state.question = question;
+        self.reset_ask_scroll();
         self.leave_message(cx);
         cx.notify();
     }
@@ -161,7 +151,7 @@ impl ChatView {
     /// 表示中のリクエストの `option`（1 始まり）を選ぶ。
     /// `multiple` のリクエストでは option のチェックを切り替える。
     pub(super) fn pick(&mut self, option: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, ask)) = self.shown_question() else {
+        let Some(ask) = self.shown_question() else {
             return;
         };
         let Some(picked) = option
@@ -211,7 +201,7 @@ impl ChatView {
 
     /// 表示中の question が `multiple`（チェックリスト）か。
     pub(super) fn shows_checklist(&self) -> bool {
-        self.shown_question().is_some_and(|(_, ask)| ask.multiple)
+        self.shown_question().is_some_and(|ask| ask.multiple)
     }
 
     /// 表示中の question でチェックしている option（昇順）。
@@ -244,7 +234,7 @@ impl ChatView {
         if !self.can_confirm() {
             return;
         }
-        let Some((_, ask)) = self.shown_question() else {
+        let Some(ask) = self.shown_question() else {
             return;
         };
         let checked = self.checked_options();
@@ -271,16 +261,14 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         if !self.is_tabbed() {
-            if let Some(ask) = self.transcript.answer() {
-                cx.emit(ChatEvent::Answer {
+            self.answer_shown(
+                |ask| ChatEvent::Answer {
                     ask,
                     choice,
                     message,
-                });
-            }
-            self.reset_ask();
-            self.sync_composer(cx);
-            cx.notify();
+                },
+                cx,
+            );
             return;
         }
         let question = self.ask_state.question;
@@ -293,7 +281,20 @@ impl ChatView {
             .map(|offset| (question + offset) % count)
             .find(|&index| self.ask_state.answers[index].is_none())
             .unwrap_or(count);
+        self.leave_message(cx);
         self.go_to_question(next, cx);
+        cx.notify();
+    }
+
+    /// 表示中のリクエストに答え（`event` は番号から作る答えのイベント）、待ち行列から外して次の
+    /// リクエストを出す。
+    fn answer_shown(&mut self, event: impl FnOnce(AskId) -> ChatEvent, cx: &mut Context<Self>) {
+        if let Some(ask) = self.transcript.answer() {
+            cx.emit(event(ask));
+        }
+        self.reset_ask();
+        self.sync_composer(cx);
+        cx.notify();
     }
 
     /// `questions` のリクエストに答えたか（全 question に記録があるか）。
@@ -308,12 +309,7 @@ impl ChatView {
             return;
         }
         let answers = self.ask_state.answers.iter().flatten().cloned().collect();
-        if let Some(ask) = self.transcript.answer() {
-            cx.emit(ChatEvent::AnswerQuestions { ask, answers });
-        }
-        self.reset_ask();
-        self.sync_composer(cx);
-        cx.notify();
+        self.answer_shown(|ask| ChatEvent::AnswerQuestions { ask, answers }, cx);
     }
 
     /// メッセージを書いているとき、それを付けて答える option。1 つだけ選ぶ question ではメッセージを
@@ -363,15 +359,18 @@ impl ChatView {
         self.sync_composer(cx);
     }
 
-    /// `questions` のリクエストで、ダブルクリックの 2 回目か。1 回目で次の question や Submit タブに
-    /// 移った後の同じ位置のクリックで、続けて答えない。
-    fn repeated_click(&self, event: &ClickEvent) -> bool {
-        self.is_tabbed() && event.click_count() > 1
+    /// リクエスト `ask` を描いたときのカードへのクリックを無視するか。描いた後に表示中のリクエストが
+    /// 替わっていれば無視する。`questions` のリクエストでは、ダブルクリックの 2 回目も無視する
+    /// （1 回目で次の question や Submit タブに移った後の、同じ位置のクリックで続けて答えない）。
+    fn ignores_click(&self, ask: AskId, event: &ClickEvent) -> bool {
+        self.transcript.front_ask().map(|(id, _)| id) != Some(ask)
+            || (self.is_tabbed() && event.click_count() > 1)
     }
 
     /// カードの主ボタン（チェックリストの確定と、Submit タブの送信）。押せない間は無効。
     fn render_ask_button(
         &self,
+        ask_id: AskId,
         name: String,
         label: &'static str,
         enabled: bool,
@@ -415,7 +414,7 @@ impl ChatView {
                 .when(enabled, |button| {
                     button.cursor_pointer().on_click(cx.listener(
                         move |this, event: &ClickEvent, _, cx| {
-                            if !this.repeated_click(event) {
+                            if !this.ignores_click(ask_id, event) {
                                 on_click(this, cx);
                             }
                         },
@@ -426,14 +425,11 @@ impl ChatView {
     }
 
     /// `multiple` の question の確定ボタン。`questions` のリクエストでは次へ進むので「Next」。
-    pub(super) fn render_ask_submit(
-        &self,
-        prefix: &str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_ask_submit(&self, ask_id: AskId, cx: &mut Context<Self>) -> impl IntoElement {
         let label = if self.is_tabbed() { "Next" } else { "Submit" };
         self.render_ask_button(
-            format!("{prefix}-submit"),
+            ask_id,
+            format!("chat-ask-{ask_id}-submit"),
             label,
             self.can_confirm(),
             |this, cx| this.confirm(cx),
@@ -443,9 +439,9 @@ impl ChatView {
 
     /// リクエストの選択肢 1 つ分のボタン。1 段目に label と番号（`multiple` の question では
     /// 先頭にチェックボックス）、2 段目に説明。
-    pub(super) fn render_ask_option(
+    fn render_ask_option(
         &self,
-        prefix: &str,
+        ask_id: AskId,
         number: usize,
         option: &AskOption,
         ask: &Ask,
@@ -466,7 +462,7 @@ impl ChatView {
         } else {
             self.message_option == Some(number) || recorded
         };
-        let name = format!("{prefix}-option-{number}");
+        let name = format!("chat-ask-{ask_id}-option-{number}");
         // `multiple` の question では先頭にチェックボックスを出す
         let check_box = ask.multiple.then(|| {
             let state = if is_checked { "checked" } else { "unchecked" };
@@ -538,7 +534,7 @@ impl ChatView {
                 .children(description)
                 .children(recorded.then(|| tagged(div(), format!("{name}:recorded"))))
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                    if !this.repeated_click(event) {
+                    if !this.ignores_click(ask_id, event) {
                         this.pick(number, window, cx)
                     }
                 })),
@@ -570,23 +566,42 @@ impl ChatView {
         .into_any_element()
     }
 
-    /// `questions` のリクエストのタブ 1 つ。`question` は 0 始まりで、question の数なら Submit タブ。
+    /// `questions` のリクエストのタブ 1 つ。`question` は 0 始まりで、`questions` の数なら Submit
+    /// タブ。表示中なら tint の枠と背景にし、答え済みの question には check アイコンを付ける。
     fn render_question_tab(
         &self,
-        prefix: &str,
+        ask_id: AskId,
+        questions: &[Ask],
         question: usize,
-        label: String,
-        state: &str,
-        answered: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let ui = &self.colors;
         let tint = ui.agent_blocked;
         let current = question == self.ask_state.question;
-        let name = if question == self.question_count() {
-            format!("{prefix}-tab-submit")
-        } else {
-            format!("{prefix}-tab-{}", question + 1)
+        let answered = self
+            .ask_state
+            .answers
+            .get(question)
+            .is_some_and(Option::is_some);
+        let (name, label, state) = match questions.get(question) {
+            Some(ask) => {
+                let state = match (current, answered) {
+                    (true, false) => "current",
+                    (true, true) => "current-answered",
+                    (false, true) => "answered",
+                    (false, false) => "unanswered",
+                };
+                let name = format!("chat-ask-{ask_id}-tab-{}", question + 1);
+                (name, question_label(question, ask), state)
+            }
+            None => {
+                let state = if current { "current" } else { "other" };
+                (
+                    format!("chat-ask-{ask_id}-tab-submit"),
+                    "Submit".into(),
+                    state,
+                )
+            }
         };
         tagged(
             div()
@@ -621,101 +636,51 @@ impl ChatView {
                     format!("{name}-label:{label}"),
                 ))
                 // 伝播は止めない（ペインのクリックで入力欄にフォーカスを戻す）
-                .on_click(cx.listener(move |this, _, _, cx| this.go_to_question(question, cx))),
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    if !this.ignores_click(ask_id, event) {
+                        this.go_to_question(question, cx)
+                    }
+                })),
             format!("{name}:{state}"),
         )
     }
 
-    /// `questions` のリクエストのタブの行。各 question の header（無ければ番号）と Submit。
+    /// `questions` のリクエストのタブの行。各 question のタブと、最後の Submit タブ。
     fn render_question_tabs(
         &self,
-        prefix: &str,
+        ask_id: AskId,
         questions: &[Ask],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tabs = questions
-            .iter()
-            .enumerate()
-            .map(|(index, question)| {
-                let label = question
-                    .header
-                    .clone()
-                    .unwrap_or_else(|| (index + 1).to_string());
-                let answered = self
-                    .ask_state
-                    .answers
-                    .get(index)
-                    .is_some_and(Option::is_some);
-                let state = match (index == self.ask_state.question, answered) {
-                    (true, false) => "current",
-                    (true, true) => "current-answered",
-                    (false, true) => "answered",
-                    (false, false) => "unanswered",
-                };
-                self.render_question_tab(prefix, index, label, state, answered, cx)
-                    .into_any_element()
-            })
+        let tabs = (0..=questions.len())
+            .map(|question| self.render_question_tab(ask_id, questions, question, cx))
             .collect::<Vec<_>>();
-        let submit_state = if self.on_submit_tab() {
-            "current"
-        } else {
-            "other"
-        };
-        let submit = self.render_question_tab(
-            prefix,
-            questions.len(),
-            "Submit".into(),
-            submit_state,
-            false,
-            cx,
-        );
         div()
             .flex()
             .flex_wrap()
             .flex_none()
             .gap(px(6.0))
             .children(tabs)
-            .child(submit)
             .into_any_element()
-    }
-
-    /// 記録した答えの文: option の label（複数なら `, ` でつなぐ）と、あればメッセージ。
-    fn answer_text(question: &Ask, answer: &AskAnswer) -> String {
-        let options = match &answer.choice {
-            AskChoice::One(option) => std::slice::from_ref(option),
-            AskChoice::Many(options) => options.as_slice(),
-        };
-        let labels = options
-            .iter()
-            .filter_map(|option| question.options.get(option - 1))
-            .map(|option| option.label.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        match &answer.message {
-            Some(message) => format!("{labels} — {message}"),
-            None => labels,
-        }
     }
 
     /// Submit タブ: question ごとの答えの一覧と送信ボタン。一覧は長ければカードの中でスクロールする。
     fn render_submit_tab(
         &self,
-        prefix: &str,
+        ask_id: AskId,
         questions: &[Ask],
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let ui = &self.colors;
         let small = px(self.font_size * SMALL);
+        let prefix = format!("chat-ask-{ask_id}");
         let rows = questions.iter().enumerate().map(|(index, question)| {
             let number = index + 1;
-            let label = question
-                .header
-                .clone()
-                .unwrap_or_else(|| number.to_string());
+            let label = question_label(index, question);
             let answer = self.ask_state.answers.get(index).and_then(Option::as_ref);
             let text = answer.map_or_else(
                 || "Not answered".to_string(),
-                |answer| Self::answer_text(question, answer),
+                |answer| answer_text(question, answer),
             );
             tagged(
                 div()
@@ -768,6 +733,7 @@ impl ChatView {
             name,
         );
         let button = self.render_ask_button(
+            ask_id,
             format!("{prefix}-finish"),
             "Submit",
             self.all_answered(),
@@ -783,24 +749,24 @@ impl ChatView {
     /// 表示中のリクエストのカード。`questions` のリクエストなら先頭にタブの行を出し、表示中の
     /// question か Submit タブを描く。
     pub(super) fn render_ask(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (ask_id, request) = self.shown_request()?;
+        let (ask_id, request) = self.transcript.front_ask()?;
         let ui = &self.colors;
         let tint = ui.agent_blocked;
         let prefix = format!("chat-ask-{ask_id}");
         let tabbed = self.is_tabbed();
-        let tabs = tabbed.then(|| self.render_question_tabs(&prefix, request.questions(), cx));
+        let tabs = tabbed.then(|| self.render_question_tabs(ask_id, request.questions(), cx));
         let (content, shrinks) = match self.shown_question() {
-            Some((_, ask)) => {
+            Some(ask) => {
                 let body = self.transcript.front_ask_body(self.ask_state.question);
                 // `questions` のリクエストでは header をタブに出すので、チップにしない
                 let shrinks = stacks_options(ask) || !body.is_empty();
                 (
-                    self.render_question(&prefix, ask, !tabbed, body, window, cx),
+                    self.render_question(ask_id, ask, !tabbed, body, window, cx),
                     shrinks,
                 )
             }
             None => (
-                self.render_submit_tab(&prefix, request.questions(), cx),
+                self.render_submit_tab(ask_id, request.questions(), cx),
                 true,
             ),
         };
@@ -812,8 +778,9 @@ impl ChatView {
                     // 縦に並べた列や body（Submit タブの一覧）が縮めるよう、カードも中身より小さく
                     // なれるようにする。どちらも無ければ横並びのボタンは縮められないので縮めない（中身が
                     // 枠からはみ出さない）。body があれば縮むのは body（縦の列もあれば列も）で、横並びの
-                    // ボタンは、body が 0 まで縮んでも足りない低いペインでは枠からはみ出す。タブの行の
-                    // あるカードも縮め、タブが多くても入力欄を押し出さない
+                    // ボタンは、body が 0 まで縮んでも足りない低いペインでは枠からはみ出す。
+                    //
+                    // タブの行のあるカードはいつも縮め、タブが多くても入力欄を押し出さない
                     .when(shrinks || tabbed, |card| card.min_h(px(0.0)))
                     .gap(px(10.0))
                     .mx(px(TRANSCRIPT_PADDING))
@@ -841,7 +808,7 @@ impl ChatView {
     /// body、選択肢と確定ボタン。
     fn render_question(
         &self,
-        prefix: &str,
+        ask_id: AskId,
         ask: &Ask,
         header_chip: bool,
         body: &[Block],
@@ -850,6 +817,7 @@ impl ChatView {
     ) -> Vec<AnyElement> {
         let ui = &self.colors;
         let tint = ui.agent_blocked;
+        let prefix = &format!("chat-ask-{ask_id}");
         let small = px(self.font_size * SMALL);
         let stacked = stacks_options(ask);
         let body_element = (!body.is_empty()).then(|| self.render_ask_body(prefix, body, window));
@@ -857,9 +825,9 @@ impl ChatView {
             .options
             .iter()
             .enumerate()
-            .map(|(index, option)| self.render_ask_option(prefix, index + 1, option, ask, cx))
+            .map(|(index, option)| self.render_ask_option(ask_id, index + 1, option, ask, cx))
             .collect::<Vec<_>>();
-        let submit = ask.multiple.then(|| self.render_ask_submit(prefix, cx));
+        let submit = ask.multiple.then(|| self.render_ask_submit(ask_id, cx));
         // 確定ボタンは、横並びなら選択肢に続けて置き、縦に並べてスクロールする列なら列の外（下）に
         // 置いて、スクロールしなくても見えるようにする
         let (submit_in_row, submit_below) = if stacked {
@@ -975,4 +943,30 @@ pub(super) fn stacks_options(ask: &Ask) -> bool {
     ask.options
         .iter()
         .any(|option| option.description.is_some())
+}
+
+/// タブと Submit タブの一覧に出す question のラベル: header、無ければ番号（1 始まり）。
+fn question_label(index: usize, question: &Ask) -> String {
+    question
+        .header
+        .clone()
+        .unwrap_or_else(|| (index + 1).to_string())
+}
+
+/// 記録した答えの文: option の label（複数なら `, ` でつなぐ）と、あればメッセージ。
+fn answer_text(question: &Ask, answer: &AskAnswer) -> String {
+    let options = match &answer.choice {
+        AskChoice::One(option) => std::slice::from_ref(option),
+        AskChoice::Many(options) => options.as_slice(),
+    };
+    let labels = options
+        .iter()
+        .filter_map(|option| question.options.get(option.checked_sub(1)?))
+        .map(|option| option.label.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    match &answer.message {
+        Some(message) => format!("{labels} — {message}"),
+        None => labels,
+    }
 }

@@ -234,7 +234,7 @@ impl ChatView {
             return;
         }
         let keystroke = &event.keystroke;
-        if self.menu.is_none() && self.question_key(keystroke, cx) {
+        if self.question_key(keystroke, cx) {
             cx.stop_propagation();
             return;
         }

@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use mlua::{Function, Lua, Table, Value};
 
 use super::chat::{
-    parse_ask, parse_attachment, parse_completion_items, parse_dropdowns, parse_header, parse_item,
-    parse_trigger, parse_working,
+    parse_ask_request, parse_attachment, parse_completion_items, parse_dropdowns, parse_header,
+    parse_item, parse_trigger, parse_working,
 };
 use super::fields::value_text;
 use super::lua_type_name;
@@ -316,7 +316,7 @@ fn chat_functions(lua: &Lua, functions: &Table) -> mlua::Result<()> {
     })?;
     let ask = lua.create_function(|lua, (id, request, callback): (ViewId, Value, Value)| {
         Ok(split(with_chat(lua, id, "ask", |chat, requests| {
-            let ask = parse_ask(&request)?;
+            let ask = parse_ask_request(&request)?;
             let Value::Function(callback) = callback else {
                 return Err(format!(
                     "callback: expected function, got {}",
@@ -328,10 +328,7 @@ fn chat_functions(lua: &Lua, functions: &Table) -> mlua::Result<()> {
             chat.asks.insert(ask_id, callback);
             requests.push(ViewRequest::Chat {
                 id,
-                change: ChatChange::Ask {
-                    ask_id,
-                    ask: ask.into(),
-                },
+                change: ChatChange::Ask { ask_id, ask },
             });
             Ok(ask_id)
         })))

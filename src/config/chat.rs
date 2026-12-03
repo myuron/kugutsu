@@ -8,8 +8,9 @@ use mlua::Value;
 use super::fields::{Fields, list, value_text};
 use super::lua_type_name;
 use crate::chat::{
-    Ask, AskOption, Attachment, ChatItem, CompletionItem, DiffItem, Dropdown, DropdownOption,
-    Header, TodoItem, TodoStatus, ToolCall, ToolStatus, Trigger, UserMessage, Working,
+    Ask, AskOption, AskRequest, Attachment, ChatItem, CompletionItem, DiffItem, Dropdown,
+    DropdownOption, Header, TodoItem, TodoStatus, ToolCall, ToolStatus, Trigger, UserMessage,
+    Working,
 };
 use crate::tabs::prefix::{Trigger as KeyTrigger, same_key};
 
@@ -431,20 +432,63 @@ pub(super) fn parse_working(value: &Value) -> Result<Option<Working>, String> {
     }))
 }
 
-/// `view:ask(request, callback)` のリクエスト。
-pub(super) fn parse_ask(value: &Value) -> Result<Ask, String> {
+/// question のキー（`questions` の 1 問と、1 つのリクエストに共通）。
+const QUESTION_KEYS: &[&str] = &[
+    "title",
+    "header",
+    "description",
+    "body",
+    "multiple",
+    "options",
+];
+
+/// `view:ask(request, callback)` のリクエスト。`questions` があれば question をタブで切り替える
+/// リクエスト、無ければ 1 つのリクエスト。
+pub(super) fn parse_ask_request(value: &Value) -> Result<AskRequest, String> {
     let path = "request";
     let fields = Fields::of(value, path)?;
-    fields.only(&[
-        "title",
-        "header",
-        "tool",
-        "input",
-        "description",
-        "body",
-        "multiple",
-        "options",
-    ])?;
+    let Value::Nil = fields.get("questions")? else {
+        // ほかのキーとは一緒に書けない
+        fields.only(&["questions"])?;
+        let questions_path = format!("{path}.questions");
+        let questions = list(&fields.required("questions")?, &questions_path, "tables")?;
+        if questions.is_empty() {
+            return Err(format!(
+                "{questions_path}: expected at least 1 question, got 0"
+            ));
+        }
+        return questions
+            .iter()
+            .enumerate()
+            .map(|(index, question)| {
+                let path = format!("{questions_path}[{}]", index + 1);
+                let fields = Fields::of(question, &path)?;
+                fields.only(QUESTION_KEYS)?;
+                parse_question(&fields)
+            })
+            .collect::<Result<_, String>>()
+            .map(AskRequest::Questions);
+    };
+    parse_ask(value).map(AskRequest::One)
+}
+
+/// `view:ask(request, callback)` の `questions` の無いリクエスト。
+fn parse_ask(value: &Value) -> Result<Ask, String> {
+    let fields = Fields::of(value, "request")?;
+    let mut keys = QUESTION_KEYS.to_vec();
+    keys.extend(["tool", "input"]);
+    fields.only(&keys)?;
+    Ok(Ask {
+        tool: fields.optional_string("tool")?,
+        input: fields.optional_string("input")?,
+        ..parse_question(&fields)?
+    })
+}
+
+/// question のキー（`QUESTION_KEYS`）を読む。`tool` と `input` は `None`。エラーには
+/// `fields` の位置を付ける。
+fn parse_question(fields: &Fields) -> Result<Ask, String> {
+    let path = fields.path();
     let title = fields.string("title")?;
     let options_path = format!("{path}.options");
     let options = list(&fields.required("options")?, &options_path, "tables")?;
@@ -479,10 +523,10 @@ pub(super) fn parse_ask(value: &Value) -> Result<Ask, String> {
         title,
         header: fields
             .optional_string("header")?
-            .map(|header| one_line_label(header, "request.header"))
+            .map(|header| one_line_label(header, &format!("{path}.header")))
             .transpose()?,
-        tool: fields.optional_string("tool")?,
-        input: fields.optional_string("input")?,
+        tool: None,
+        input: None,
         description: fields.optional_string("description")?,
         body: fields.optional_string("body")?,
         multiple: fields.optional_bool("multiple")?.unwrap_or(false),
@@ -993,6 +1037,128 @@ mod tests {
         assert_err(
             multiple(r#"{ title = "t", multiple = 1, options = { { label = "a" } } }"#),
             "request.multiple: expected boolean, got number",
+        );
+    }
+
+    #[test]
+    fn ask_requests_with_and_without_questions() {
+        let request = |source: &str| with(source, parse_ask_request);
+        // `questions` が無ければ今までの 1 つのリクエスト
+        let single = r#"{ title = "t", tool = "Bash", options = { { label = "a" } } }"#;
+        assert_eq!(
+            request(single),
+            Ok(AskRequest::One(with(single, parse_ask).unwrap()))
+        );
+        assert_err(
+            request(r#"{ title = "t", options = {} }"#),
+            "request.options: expected 1 to 9 options, got 0",
+        );
+        let question = |title: &str, header: Option<&str>, labels: &[&str]| Ask {
+            title: title.into(),
+            header: header.map(Into::into),
+            tool: None,
+            input: None,
+            description: None,
+            body: None,
+            multiple: false,
+            options: labels
+                .iter()
+                .map(|label| AskOption {
+                    label: (*label).into(),
+                    message: false,
+                    description: None,
+                })
+                .collect(),
+        };
+        assert_eq!(
+            request(
+                r##"{ questions = {
+                      { header = "Color", title = "Which color?",
+                        options = { { label = "Red" }, { label = "Blue" } } },
+                      { title = "Which fruit?", description = "Pick some", body = "# Fruit",
+                        multiple = true,
+                        options = { { label = "Apple", description = "Red" },
+                                    { label = "Other", message = true } } },
+                    } }"##
+            ),
+            Ok(AskRequest::Questions(vec![
+                question("Which color?", Some("Color"), &["Red", "Blue"]),
+                Ask {
+                    description: Some("Pick some".into()),
+                    body: Some("# Fruit".into()),
+                    multiple: true,
+                    options: vec![
+                        AskOption {
+                            label: "Apple".into(),
+                            message: false,
+                            description: Some("Red".into()),
+                        },
+                        AskOption {
+                            label: "Other".into(),
+                            message: true,
+                            description: None,
+                        },
+                    ],
+                    ..question("Which fruit?", None, &[])
+                },
+            ]))
+        );
+        // 1 問だけでも questions のリクエスト
+        assert_eq!(
+            request(r#"{ questions = { { title = "q", options = { { label = "a" } } } } }"#),
+            Ok(AskRequest::Questions(vec![question("q", None, &["a"])]))
+        );
+        let one = r#"{ title = "q", options = { { label = "a" } } }"#;
+        assert_err(
+            request(r#"{ questions = {} }"#),
+            "request.questions: expected at least 1 question, got 0",
+        );
+        assert_err(
+            request(r#"{ questions = "x" }"#),
+            "request.questions: expected a list of tables, got string",
+        );
+        assert_err(
+            request(r#"{ questions = { "x" } }"#),
+            "request.questions[1]: expected a table, got string",
+        );
+        // questions は 1 つのリクエストのキーと一緒に書けない
+        assert_err(
+            request(&format!(r#"{{ title = "t", questions = {{ {one} }} }}"#)),
+            "request: unknown key 'title'",
+        );
+        // question には tool と input が無い
+        for key in ["tool", "input"] {
+            assert_err(
+                request(&format!(
+                    r#"{{ questions = {{ {one}, {{ title = "q", {key} = "x", options = {{ {{ label = "a" }} }} }} }} }}"#
+                )),
+                &format!("request.questions[2]: unknown key '{key}'"),
+            );
+        }
+        // question の中のエラーは位置を付けて知らせる
+        assert_err(
+            request(&format!(
+                r#"{{ questions = {{ {one}, {{ title = "q", options = {{}} }} }} }}"#
+            )),
+            "request.questions[2].options: expected 1 to 9 options, got 0",
+        );
+        assert_err(
+            request(&format!(
+                r#"{{ questions = {{ {one}, {{ title = "q", header = "a\nb", options = {{ {{ label = "a" }} }} }} }} }}"#
+            )),
+            "request.questions[2].header: must not contain a newline",
+        );
+        assert_err(
+            request(&format!(
+                r#"{{ questions = {{ {one}, {{ options = {{ {{ label = "a" }} }} }} }} }}"#
+            )),
+            "request.questions[2].title: missing",
+        );
+        assert_err(
+            request(&format!(
+                r#"{{ questions = {{ {one}, {{ title = "q", options = {{ {{ label = "a", description = "" }} }} }} }} }}"#
+            )),
+            "request.questions[2].options[1].description: must not be empty",
         );
     }
 

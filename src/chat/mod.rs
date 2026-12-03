@@ -99,6 +99,9 @@ pub struct Working {
 pub enum AskRequest {
     /// `questions` の無いリクエスト。option を選ぶとすぐ答える。
     One(Ask),
+    /// `questions` のリクエスト。question をタブで切り替えて答え、Submit でまとめて答える。
+    /// 1 問以上で、どの question も `tool` と `input` を持たない。
+    Questions(Vec<Ask>),
 }
 
 impl AskRequest {
@@ -106,6 +109,7 @@ impl AskRequest {
     pub fn questions(&self) -> &[Ask] {
         match self {
             Self::One(ask) => std::slice::from_ref(ask),
+            Self::Questions(questions) => questions,
         }
     }
 }

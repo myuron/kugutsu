@@ -2247,6 +2247,8 @@ mod tests {
                 ask_change(1, &[("Allow", false), ("Deny", false)]),
             );
             assert!(rendered(cx, "chat-ask-0".into()));
+            // questions の無いリクエストの確定ボタンは Submit
+            assert!(rendered(cx, "chat-ask-0-submit-label:Submit".into()));
             assert!(rendered(cx, "chat-composer-disabled".into()));
             assert_eq!(
                 placeholder(&view, cx),
@@ -4390,6 +4392,7 @@ mod tests {
     mod question_asks {
         use super::*;
         use crate::chat::AskAnswer;
+        use crate::chat_view::ask::CardClick;
 
         /// 選択肢は (label, message)。
         fn question(header: Option<&str>, options: &[(&str, bool)]) -> Ask {
@@ -4565,7 +4568,7 @@ mod tests {
             click(cx, "chat-ask-0-option-1".into());
             assert_eq!(tab_states(cx, 0, 3), ["answered", "answered", "current"]);
             // 戻ると記録した option に印が付く
-            click(cx, "chat-ask-0-tab-1:answered".into());
+            click(cx, tab(0, 1, "answered"));
             assert_eq!(
                 tab_states(cx, 0, 3),
                 ["current-answered", "answered", "unanswered"]
@@ -4679,6 +4682,10 @@ mod tests {
             click(cx, tab(0, 2, "unanswered"));
             type_text(cx, "2 h i");
             assert!(rendered(cx, "chat-composer-message".into()));
+            // 表示中のタブのクリックでは、書きかけは残る
+            click(cx, tab(0, 2, "current"));
+            assert!(rendered(cx, "chat-ask-0-message:2".into()));
+            view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "hi"));
             click(cx, tab(0, 1, "unanswered"));
             assert_eq!(
                 tab_states(cx, 0, 3),
@@ -4773,17 +4780,59 @@ mod tests {
             let button = bounds(cx, finish(0, false));
             assert!(button.bottom() <= card.bottom(), "{button:?} {card:?}");
             assert_composer_inside(cx);
+            // 一覧はスクロールでき、Submit タブに入り直すと先頭から見せる
+            scroll_at(cx, "chat-ask-0-summary".into(), -10000.0);
+            let last = bounds(cx, summary(0, 20, "Not answered"));
+            assert!(
+                last.bottom() <= list.bottom() + px(0.5),
+                "{last:?} {list:?}"
+            );
+            type_text(cx, "left right");
+            let first = bounds(cx, summary(0, 1, "Not answered"));
+            assert_eq!(first.top(), bounds(cx, "chat-ask-0-summary".into()).top());
         }
 
         #[gpui::test]
-        fn stale_clicks_do_not_move_a_single_request(cx: &mut TestAppContext) {
+        fn stale_clicks_are_ignored(cx: &mut TestAppContext) {
             let (view, events, cx) = open_chat(cx);
-            apply(&view, cx, ask_change(0, &[("Allow", false)]));
-            // 描いた後に表示中のリクエストが替わってから、前のリクエストのタブのクリックが届いた
-            view.update(cx, |view, cx| view.go_to_question(1, cx));
-            cx.run_until_parked();
+            let click = |cx: &mut VisualTestContext, ask_id, click: CardClick| {
+                view.update_in(cx, |view, window, cx| {
+                    view.click_card(ask_id, 1, click, window, cx)
+                });
+                cx.run_until_parked();
+            };
+            // 描いた後に表示中のリクエストが替わってから、前のリクエストのクリックが届いた
+            apply(&view, cx, questions_change(0, plain(1)));
+            apply(
+                &view,
+                cx,
+                questions_change(1, vec![checklist(None, &[("A", false)])]),
+            );
             type_text(cx, "1");
-            assert_eq!(*events.borrow(), [answer(0, 1, None)]);
+            apply(&view, cx, ChatChange::CancelAsk(0));
+            type_text(cx, "1");
+            for stale in [
+                CardClick::Option(1),
+                CardClick::Next,
+                CardClick::Tab(1),
+                CardClick::Finish,
+            ] {
+                click(cx, 0, stale);
+            }
+            assert_eq!(tab_states(cx, 1, 1), ["current"]);
+            assert!(rendered(cx, "chat-ask-1-option-1:checked".into()));
+            // 表示中のリクエストのクリックは効く
+            click(cx, 1, CardClick::Next);
+            assert!(on_submit_tab(cx, 1));
+            click(cx, 0, CardClick::Finish);
+            assert!(events.borrow().is_empty());
+            click(cx, 1, CardClick::Finish);
+            assert_eq!(*events.borrow(), [answers(1, vec![many(&[1], None)])]);
+            // questions の無いリクエストに、前のリクエストのタブのクリックが届いた
+            apply(&view, cx, ask_change(2, &[("Allow", false)]));
+            click(cx, 2, CardClick::Tab(1));
+            type_text(cx, "1");
+            assert_eq!(events.borrow()[1], answer(2, 1, None));
         }
 
         #[gpui::test]

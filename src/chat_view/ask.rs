@@ -36,6 +36,19 @@ pub(super) struct AskState {
     checked: Vec<Vec<usize>>,
 }
 
+/// リクエストのカードのクリック。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CardClick {
+    /// option（1 始まり）。
+    Option(usize),
+    /// チェックリストの確定ボタン。
+    Next,
+    /// `questions` のリクエストのタブ（0 始まり。question の数なら Submit タブ）。
+    Tab(usize),
+    /// Submit タブの送信ボタン。
+    Finish,
+}
+
 impl AskState {
     fn new(questions: usize) -> Self {
         Self {
@@ -281,9 +294,8 @@ impl ChatView {
             .map(|offset| (question + offset) % count)
             .find(|&index| self.ask_state.answers[index].is_none())
             .unwrap_or(count);
-        self.leave_message(cx);
+        // next は今の question と違うので、メッセージを抜けて移る
         self.go_to_question(next, cx);
-        cx.notify();
     }
 
     /// 表示中のリクエストに答え（`event` は番号から作る答えのイベント）、待ち行列から外して次の
@@ -359,12 +371,38 @@ impl ChatView {
         self.sync_composer(cx);
     }
 
-    /// リクエスト `ask` を描いたときのカードへのクリックを無視するか。描いた後に表示中のリクエストが
-    /// 替わっていれば無視する。`questions` のリクエストでは、ダブルクリックの 2 回目も無視する
-    /// （1 回目で次の question や Submit タブに移った後の、同じ位置のクリックで続けて答えない）。
-    fn ignores_click(&self, ask: AskId, event: &ClickEvent) -> bool {
-        self.transcript.front_ask().map(|(id, _)| id) != Some(ask)
-            || (self.is_tabbed() && event.click_count() > 1)
+    /// リクエスト `ask_id` を描いたときのカードの `click`。`clicks` はクリックの回数。描いた後に表示中の
+    /// リクエストが替わっていれば何もしない。`questions` のリクエストでは、ダブルクリックの 2 回目も
+    /// 何もしない（1 回目で次の question や Submit タブに移った後の、同じ位置のクリックで続けて答えない）。
+    pub(super) fn click_card(
+        &mut self,
+        ask_id: AskId,
+        clicks: usize,
+        click: CardClick,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = self.transcript.front_ask().map(|(id, _)| id) == Some(ask_id);
+        if !shown || (self.is_tabbed() && clicks > 1) {
+            return;
+        }
+        match click {
+            CardClick::Option(number) => self.pick(number, window, cx),
+            CardClick::Next => self.confirm(cx),
+            CardClick::Tab(question) => self.go_to_question(question, cx),
+            CardClick::Finish => self.finish(cx),
+        }
+    }
+
+    /// カードのクリックを `click_card` に渡す listener。
+    fn on_card_click(
+        ask_id: AskId,
+        click: CardClick,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static {
+        cx.listener(move |this, event: &ClickEvent, window, cx| {
+            this.click_card(ask_id, event.click_count(), click, window, cx)
+        })
     }
 
     /// カードの主ボタン（チェックリストの確定と、Submit タブの送信）。押せない間は無効。
@@ -374,7 +412,7 @@ impl ChatView {
         name: String,
         label: &'static str,
         enabled: bool,
-        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        click: CardClick,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let ui = &self.colors;
@@ -412,13 +450,9 @@ impl ChatView {
                         .child("Enter"),
                 )
                 .when(enabled, |button| {
-                    button.cursor_pointer().on_click(cx.listener(
-                        move |this, event: &ClickEvent, _, cx| {
-                            if !this.ignores_click(ask_id, event) {
-                                on_click(this, cx);
-                            }
-                        },
-                    ))
+                    button
+                        .cursor_pointer()
+                        .on_click(Self::on_card_click(ask_id, click, cx))
                 }),
             format!("{name}:{state}"),
         )
@@ -432,7 +466,7 @@ impl ChatView {
             format!("chat-ask-{ask_id}-submit"),
             label,
             self.can_confirm(),
-            |this, cx| this.confirm(cx),
+            CardClick::Next,
             cx,
         )
     }
@@ -533,11 +567,7 @@ impl ChatView {
                 .child(label)
                 .children(description)
                 .children(recorded.then(|| tagged(div(), format!("{name}:recorded"))))
-                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                    if !this.ignores_click(ask_id, event) {
-                        this.pick(number, window, cx)
-                    }
-                })),
+                .on_click(Self::on_card_click(ask_id, CardClick::Option(number), cx)),
             name,
         )
     }
@@ -636,11 +666,7 @@ impl ChatView {
                     format!("{name}-label:{label}"),
                 ))
                 // 伝播は止めない（ペインのクリックで入力欄にフォーカスを戻す）
-                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                    if !this.ignores_click(ask_id, event) {
-                        this.go_to_question(question, cx)
-                    }
-                })),
+                .on_click(Self::on_card_click(ask_id, CardClick::Tab(question), cx)),
             format!("{name}:{state}"),
         )
     }
@@ -737,7 +763,7 @@ impl ChatView {
             format!("{prefix}-finish"),
             "Submit",
             self.all_answered(),
-            |this, cx| this.finish(cx),
+            CardClick::Finish,
             cx,
         );
         vec![
@@ -753,13 +779,13 @@ impl ChatView {
         let ui = &self.colors;
         let tint = ui.agent_blocked;
         let prefix = format!("chat-ask-{ask_id}");
-        let tabbed = self.is_tabbed();
+        let tabbed = request.is_tabbed();
         let tabs = tabbed.then(|| self.render_question_tabs(ask_id, request.questions(), cx));
         let (content, shrinks) = match self.shown_question() {
             Some(ask) => {
                 let body = self.transcript.front_ask_body(self.ask_state.question);
-                // `questions` のリクエストでは header をタブに出すので、チップにしない
                 let shrinks = stacks_options(ask) || !body.is_empty();
+                // `questions` のリクエストでは header をタブに出すので、チップにしない
                 (
                     self.render_question(ask_id, ask, !tabbed, body, window, cx),
                     shrinks,

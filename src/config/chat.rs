@@ -543,7 +543,6 @@ mod tests {
         AskOption, DiffItem, TodoItem, TodoStatus, ToolCall, ToolStatus, UserMessage,
     };
 
-    /// `source` を評価した値で `parse` を呼ぶ。
     /// `questions` の無いリクエスト。
     fn parse_ask(value: &Value) -> Result<Ask, String> {
         parse_ask_request(value).map(|request| match request {
@@ -552,6 +551,7 @@ mod tests {
         })
     }
 
+    /// `source` を評価した値で `parse` を呼ぶ。
     fn with<T>(source: &str, parse: fn(&Value) -> Result<T, String>) -> Result<T, String> {
         let lua = Lua::new();
         let value: Value = lua.load(format!("return {source}")).eval().unwrap();

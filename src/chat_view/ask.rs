@@ -1,19 +1,57 @@
 //! リクエスト（`view:ask`）のカード: 選択肢を選ぶ・チェックする・メッセージを付けて答える操作と、
 //! カードの描画。
+//!
+//! `questions` のリクエストは question をタブで切り替える。option を選ぶとその question の答えを
+//! 記録して次の未回答へ進み、最後の Submit タブでまとめて答える。
 
 use gpui::{
-    AnyElement, Context, FontWeight, KeyDownEvent, ScrollHandle, SharedString, Window, div,
-    prelude::*, px, relative, rgb, svg,
+    AnyElement, ClickEvent, Context, FontWeight, KeyDownEvent, Keystroke, ScrollHandle,
+    SharedString, Window, div, prelude::*, px, relative, rgb, svg,
 };
 
 use super::{
-    ASK_BODY_MAX_HEIGHT, ASK_OPTIONS_MAX_HEIGHT, ASK_TINT, ChatView, SMALL, SMALLER,
+    ASK_BODY_MAX_HEIGHT, ASK_OPTIONS_MAX_HEIGHT, ASK_TINT, ChatView, ComposerMode, SMALL, SMALLER,
     TRANSCRIPT_PADDING, items,
 };
 use crate::chat::markdown::Block;
-use crate::chat::{Ask, AskChoice, AskId, AskOption, ChatEvent};
+use crate::chat::{Ask, AskAnswer, AskChoice, AskId, AskOption, AskRequest, ChatEvent};
 use crate::icons::Icon;
+use crate::tabs::prefix::same_key;
 use crate::ui::{tagged, with_alpha};
+
+/// タブのラベルの幅の上限（本文の文字の大きさの何倍か）。長い header は切り詰める。
+const TAB_MAX_WIDTH: f32 = 12.0;
+/// 表示中のタブに敷く色の濃さ。
+const TAB_TINT: f32 = 0.2;
+
+/// 表示中のリクエストへの答えかけ。表示中のリクエストが替わったら [`ChatView::reset_ask`] で
+/// 作り直す。
+#[derive(Debug, Default)]
+pub(super) struct AskState {
+    /// 表示中の question（0 始まり）。question の数と等しければ Submit タブ。
+    question: usize,
+    /// question ごとに記録した答え（`questions` のリクエストだけで使う）。
+    answers: Vec<Option<AskAnswer>>,
+    /// question ごとにチェックした option（1 始まり、昇順）。
+    checked: Vec<Vec<usize>>,
+}
+
+impl AskState {
+    fn new(questions: usize) -> Self {
+        Self {
+            question: 0,
+            answers: vec![None; questions],
+            checked: vec![Vec::new(); questions],
+        }
+    }
+}
+
+/// タブの移動。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Previous,
+    Next,
+}
 
 impl ChatView {
     /// 答えを待つ間（入力欄が使えないとき）に bubble で届いたキー。Enter と数字キーで答える。
@@ -27,13 +65,18 @@ impl ChatView {
         if keystroke.modifiers.modified() {
             return;
         }
-        // `multiple` のリクエストでは、押し続けたときのリピートでチェックを行き来させず、
-        // Enter で次のリクエストにまで答えない
-        if event.is_held && self.shows_checklist() {
+        // 押し続けたときのリピートでは、`multiple` のリクエストのチェックを行き来させず、Enter で
+        // 次のリクエストにまで答えない。`questions` のリクエストは選ぶと次の question へ進むので、
+        // 数字でも Enter でも記録も送信もしない（次の question や Submit タブに続けて答えない）
+        if event.is_held && (self.shows_checklist() || self.is_tabbed()) {
             return;
         }
         if keystroke.key == "enter" {
-            self.confirm(cx);
+            if self.on_submit_tab() {
+                self.finish(cx);
+            } else {
+                self.confirm(cx);
+            }
         } else if let Ok(option) = keystroke.key.parse::<usize>()
             && option >= 1
         {
@@ -42,16 +85,83 @@ impl ChatView {
         }
     }
 
-    /// 表示中の question（リクエストの番号と、その question）。
+    /// `questions` のリクエストの答えを待つ間、question を切り替えるキー（←→・Tab・Shift-Tab）。
+    /// 扱ったら true。メッセージを書いている間は入力欄のキーなので扱わない。
+    pub(super) fn question_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        if self.composer_mode != ComposerMode::Waiting || !self.is_tabbed() {
+            return false;
+        }
+        // key_char は比べず、修飾キーまで同じものだけ（alt-left や ctrl-tab は取らない）
+        let is = |text: &str| Keystroke::parse(text).is_ok_and(|key| same_key(keystroke, &key));
+        let step = if is("left") || is("shift-tab") {
+            Step::Previous
+        } else if is("right") || is("tab") {
+            Step::Next
+        } else {
+            return false;
+        };
+        let question = self.ask_state.question;
+        let question = match step {
+            Step::Previous => question.saturating_sub(1),
+            Step::Next => question + 1,
+        };
+        self.go_to_question(question, cx);
+        true
+    }
+
+    /// 表示中のリクエスト。
+    fn shown_request(&self) -> Option<(AskId, &AskRequest)> {
+        self.transcript.front_ask()
+    }
+
+    /// 表示中のリクエストが `questions` のリクエスト（タブで切り替える）か。
+    pub(super) fn is_tabbed(&self) -> bool {
+        self.shown_request()
+            .is_some_and(|(_, request)| matches!(request, AskRequest::Questions(_)))
+    }
+
+    /// 表示中のリクエストの question の数。
+    fn question_count(&self) -> usize {
+        self.shown_request()
+            .map_or(0, |(_, request)| request.questions().len())
+    }
+
+    /// `questions` のリクエストの Submit タブを表示しているか。
+    fn on_submit_tab(&self) -> bool {
+        self.is_tabbed() && self.ask_state.question >= self.question_count()
+    }
+
+    /// 表示中の question（リクエストの番号と、その question）。Submit タブでは `None`。
     pub(super) fn shown_question(&self) -> Option<(AskId, &Ask)> {
-        let (ask_id, request) = self.transcript.front_ask()?;
-        Some((ask_id, request.questions().first()?))
+        let (ask_id, request) = self.shown_request()?;
+        Some((ask_id, request.questions().get(self.ask_state.question)?))
+    }
+
+    /// 表示中のリクエストが替わった（答えた・取り消された・次が出た・切り離された）。
+    /// 書きかけのメッセージ、答えかけ、スクロールを捨てる（入力欄は呼ぶ側が `sync_composer` で
+    /// 合わせる）。
+    pub(super) fn reset_ask(&mut self) {
+        self.message_option = None;
+        self.ask_state = AskState::new(self.question_count());
+        self.reset_ask_scroll();
+    }
+
+    /// `questions` のリクエストの question `question`（0 始まり。question の数なら Submit タブ）に
+    /// 移る。範囲外なら端で止まる。メッセージを書いていれば捨てる（記録は変えない）。
+    pub(super) fn go_to_question(&mut self, question: usize, cx: &mut Context<Self>) {
+        let question = question.min(self.question_count());
+        if question != self.ask_state.question {
+            self.ask_state.question = question;
+            self.reset_ask_scroll();
+        }
+        self.leave_message(cx);
+        cx.notify();
     }
 
     /// 表示中のリクエストの `option`（1 始まり）を選ぶ。
     /// `multiple` のリクエストでは option のチェックを切り替える。
     pub(super) fn pick(&mut self, option: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((ask_id, ask)) = self.shown_question() else {
+        let Some((_, ask)) = self.shown_question() else {
             return;
         };
         let Some(picked) = option
@@ -61,7 +171,7 @@ impl ChatView {
             return;
         };
         if ask.multiple {
-            self.toggle_check(ask_id, option, cx);
+            self.toggle_check(option, cx);
         } else if picked.message {
             // 既にメッセージを書いているなら option を切り替えるだけ（書きかけはそのまま）
             let stacked = stacks_options(ask);
@@ -72,42 +182,55 @@ impl ChatView {
             self.sync_composer(cx);
             cx.notify();
         } else {
-            self.answer(AskChoice::One(option), None, cx);
+            self.record(AskChoice::One(option), None, cx);
         }
     }
 
-    /// `multiple` のリクエスト `ask` の `option` のチェックを切り替える（昇順を保つ）。
-    /// メッセージを書いている間は変えない（Esc でチェックリストに戻ってから）。
-    pub(super) fn toggle_check(&mut self, ask: AskId, option: usize, cx: &mut Context<Self>) {
+    /// 表示中の `multiple` の question の `option` のチェックを切り替える（昇順を保つ）。
+    /// メッセージを書いている間は変えない（Esc でチェックリストに戻ってから）。`questions` の
+    /// リクエストでは、記録した答えを消す（もう一度確定する）。
+    pub(super) fn toggle_check(&mut self, option: usize, cx: &mut Context<Self>) {
         if self.message_option.is_some() {
             return;
         }
-        let mut checked = self.checked_options().to_vec();
+        let question = self.ask_state.question;
+        let Some(checked) = self.ask_state.checked.get_mut(question) else {
+            return;
+        };
         match checked.binary_search(&option) {
             Ok(index) => {
                 checked.remove(index);
             }
             Err(index) => checked.insert(index, option),
         }
-        self.checked = Some((ask, checked));
+        if let Some(answer) = self.ask_state.answers.get_mut(question) {
+            *answer = None;
+        }
         cx.notify();
     }
 
-    /// 表示中のリクエストが `multiple`（チェックリスト）か。
+    /// 表示中の question が `multiple`（チェックリスト）か。
     pub(super) fn shows_checklist(&self) -> bool {
         self.shown_question().is_some_and(|(_, ask)| ask.multiple)
     }
 
-    /// 表示中の `multiple` のリクエストでチェックしている option（昇順）。答えた・取り消された
-    /// リクエストのチェックは、番号が違うので残っていても使わない。
+    /// 表示中の question でチェックしている option（昇順）。
     pub(super) fn checked_options(&self) -> &[usize] {
-        match (&self.checked, self.shown_question()) {
-            (Some((ask, checked)), Some((shown, _))) if *ask == shown => checked,
-            _ => &[],
-        }
+        self.ask_state
+            .checked
+            .get(self.ask_state.question)
+            .map_or(&[], Vec::as_slice)
     }
 
-    /// `multiple` のリクエストを送れるか（答えを待つ間の Enter とカードの送信ボタン）。
+    /// 表示中の question に記録した答え（`questions` のリクエストだけ）。
+    fn recorded(&self) -> Option<&AskAnswer> {
+        self.ask_state
+            .answers
+            .get(self.ask_state.question)
+            .and_then(Option::as_ref)
+    }
+
+    /// `multiple` の question を確定できるか（答えを待つ間の Enter とカードの確定ボタン）。
     /// チェックがあり、メッセージを書いていないとき。
     pub(super) fn can_confirm(&self) -> bool {
         self.shows_checklist()
@@ -115,7 +238,7 @@ impl ChatView {
             && self.message_option.is_none()
     }
 
-    /// `multiple` のリクエストにチェックした option で答える。チェックした中に message の option が
+    /// `multiple` の question をチェックした option で確定する。チェックした中に message の option が
     /// あれば、先にメッセージを聞く（入力欄の Enter で答える）。
     pub(super) fn confirm(&mut self, cx: &mut Context<Self>) {
         if !self.can_confirm() {
@@ -135,30 +258,66 @@ impl ChatView {
                 self.sync_composer(cx);
                 cx.notify();
             }
-            None => self.answer(AskChoice::Many(checked.to_vec()), None, cx),
+            None => self.record(AskChoice::Many(checked.to_vec()), None, cx),
         }
     }
 
-    pub(super) fn answer(
+    /// 表示中の question の答えが決まった。`questions` の無いリクエストならそのまま答え、
+    /// `questions` のリクエストなら記録して次の未回答の question（無ければ Submit タブ）へ進む。
+    pub(super) fn record(
         &mut self,
         choice: AskChoice,
         message: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ask) = self.transcript.answer() {
-            cx.emit(ChatEvent::Answer {
-                ask,
-                choice,
-                message,
-            });
+        if !self.is_tabbed() {
+            if let Some(ask) = self.transcript.answer() {
+                cx.emit(ChatEvent::Answer {
+                    ask,
+                    choice,
+                    message,
+                });
+            }
+            self.reset_ask();
+            self.sync_composer(cx);
+            cx.notify();
+            return;
         }
-        self.reset_ask_scroll();
-        self.leave_message(cx);
+        let question = self.ask_state.question;
+        if let Some(answer) = self.ask_state.answers.get_mut(question) {
+            *answer = Some(AskAnswer { choice, message });
+        }
+        // 今の次から末尾まで、続けて先頭から今の手前まで
+        let count = self.ask_state.answers.len();
+        let next = (1..count)
+            .map(|offset| (question + offset) % count)
+            .find(|&index| self.ask_state.answers[index].is_none())
+            .unwrap_or(count);
+        self.go_to_question(next, cx);
+    }
+
+    /// `questions` のリクエストに答えたか（全 question に記録があるか）。
+    fn all_answered(&self) -> bool {
+        self.is_tabbed() && self.ask_state.answers.iter().all(Option::is_some)
+    }
+
+    /// `questions` のリクエストに、記録した答えでまとめて答える（Submit タブの Enter とボタン）。
+    /// 未回答の question があれば何もしない。
+    fn finish(&mut self, cx: &mut Context<Self>) {
+        if !self.on_submit_tab() || !self.all_answered() {
+            return;
+        }
+        let answers = self.ask_state.answers.iter().flatten().cloned().collect();
+        if let Some(ask) = self.transcript.answer() {
+            cx.emit(ChatEvent::AnswerQuestions { ask, answers });
+        }
+        self.reset_ask();
+        self.sync_composer(cx);
         cx.notify();
     }
 
-    /// メッセージを書いているとき、それを付けて答える option。1 つだけ選ぶリクエストではメッセージを
-    /// 書いている option、`multiple` のリクエストではチェックした option すべて。
+    /// メッセージを書いているとき、それを付けて答える option。1 つだけ選ぶ question ではメッセージを
+    /// 書いている option、`multiple` の question ではチェックした option すべて。
     pub(super) fn message_choice(&self) -> Option<AskChoice> {
         let option = self.message_option?;
         Some(if self.shows_checklist() {
@@ -192,7 +351,7 @@ impl ChatView {
         });
     }
 
-    /// 次に出すリクエストの選択肢と body を先頭から見せる。
+    /// 次に出すリクエストや question の選択肢と body（Submit タブの一覧）を先頭から見せる。
     pub(super) fn reset_ask_scroll(&mut self) {
         self.ask_scroll = ScrollHandle::new();
         self.ask_body_scroll = ScrollHandle::new();
@@ -204,15 +363,23 @@ impl ChatView {
         self.sync_composer(cx);
     }
 
-    /// `multiple` のリクエストのカードの送信ボタン。送れない間は無効。
-    pub(super) fn render_ask_submit(
+    /// `questions` のリクエストで、ダブルクリックの 2 回目か。1 回目で次の question や Submit タブに
+    /// 移った後の同じ位置のクリックで、続けて答えない。
+    fn repeated_click(&self, event: &ClickEvent) -> bool {
+        self.is_tabbed() && event.click_count() > 1
+    }
+
+    /// カードの主ボタン（チェックリストの確定と、Submit タブの送信）。押せない間は無効。
+    fn render_ask_button(
         &self,
-        prefix: &str,
-        tint: u32,
+        name: String,
+        label: &'static str,
+        enabled: bool,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let ui = &self.colors;
-        let enabled = self.can_confirm();
+        let tint = ui.agent_blocked;
         let state = if enabled { "enabled" } else { "disabled" };
         let (background, border, foreground) = if enabled {
             (tint, tint, ui.raised_background)
@@ -225,8 +392,9 @@ impl ChatView {
         };
         tagged(
             div()
-                .id(SharedString::from(format!("{prefix}-submit")))
+                .id(SharedString::from(name.clone()))
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap(px(8.0))
                 .h(px(30.0))
@@ -237,7 +405,7 @@ impl ChatView {
                 .bg(rgb(background))
                 .text_color(rgb(foreground))
                 .text_size(px(self.font_size * SMALL))
-                .child("Submit")
+                .child(tagged(div().child(label), format!("{name}-label:{label}")))
                 .child(
                     div()
                         .font_family(self.mono.clone())
@@ -245,15 +413,35 @@ impl ChatView {
                         .child("Enter"),
                 )
                 .when(enabled, |button| {
-                    button
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)))
+                    button.cursor_pointer().on_click(cx.listener(
+                        move |this, event: &ClickEvent, _, cx| {
+                            if !this.repeated_click(event) {
+                                on_click(this, cx);
+                            }
+                        },
+                    ))
                 }),
-            format!("{prefix}-submit:{state}"),
+            format!("{name}:{state}"),
         )
     }
 
-    /// リクエストの選択肢 1 つ分のボタン。1 段目に label と番号（`multiple` のリクエストでは
+    /// `multiple` の question の確定ボタン。`questions` のリクエストでは次へ進むので「Next」。
+    pub(super) fn render_ask_submit(
+        &self,
+        prefix: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let label = if self.is_tabbed() { "Next" } else { "Submit" };
+        self.render_ask_button(
+            format!("{prefix}-submit"),
+            label,
+            self.can_confirm(),
+            |this, cx| this.confirm(cx),
+            cx,
+        )
+    }
+
+    /// リクエストの選択肢 1 つ分のボタン。1 段目に label と番号（`multiple` の question では
     /// 先頭にチェックボックス）、2 段目に説明。
     pub(super) fn render_ask_option(
         &self,
@@ -266,13 +454,20 @@ impl ChatView {
         let ui = &self.colors;
         let tint = ui.agent_blocked;
         let is_checked = self.checked_options().contains(&number);
+        // 記録した option（`questions` のリクエストで戻ったとき）。メッセージを書いている間は、
+        // 書いている option のほうを出す
+        let recorded = !ask.multiple
+            && self.message_option.is_none()
+            && self
+                .recorded()
+                .is_some_and(|answer| answer.choice == AskChoice::One(number));
         let selected = if ask.multiple {
             is_checked
         } else {
-            self.message_option == Some(number)
+            self.message_option == Some(number) || recorded
         };
         let name = format!("{prefix}-option-{number}");
-        // `multiple` のリクエストでは先頭にチェックボックスを出す
+        // `multiple` の question では先頭にチェックボックスを出す
         let check_box = ask.multiple.then(|| {
             let state = if is_checked { "checked" } else { "unchecked" };
             div()
@@ -341,7 +536,12 @@ impl ChatView {
                 .when(clickable, |option| option.cursor_pointer())
                 .child(label)
                 .children(description)
-                .on_click(cx.listener(move |this, _, window, cx| this.pick(number, window, cx))),
+                .children(recorded.then(|| tagged(div(), format!("{name}:recorded"))))
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if !this.repeated_click(event) {
+                        this.pick(number, window, cx)
+                    }
+                })),
             name,
         )
     }
@@ -370,31 +570,297 @@ impl ChatView {
         .into_any_element()
     }
 
-    pub(super) fn render_ask(
+    /// `questions` のリクエストのタブ 1 つ。`question` は 0 始まりで、question の数なら Submit タブ。
+    fn render_question_tab(
         &self,
-        ask_id: AskId,
-        ask: &Ask,
-        body: &[Block],
-        window: &Window,
+        prefix: &str,
+        question: usize,
+        label: String,
+        state: &str,
+        answered: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let ui = &self.colors;
+        let tint = ui.agent_blocked;
+        let current = question == self.ask_state.question;
+        let name = if question == self.question_count() {
+            format!("{prefix}-tab-submit")
+        } else {
+            format!("{prefix}-tab-{}", question + 1)
+        };
+        tagged(
+            div()
+                .id(SharedString::from(name.clone()))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.0))
+                .max_w(px(self.font_size * TAB_MAX_WIDTH))
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(if current { tint } else { ui.strong_border }))
+                .bg(if current {
+                    with_alpha(tint, TAB_TINT)
+                } else {
+                    rgb(ui.raised_background)
+                })
+                .text_size(px(self.font_size * SMALL))
+                .when(!current, |tab| tab.text_color(rgb(ui.inactive_foreground)))
+                .cursor_pointer()
+                .children(answered.then(|| {
+                    svg()
+                        .path(Icon::Check.path())
+                        .flex_none()
+                        .size(px(12.0))
+                        .text_color(rgb(tint))
+                }))
+                .child(tagged(
+                    div().min_w(px(0.0)).truncate().child(label.clone()),
+                    format!("{name}-label:{label}"),
+                ))
+                // 伝播は止めない（ペインのクリックで入力欄にフォーカスを戻す）
+                .on_click(cx.listener(move |this, _, _, cx| this.go_to_question(question, cx))),
+            format!("{name}:{state}"),
+        )
+    }
+
+    /// `questions` のリクエストのタブの行。各 question の header（無ければ番号）と Submit。
+    fn render_question_tabs(
+        &self,
+        prefix: &str,
+        questions: &[Ask],
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let tabs = questions
+            .iter()
+            .enumerate()
+            .map(|(index, question)| {
+                let label = question
+                    .header
+                    .clone()
+                    .unwrap_or_else(|| (index + 1).to_string());
+                let answered = self
+                    .ask_state
+                    .answers
+                    .get(index)
+                    .is_some_and(Option::is_some);
+                let state = match (index == self.ask_state.question, answered) {
+                    (true, false) => "current",
+                    (true, true) => "current-answered",
+                    (false, true) => "answered",
+                    (false, false) => "unanswered",
+                };
+                self.render_question_tab(prefix, index, label, state, answered, cx)
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        let submit_state = if self.on_submit_tab() {
+            "current"
+        } else {
+            "other"
+        };
+        let submit = self.render_question_tab(
+            prefix,
+            questions.len(),
+            "Submit".into(),
+            submit_state,
+            false,
+            cx,
+        );
+        div()
+            .flex()
+            .flex_wrap()
+            .flex_none()
+            .gap(px(6.0))
+            .children(tabs)
+            .child(submit)
+            .into_any_element()
+    }
+
+    /// 記録した答えの文: option の label（複数なら `, ` でつなぐ）と、あればメッセージ。
+    fn answer_text(question: &Ask, answer: &AskAnswer) -> String {
+        let options = match &answer.choice {
+            AskChoice::One(option) => std::slice::from_ref(option),
+            AskChoice::Many(options) => options.as_slice(),
+        };
+        let labels = options
+            .iter()
+            .filter_map(|option| question.options.get(option - 1))
+            .map(|option| option.label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        match &answer.message {
+            Some(message) => format!("{labels} — {message}"),
+            None => labels,
+        }
+    }
+
+    /// Submit タブ: question ごとの答えの一覧と送信ボタン。一覧は長ければカードの中でスクロールする。
+    fn render_submit_tab(
+        &self,
+        prefix: &str,
+        questions: &[Ask],
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let ui = &self.colors;
+        let small = px(self.font_size * SMALL);
+        let rows = questions.iter().enumerate().map(|(index, question)| {
+            let number = index + 1;
+            let label = question
+                .header
+                .clone()
+                .unwrap_or_else(|| number.to_string());
+            let answer = self.ask_state.answers.get(index).and_then(Option::as_ref);
+            let text = answer.map_or_else(
+                || "Not answered".to_string(),
+                |answer| Self::answer_text(question, answer),
+            );
+            tagged(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w(relative(0.3))
+                                    .truncate()
+                                    .text_size(small)
+                                    .text_color(rgb(ui.inactive_foreground))
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(question.title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(small)
+                            .when(answer.is_none(), |row| {
+                                row.text_color(rgb(ui.inactive_foreground))
+                            })
+                            .child(text.clone()),
+                    ),
+                format!("{prefix}-summary-{number}:{text}"),
+            )
+        });
+        let name = format!("{prefix}-summary");
+        let summary = tagged(
+            div()
+                .id(SharedString::from(name.clone()))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .max_h(px(self.font_size * ASK_BODY_MAX_HEIGHT))
+                .overflow_y_scroll()
+                .track_scroll(&self.ask_body_scroll)
+                .children(rows),
+            name,
+        );
+        let button = self.render_ask_button(
+            format!("{prefix}-finish"),
+            "Submit",
+            self.all_answered(),
+            |this, cx| this.finish(cx),
+            cx,
+        );
+        vec![
+            summary.into_any_element(),
+            div().flex().flex_none().child(button).into_any_element(),
+        ]
+    }
+
+    /// 表示中のリクエストのカード。`questions` のリクエストなら先頭にタブの行を出し、表示中の
+    /// question か Submit タブを描く。
+    pub(super) fn render_ask(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (ask_id, request) = self.shown_request()?;
         let ui = &self.colors;
         let tint = ui.agent_blocked;
         let prefix = format!("chat-ask-{ask_id}");
+        let tabbed = self.is_tabbed();
+        let tabs = tabbed.then(|| self.render_question_tabs(&prefix, request.questions(), cx));
+        let (content, shrinks) = match self.shown_question() {
+            Some((_, ask)) => {
+                let body = self.transcript.front_ask_body(self.ask_state.question);
+                // `questions` のリクエストでは header をタブに出すので、チップにしない
+                let shrinks = stacks_options(ask) || !body.is_empty();
+                (
+                    self.render_question(&prefix, ask, !tabbed, body, window, cx),
+                    shrinks,
+                )
+            }
+            None => (
+                self.render_submit_tab(&prefix, request.questions(), cx),
+                true,
+            ),
+        };
+        Some(
+            tagged(
+                div()
+                    .flex()
+                    .flex_col()
+                    // 縦に並べた列や body（Submit タブの一覧）が縮めるよう、カードも中身より小さく
+                    // なれるようにする。どちらも無ければ横並びのボタンは縮められないので縮めない（中身が
+                    // 枠からはみ出さない）。body があれば縮むのは body（縦の列もあれば列も）で、横並びの
+                    // ボタンは、body が 0 まで縮んでも足りない低いペインでは枠からはみ出す。タブの行の
+                    // あるカードも縮め、タブが多くても入力欄を押し出さない
+                    .when(shrinks || tabbed, |card| card.min_h(px(0.0)))
+                    .gap(px(10.0))
+                    .mx(px(TRANSCRIPT_PADDING))
+                    .mb(px(10.0))
+                    .p(px(14.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(rgb(tint))
+                    .bg(with_alpha(tint, ASK_TINT))
+                    .children(tabs)
+                    .children(content)
+                    .children(
+                        self.message_option
+                            .map(|option| tagged(div(), format!("{prefix}-message:{option}"))),
+                    )
+                    // テストで色を確かめるための目印
+                    .child(tagged(div(), format!("{prefix}-tint:#{tint:06x}"))),
+                prefix,
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// question 1 つ分の中身: header のチップ（`header_chip` のとき）、タイトルの行、入力、説明、
+    /// body、選択肢と確定ボタン。
+    fn render_question(
+        &self,
+        prefix: &str,
+        ask: &Ask,
+        header_chip: bool,
+        body: &[Block],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let ui = &self.colors;
+        let tint = ui.agent_blocked;
         let small = px(self.font_size * SMALL);
         let stacked = stacks_options(ask);
-        let has_body = !body.is_empty();
-        let body_element = has_body.then(|| self.render_ask_body(&prefix, body, window));
+        let body_element = (!body.is_empty()).then(|| self.render_ask_body(prefix, body, window));
         let options = ask
             .options
             .iter()
             .enumerate()
-            .map(|(index, option)| self.render_ask_option(&prefix, index + 1, option, ask, cx))
+            .map(|(index, option)| self.render_ask_option(prefix, index + 1, option, ask, cx))
             .collect::<Vec<_>>();
-        let submit = ask
-            .multiple
-            .then(|| self.render_ask_submit(&prefix, tint, cx));
-        // 送信ボタンは、横並びなら選択肢に続けて置き、縦に並べてスクロールする列なら列の外（下）に
+        let submit = ask.multiple.then(|| self.render_ask_submit(prefix, cx));
+        // 確定ボタンは、横並びなら選択肢に続けて置き、縦に並べてスクロールする列なら列の外（下）に
         // 置いて、スクロールしなくても見えるようにする
         let (submit_in_row, submit_below) = if stacked {
             (None, submit)
@@ -423,95 +889,84 @@ impl ChatView {
         } else {
             options.flex_wrap().into_any_element()
         };
-        tagged(
+        // header はタイトルの行の上に、自分の行で出す（タイトルと幅を取り合わない）。
+        // 長ければカードの幅で 1 行に切り詰める
+        let header = ask.header.as_ref().filter(|_| header_chip).map(|header| {
             div()
                 .flex()
-                .flex_col()
-                // 縦に並べた列や body が縮めるよう、カードも中身より小さくなれるようにする。
-                // どちらも無ければ横並びのボタンは縮められないので縮めない（中身が枠からはみ出さ
-                // ない）。body があれば縮むのは body（縦の列もあれば列も）で、横並びのボタンは、body が
-                // 0 まで縮んでも足りない低いペインでは枠からはみ出す
-                .when(stacked || has_body, |card| card.min_h(px(0.0)))
+                .child(tagged(
+                    self.chip().truncate().child(header.clone()),
+                    format!("{prefix}-header:{header}"),
+                ))
+                .into_any_element()
+        });
+        let title = tagged(
+            div()
+                .flex()
+                .items_center()
                 .gap(px(10.0))
-                .mx(px(TRANSCRIPT_PADDING))
-                .mb(px(10.0))
-                .p(px(14.0))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(rgb(tint))
-                .bg(with_alpha(tint, ASK_TINT))
-                // header はタイトルの行の上に、自分の行で出す（タイトルと幅を取り合わない）。
-                // 長ければカードの幅で 1 行に切り詰める
-                .children(ask.header.as_ref().map(|header| {
-                    div().flex().child(tagged(
-                        self.chip().truncate().child(header.clone()),
-                        format!("{prefix}-header:{header}"),
-                    ))
-                }))
+                .child(
+                    svg()
+                        .path(Icon::Alert.path())
+                        .flex_none()
+                        .size(px(16.0))
+                        .text_color(rgb(tint)),
+                )
+                // 残りの幅を取って tool を右端に寄せ、長ければ折り返す（文字は折り返さない
+                // 幅より縮まないので、`min_w(0)` で縮められるようにする）。tool は縮めず、
+                // 長ければ行の 3 割で切り詰めて、タイトルの幅を残す
                 .child(tagged(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            svg()
-                                .path(Icon::Alert.path())
-                                .flex_none()
-                                .size(px(16.0))
-                                .text_color(rgb(tint)),
-                        )
-                        // 残りの幅を取って tool を右端に寄せ、長ければ折り返す（文字は折り返さない
-                        // 幅より縮まないので、`min_w(0)` で縮められるようにする）。tool は縮めず、
-                        // 長ければ行の 3 割で切り詰めて、タイトルの幅を残す
-                        .child(tagged(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(ask.title.clone()),
-                            format!("{prefix}-title-text"),
-                        ))
-                        .children(ask.tool.as_ref().map(|tool| {
-                            tagged(
-                                div()
-                                    .flex_none()
-                                    .max_w(relative(0.3))
-                                    .truncate()
-                                    .text_size(small)
-                                    .text_color(rgb(ui.inactive_foreground))
-                                    .child(tool.clone()),
-                                format!("{prefix}-tool:{tool}"),
-                            )
-                        })),
-                    format!("{prefix}-title"),
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(ask.title.clone()),
+                    format!("{prefix}-title-text"),
                 ))
-                .children(ask.input.as_ref().map(|input| {
-                    tagged(
-                        self.prose().code_block(input, self.font_size * SMALL),
-                        format!("{prefix}-input"),
-                    )
-                }))
-                .children(ask.description.clone().map(|description| {
+                .children(ask.tool.as_ref().map(|tool| {
                     tagged(
                         div()
+                            .flex_none()
+                            .max_w(relative(0.3))
+                            .truncate()
                             .text_size(small)
                             .text_color(rgb(ui.inactive_foreground))
-                            .child(description),
-                        format!("{prefix}-description"),
+                            .child(tool.clone()),
+                        format!("{prefix}-tool:{tool}"),
                     )
-                }))
-                .children(body_element)
-                .child(options)
-                .children(submit_below.map(|submit| div().flex().flex_none().child(submit)))
-                .children(
-                    self.message_option
-                        .map(|option| tagged(div(), format!("{prefix}-message:{option}"))),
-                )
-                // テストで色を確かめるための目印
-                .child(tagged(div(), format!("{prefix}-tint:#{tint:06x}"))),
-            prefix.clone(),
+                })),
+            format!("{prefix}-title"),
         )
-        .into_any_element()
+        .into_any_element();
+        let input = ask.input.as_ref().map(|input| {
+            tagged(
+                self.prose().code_block(input, self.font_size * SMALL),
+                format!("{prefix}-input"),
+            )
+            .into_any_element()
+        });
+        let description = ask.description.clone().map(|description| {
+            tagged(
+                div()
+                    .text_size(small)
+                    .text_color(rgb(ui.inactive_foreground))
+                    .child(description),
+                format!("{prefix}-description"),
+            )
+            .into_any_element()
+        });
+        header
+            .into_iter()
+            .chain([title])
+            .chain(input)
+            .chain(description)
+            .chain(body_element)
+            .chain([options])
+            .chain(
+                submit_below
+                    .map(|submit| div().flex().flex_none().child(submit).into_any_element()),
+            )
+            .collect()
     }
 }
 

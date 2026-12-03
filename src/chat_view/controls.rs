@@ -215,6 +215,8 @@ impl ChatView {
     /// 入力欄より先に受け取るキー（capture）。
     ///
     /// - 変換中: メニューを閉じるだけで、キーは IME（入力欄）へ（Esc も止めない）
+    /// - `questions` のリクエストの答えを待つ間（メニューが閉じているとき）: ←→・Tab・Shift-Tab で
+    ///   question を切り替える。ドロップダウンのキーより先に取る
     /// - ドロップダウンの `key`: そのメニューを開閉する。`cycle_key`: 次の option を選ぶ
     /// - メニューが開いているとき: ↑↓ で行を選び、Enter で決め、Esc・Tab で閉じる。ほかのキーはメニューを
     ///   閉じて伝播させる（文字は入力欄へ、数字はリクエストの option へ）
@@ -232,6 +234,10 @@ impl ChatView {
             return;
         }
         let keystroke = &event.keystroke;
+        if self.menu.is_none() && self.question_key(keystroke, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if let Some(id) = self.dropdown_for_key(keystroke, |dropdown| dropdown.key.as_deref()) {
             cx.stop_propagation();
             self.toggle_dropdown(&id, cx);

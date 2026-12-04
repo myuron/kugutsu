@@ -47,6 +47,10 @@ If you use [direnv](https://direnv.net/), run `direnv allow` once and you can dr
 
 Inside the devShell, `KUGUTSU_CONFIG` points to `examples/config/kugutsu/init.lua`, so `cargo run` reads that file instead of your own `init.lua`. The `examples` directory is ignored by Git: create the file there to try out settings locally. Without it, every option keeps its default.
 
+#### Compiler cache (optional)
+
+The devShell also contains [kache](https://github.com/kunobi-ninja/kache), an optional compiler cache that makes the first build in a new git worktree much faster. It is off by default; see [CONTRIBUTING.md](CONTRIBUTING.md#compiler-cache-kache-optional) for how to turn it on.
+
 ## Default Keybind
 
 Kugutsu uses a tmux-style prefix key. Press the prefix `Ctrl-b`, then press one of the keys below. While the prefix is pressed, the keys that can follow it are listed above the status line. The keys are the same on macOS: the prefix is `Ctrl-b`, not `Cmd-b`.

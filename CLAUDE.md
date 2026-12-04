@@ -20,6 +20,8 @@
   - `nix develop --command cargo clippy --all-targets --locked -- -D warnings`
   - `nix develop --command cargo test --all-targets --locked`
   - `nix flake check`（treefmt を含む）と `nix build`（サンドボックス内でテストも実行する）
+- devShell のコンパイラキャッシュ kache は opt-in で、使うかは開発者が決める（使い方は CONTRIBUTING.md）。Claude は `RUSTC_WRAPPER` を設定しない、`kache init` を実行しない、`.envrc` に書かない
+  - 古いコミットのビルドが ``could not execute process `kache rustc -vV` `` で失敗したら（kache を devShell に入れる前のコミット）、`RUSTC_WRAPPER= nix develop --command cargo ...` で実行する
 - Claude Code の hooks（`.claude/settings.json`）で次のチェックが自動で走る
   - ファイルを編集すると、`.rs` は rustfmt、`.nix` は `nix fmt` で整形される
   - 作業を終えるとき、Rust 関係の変更があれば clippy と test が走る。失敗したら直してから終える

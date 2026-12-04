@@ -64,6 +64,9 @@
                 packages = [
                   pkgs.rust-bin.stable.latest.default
                   pkgs.git
+                  # worktree 間で共有するコンパイラキャッシュ。opt-in で、RUSTC_WRAPPER=kache を設定したときだけ使う
+                  # （使い方は CONTRIBUTING.md）
+                  pkgs.kache
                 ]
                 ++ gpuiDeps.nativeBuildInputs;
                 buildInputs = gpuiDeps.buildInputs;

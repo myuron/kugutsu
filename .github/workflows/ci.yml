@@ -45,6 +45,42 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
+      # kache が devShell に入っていて opt-in（devShell が cargo のラッパーを設定しない）であることと、
+      # CONTRIBUTING.md に書いた kache のコマンド・設定キー・環境変数が devShell の kache にあることを確かめる。
+      # CONTRIBUTING.md は paths-ignore（**/*.md）に当たり、それだけを変える PR では CI が動かないので、
+      # このステップは CONTRIBUTING.md を読まず、確かめる対象をここに書き写している。
+      # CONTRIBUTING.md の kache のコマンド・設定・環境変数を変えたら、下の一覧も同じ形に直す。
+      # ラッパーは環境変数だけを見る（.cargo/config.toml の build.rustc-wrapper は見ない）。
+      # opt-in した手元の環境では必ず失敗するので、CLAUDE.md の「CI と同じチェック」には入れない。
+      # 既定で有効にするときは、このステップを消す
+      - name: kache opt-in check
+        run: |
+          nix develop --command bash -c '
+            set -euo pipefail
+            for var in RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER; do
+              if [ -n "${!var-}" ]; then
+                echo "the devShell sets $var=${!var}, but kache must stay opt-in" >&2
+                exit 1
+              fi
+            done
+            kache --version
+            # CONTRIBUTING.md のコマンド（そのままの形に --help を付けて、存在しないサブコマンド・フラグで失敗させる）
+            kache stats --last-build --help >/dev/null
+            kache explain --help >/dev/null
+            kache daemon stop --help >/dev/null
+            kache clean --cache --yes --help >/dev/null
+            # CONTRIBUTING.md の `kache config set --global <キー> <値>`。書き込み先を使い捨てのファイルに替えて実行する（知らないキーは失敗する）
+            scratch=$(mktemp)
+            kache config set --file "$scratch" cache.auto_clean_orphaned_targets false
+            kache config set --file "$scratch" cache.auto_clean_unused_units_days 0
+            kache config set --file "$scratch" cache.auto_share_target_files false
+            kache config set --file "$scratch" cache.seed_new_targets false
+            # CONTRIBUTING.md の環境変数
+            engine=$(command -v kache-engine)
+            for var in KACHE_CACHE_DIR KACHE_MAX_SIZE; do
+              grep -qaF "$var" "$engine" || { echo "kache does not know $var" >&2; exit 1; }
+            done
+          '
       - name: fmt
         run: nix develop --command cargo fmt --all --check
       - name: clippy

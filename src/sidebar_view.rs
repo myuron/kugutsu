@@ -427,7 +427,6 @@ fn tabular<E: Styled>(mut element: E) -> E {
 mod tests {
     use super::*;
     use crate::icons::Icon;
-    use crate::theme::Theme;
     use crate::workspace_view::{SIDEBAR_WIDTH, TEXT_MD};
 
     #[test]
@@ -461,6 +460,12 @@ mod tests {
         theme.ui.chart_highlight = 0x200003;
         theme.ui.inactive_foreground = 0x200004;
         theme
+    }
+
+    #[test]
+    fn line_breaks_become_spaces() {
+        assert_eq!(one_line("a\r\nb\rc\nd"), "a b c d");
+        assert_eq!(one_line("cargo test"), "cargo test");
     }
 
     #[test]
@@ -710,7 +715,7 @@ mod tests {
         // label と time は縮まない
         assert_eq!(labels[1].size.width, bounds(cx, "5-label").size.width);
         assert_eq!(time.size.width, bounds(cx, "5-time").size.width);
-        assert!(time.right() <= px(SIDEBAR_WIDTH));
+        assert_eq!(time.right(), bounds(cx, "1-events").right());
     }
 
     #[gpui::test]

@@ -46,7 +46,7 @@ pub enum Item {
 }
 
 /// `event` の項目。連続する event はラベルの列を共有する。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Event {
     pub label: String,
     pub text: Option<String>,

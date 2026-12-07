@@ -78,20 +78,15 @@ pub fn render_section(theme: &Theme, section: &Section) -> gpui::Div {
 fn render_items(theme: &Theme, items: &[Item], prefix: &str) -> Vec<AnyElement> {
     let mut first = 1;
     items
-        .chunk_by(|a, b| matches!((a, b), (Item::Event(_), Item::Event(_))))
+        .chunk_by(|a, b| as_event(a).is_some() && as_event(b).is_some())
         .map(|chunk| {
-            let element = match chunk {
-                [Item::Event(_), ..] => {
-                    let events: Vec<_> = chunk
-                        .iter()
-                        .filter_map(|item| match item {
-                            Item::Event(event) => Some(event),
-                            _ => None,
-                        })
-                        .collect();
-                    render_events(theme, &events, prefix, first).into_any_element()
-                }
-                _ => render_item(theme, &chunk[0], format!("{prefix}-{first}")),
+            let events: Vec<_> = chunk.iter().filter_map(as_event).collect();
+            let element = if events.is_empty() {
+                // event でない項目は 1 つずつの塊になる
+                debug_assert_eq!(chunk.len(), 1);
+                render_item(theme, &chunk[0], format!("{prefix}-{first}"))
+            } else {
+                render_events(theme, &events, prefix, first).into_any_element()
             };
             first += chunk.len();
             element
@@ -99,6 +94,14 @@ fn render_items(theme: &Theme, items: &[Item], prefix: &str) -> Vec<AnyElement> 
         .collect()
 }
 
+fn as_event(item: &Item) -> Option<&Event> {
+    match item {
+        Item::Event(event) => Some(event),
+        _ => None,
+    }
+}
+
+/// event 以外の項目。event は [`render_events`] でまとめて描くので渡さない。
 fn render_item(theme: &Theme, item: &Item, selector: String) -> AnyElement {
     let ui = &theme.ui;
     let element = match item {
@@ -272,7 +275,7 @@ fn render_events(theme: &Theme, events: &[&Event], prefix: &str, first: usize) -
             .top(px(index as f32 * EVENT_ROW_HEIGHT))
             .h(px(EVENT_ROW_HEIGHT))
     });
-    let icons = events.iter().any(|event| event.icon.is_some()).then(|| {
+    let icon_column = events.iter().any(|event| event.icon.is_some()).then(|| {
         div()
             .flex()
             .flex_col()
@@ -303,7 +306,7 @@ fn render_events(theme: &Theme, events: &[&Event], prefix: &str, first: usize) -
                 .truncate()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(ui.foreground))
-                .child(event.label.clone()),
+                .child(one_line(&event.label)),
         )
     });
     let texts = events.iter().enumerate().map(|(index, event)| {
@@ -316,10 +319,10 @@ fn render_events(theme: &Theme, events: &[&Event], prefix: &str, first: usize) -
                     .min_w(px(0.0))
                     .truncate()
                     .text_color(rgb(ui.inactive_foreground))
-                    .child(text.clone())
+                    .child(one_line(text))
             }))
     });
-    let times = events.iter().any(|event| event.time.is_some()).then(|| {
+    let time_column = events.iter().any(|event| event.time.is_some()).then(|| {
         div()
             .flex()
             .flex_col()
@@ -332,7 +335,7 @@ fn render_events(theme: &Theme, events: &[&Event], prefix: &str, first: usize) -
                         .debug_selector(move || selector)
                         .whitespace_nowrap()
                         .text_color(rgb(ui.inactive_foreground))
-                        .child(time.clone())
+                        .child(one_line(time))
                 }))
             }))
     });
@@ -346,7 +349,7 @@ fn render_events(theme: &Theme, events: &[&Event], prefix: &str, first: usize) -
         .gap(px(BAR_COLUMN_GAP))
         .text_size(px(TEXT_SM))
         .children(rows)
-        .children(icons)
+        .children(icon_column)
         .child(
             div()
                 .flex()
@@ -363,7 +366,13 @@ fn render_events(theme: &Theme, events: &[&Event], prefix: &str, first: usize) -
                 .min_w(px(0.0))
                 .children(texts),
         )
-        .children(times)
+        .children(time_column)
+}
+
+/// 改行を空白にした 1 行の文字列。gpui は nowrap でも改行で行を分けるので、
+/// そのまま描くと行の高さを超えて隣の行に重なる。
+fn one_line(text: &str) -> String {
+    text.replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
 
 /// プラグインが名前で指定したテーマの色。ANSI の色は bright でない方（`terminal.ansi` の 1〜6）。
@@ -419,6 +428,7 @@ mod tests {
     use super::*;
     use crate::icons::Icon;
     use crate::theme::Theme;
+    use crate::workspace_view::{SIDEBAR_WIDTH, TEXT_MD};
 
     #[test]
     fn highlighted_bars_use_the_highlight_color_and_brighter_text() {
@@ -472,7 +482,7 @@ mod tests {
         }
     }
 
-    /// サイドバーと同じ幅・文字の大きさで、セクション `s` を 1 つ描くだけのビュー。
+    /// サイドバーと同じ幅・文字の大きさで、セクションを 1 つ描くだけのビュー。
     struct SectionView {
         theme: Theme,
         section: Section,
@@ -485,8 +495,8 @@ mod tests {
             _cx: &mut gpui::Context<Self>,
         ) -> impl IntoElement {
             div()
-                .w(px(260.0))
-                .text_size(px(12.0))
+                .w(px(SIDEBAR_WIDTH))
+                .text_size(px(TEXT_MD))
                 .child(render_section(&self.theme, &self.section))
         }
     }
@@ -522,10 +532,7 @@ mod tests {
     fn event(label: &str) -> Event {
         Event {
             label: label.into(),
-            text: None,
-            time: None,
-            icon: None,
-            color: None,
+            ..Default::default()
         }
     }
 
@@ -653,7 +660,7 @@ mod tests {
         // icon の無い行も、ラベルと説明の左端が揃う
         assert_eq!(short.left(), long.left());
         assert_eq!(bounds(cx, "1-1-text").left(), bounds(cx, "1-2-text").left());
-        // 間に card を挟まない別のまとまりは、自分のラベルの幅で揃う
+        // card の外の別のまとまりは、自分のラベルの幅で揃う
         let in_card = bounds(cx, "1-1-text").left() - short.left();
         let alone = bounds(cx, "2-text").left() - bounds(cx, "2-label").left();
         assert!(alone < in_card);
@@ -687,6 +694,9 @@ mod tests {
                 Item::Event(full_event("Bash", "ok", "21:01")),
                 Item::Event(full_event("Bash", &long_text(), "21:01")),
                 Item::Event(full_event("Bash", "ok", "21:01")),
+                Item::Text("x".into()),
+                // 長い text の無い、別のまとまり（label と time の幅の基準）
+                Item::Event(full_event("Bash", "ok", "21:01")),
             ],
         );
         let labels = [1, 2, 3].map(|n| bounds(cx, &format!("{n}-label")));
@@ -698,24 +708,47 @@ mod tests {
         let time = bounds(cx, "2-time");
         assert!(long.right() <= time.left());
         // label と time は縮まない
-        assert_eq!(labels[1].size.width, labels[0].size.width);
-        assert_eq!(time.size.width, bounds(cx, "1-time").size.width);
-        assert!(time.right() <= px(260.0));
+        assert_eq!(labels[1].size.width, bounds(cx, "5-label").size.width);
+        assert_eq!(time.size.width, bounds(cx, "5-time").size.width);
+        assert!(time.right() <= px(SIDEBAR_WIDTH));
+    }
+
+    #[gpui::test]
+    fn line_breaks_are_drawn_as_spaces(cx: &mut gpui::TestAppContext) {
+        let cx = open(
+            cx,
+            vec![
+                Item::Event(full_event("Bash", "ok", "21:01")),
+                Item::Event(full_event("Ba\nsh", "cat <<EOF\nx\r\nEOF", "21:01\n")),
+            ],
+        );
+        for part in ["label", "text", "time"] {
+            assert_eq!(
+                bounds(cx, &format!("2-{part}")).size.height,
+                bounds(cx, &format!("1-{part}")).size.height,
+                "{part}"
+            );
+        }
     }
 
     #[gpui::test]
     fn very_long_labels_do_not_push_the_time_out(cx: &mut gpui::TestAppContext) {
         let cx = open(
             cx,
-            vec![Item::Event(full_event(
-                &"Label".repeat(20),
-                &long_text(),
-                "21:01",
-            ))],
+            vec![
+                Item::Event(full_event(&"Label".repeat(20), &long_text(), "21:01")),
+                Item::Text("x".into()),
+                Item::Event(full_event("Bash", "ok", "21:01")),
+            ],
         );
         let events = bounds(cx, "1-events");
-        assert_eq!(bounds(cx, "1-time").right(), events.right());
-        assert!(bounds(cx, "1-label").size.width <= events.size.width / 2.0);
+        let label = bounds(cx, "1-label");
+        let time = bounds(cx, "1-time");
+        assert_eq!(time.right(), events.right());
+        assert_eq!(time.size.width, bounds(cx, "3-time").size.width);
+        // 長すぎるラベルは折り返さず、1 行に切る
+        assert!(label.size.width <= events.size.width / 2.0);
+        assert_eq!(label.size.height, bounds(cx, "3-label").size.height);
     }
 
     #[gpui::test]

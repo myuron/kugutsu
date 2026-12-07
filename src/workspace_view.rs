@@ -52,7 +52,7 @@ pub(crate) const WORKSPACE_BAR_HEIGHT: f32 = 34.0;
 const TAB_BAR_HEIGHT: f32 = 34.0;
 /// UI の文字の大きさ（補足・本文・見出し）。
 pub(crate) const TEXT_SM: f32 = 11.0;
-const TEXT_MD: f32 = 12.0;
+pub(crate) const TEXT_MD: f32 = 12.0;
 pub(crate) const TEXT_LG: f32 = 13.0;
 /// blocked のアイコンが点滅する周期（working のスピナーは [`spinning`]）。
 const PULSE_PERIOD: Duration = Duration::from_millis(1600);
@@ -67,7 +67,7 @@ const PANE_GAP: f32 = 6.0;
 const PANE_RADIUS: f32 = 8.0;
 const PANE_PADDING: f32 = 6.0;
 const STATUS_LINE_HEIGHT: f32 = 26.0;
-const SIDEBAR_WIDTH: f32 = 260.0;
+pub(crate) const SIDEBAR_WIDTH: f32 = 260.0;
 /// Agent の状態を調べる間隔。
 const AGENT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// キーマップ一覧の後ろに敷く半透明の背景（RGBA）。

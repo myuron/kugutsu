@@ -595,7 +595,7 @@ kugutsu.sidebar.set("agent-timeline", {
 - Items are stacked with 10px gaps, except consecutive `event` items, which are drawn as one list of 20px rows without gaps. Labels of a `bars` item, and labels of consecutive `event` items, share a column as wide as the longest label.
 - `icon` of an `event` is one of `dot`, `circle`, `check`, `alert`, `agent`, `skill`, `compact`, `terminal` and `chat`, drawn with icons bundled with Kugutsu, so it does not depend on the UI font.
 - `color` of an `event` is the color of its icon (the label keeps the text color). It is a name, so the row follows the theme: `red`, `green`, `yellow`, `blue`, `magenta` and `cyan` (from `terminal.ansi`), and `accent`, `error` and `chart_highlight` (see [Themes](#themes)). Without `color`, the icon is drawn in `inactive_foreground`.
-- When a row is too narrow, `text` shrinks first; `label` and `time` are not cut off. Only a label wider than half of the row is cut off with `…`, so that `time` stays inside the sidebar.
+- When a row is too narrow, `text` shrinks first; `label` and `time` are not cut off. Only a label wider than half of the row is cut off with `…`, so that `time` stays inside the sidebar. Line breaks in `label`, `text` and `time` are drawn as spaces, so each event stays one line high.
 - A positive `value` draws at least a 3px fill; `0` draws only the track.
 - `highlight` is the index (from 1) of the bar drawn in `chart_highlight`, with a brighter label and text. The other bars use `chart_fill` (see [Themes](#themes)).
 - Values and texts use tabular figures when the UI font supports them.

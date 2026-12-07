@@ -440,10 +440,7 @@ mod tests {
         assert_eq!(loaded.errors, Vec::<String>::new());
         let event = |label: &str| Event {
             label: label.into(),
-            text: None,
-            time: None,
-            icon: None,
-            color: None,
+            ..Default::default()
         };
         assert_eq!(
             sections(&loaded),

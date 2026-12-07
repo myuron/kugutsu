@@ -546,7 +546,7 @@ end, { desc = "Toggle usage" })
 
 #### Items
 
-Instead of `lines`, a section can hold `items`: cards, stats, headings and horizontal bar charts that Kugutsu draws itself, so amounts line up.
+Instead of `lines`, a section can hold `items`: cards, stats, headings, horizontal bar charts and rows of events that Kugutsu draws itself, so amounts and columns line up.
 
 ```lua
 kugutsu.sidebar.set("ccusage", {
@@ -574,12 +574,32 @@ kugutsu.sidebar.set("ccusage", {
 | `heading` | `text`, optional `value` | A small heading on the left and its value in `chart_highlight` on the right |
 | `bars` | `bars = { { label = "...", value = <number>, text = "..." }, ... }` (`text` is optional), optional `highlight` | One row per bar: the label, a track with a fill of `value` scaled to the largest `value` of the list, and `text` aligned to the right |
 | `text` | `text` | One line of text, like an entry of `lines` |
+| `event` | `label`, optional `text`, `time`, `icon` and `color` | One row: `icon` in `color`, `label` in semibold, `text` dimmed on one line (cut off with `…` when it does not fit), and `time` dimmed and aligned to the right |
 
-- Items are stacked with 10px gaps. Labels of a `bars` item share a column as wide as the longest label.
+Lists of timestamped rows, such as the tool calls of an agent, use `event` items:
+
+```lua
+kugutsu.sidebar.set("agent-timeline", {
+  title = "TIMELINE",
+  items = {
+    { type = "card", items = {
+      { type = "heading", text = "kugutsu", value = "2m ago" },
+      { type = "event", icon = "dot", color = "blue", label = "Bash", text = "cargo test", time = "21:01" },
+      { type = "event", icon = "agent", color = "magenta", label = "Agent", text = "Explore: Find the hooks", time = "20:58" },
+      { type = "event", icon = "compact", color = "yellow", label = "Compact", text = "auto 231k→12k", time = "20:55" },
+    } },
+  },
+})
+```
+
+- Items are stacked with 10px gaps, except consecutive `event` items, which are drawn as one list of 20px rows without gaps. Labels of a `bars` item, and labels of consecutive `event` items, share a column as wide as the longest label.
+- `icon` of an `event` is one of `dot`, `circle`, `check`, `alert`, `agent`, `skill`, `compact`, `terminal` and `chat`, drawn with icons bundled with Kugutsu, so it does not depend on the UI font.
+- `color` of an `event` is the color of its icon (the label keeps the text color). It is a name, so the row follows the theme: `red`, `green`, `yellow`, `blue`, `magenta` and `cyan` (from `terminal.ansi`), and `accent`, `error` and `chart_highlight` (see [Themes](#themes)). Without `color`, the icon is drawn in `inactive_foreground`.
+- When a row is too narrow, `text` shrinks first; `label` and `time` are not cut off. Only a label wider than half of the row is cut off with `…`, so that `time` stays inside the sidebar.
 - A positive `value` draws at least a 3px fill; `0` draws only the track.
 - `highlight` is the index (from 1) of the bar drawn in `chart_highlight`, with a brighter label and text. The other bars use `chart_fill` (see [Themes](#themes)).
 - Values and texts use tabular figures when the UI font supports them.
-- An item without a known `type`, missing or wrongly typed keys, unknown keys, a negative or non-finite `value`, a `highlight` outside `1..#bars`, and a `card` inside a `card` are errors. Errors name the item, e.g. `items[2].bars[1].value`.
+- An item without a known `type`, missing or wrongly typed keys, unknown keys, a negative or non-finite `value`, a `highlight` outside `1..#bars`, a `card` inside a `card`, an empty `label` of an `event`, and an unknown `icon` or `color` are errors. Errors name the item, e.g. `items[2].bars[1].value` or `items[1].items[3].icon: unknown icon 'star'`.
 
 ### Timers
 

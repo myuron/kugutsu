@@ -1054,6 +1054,14 @@ mod tests {
     }
 
     #[gpui::test]
+    fn emphasis_with_wide_characters_is_drawn(cx: &mut TestAppContext) {
+        let (view, _, cx) = open_chat(cx);
+        // run の長さの合計が文字列と合わないと、描くときに panic する
+        append(&view, cx, 0, assistant("x *日本語 abc\nか\u{3099}* y"));
+        assert!(drawn(cx, "chat-item-0-assistant".into()));
+    }
+
+    #[gpui::test]
     fn parts_are_drawn(cx: &mut TestAppContext) {
         let (view, _, cx) = open_chat(cx);
         apply(

@@ -56,6 +56,13 @@ pub struct Segment {
     pub monospaced: bool,
 }
 
+impl Segment {
+    /// 全角文字の区間か。`monospaced` でない区間は 1 文字（と結合文字）だけなので、2 セルなら全角。
+    pub fn is_wide(&self) -> bool {
+        !self.monospaced && self.cells == 2
+    }
+}
+
 /// 画面の 1 行分。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Row {
@@ -389,6 +396,27 @@ mod tests {
             ]
         );
         assert_eq!(snap.rows[0].text(), "aあb ");
+    }
+
+    #[test]
+    fn only_wide_characters_are_wide_segments() {
+        let snap = snapshot_of(8, 1, "abあか\u{3099}e\u{301}".as_bytes());
+        let segments: Vec<_> = snap.rows[0]
+            .segments
+            .iter()
+            .map(|segment| (segment.text.as_str(), segment.is_wide()))
+            .collect();
+        assert_eq!(
+            segments,
+            [
+                // 半角 2 文字の区間も 2 セルだが、全角ではない
+                ("ab", false),
+                ("あ", true),
+                ("か\u{3099}", true),
+                ("e\u{301}", false),
+                (" ", false),
+            ]
+        );
     }
 
     #[test]

@@ -21,6 +21,9 @@ similar = "3.2.1"
 smol = "2"
 toml = "1.2.3"
 unicode-segmentation = "1.13.3"
+# 強調の中の全角文字を立体で描く回避策（src/chat_view/items.rs の split_wide）のため。全角の基準を
+# alacritty_terminal と揃える（同じ版を使う）。回避策と一緒に消せる
+unicode-width = "0.2.3"
 
 # Nix のサンドボックスには `xcrun metal` が無いので、Metal シェーダーは実行時にコンパイルする
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -4,6 +4,8 @@ use gpui::{
     AnyElement, Context, Div, FontStyle, FontWeight, Hsla, SharedString, StyledText, TextRun,
     TextStyle, Window, div, font, prelude::*, px, relative, rgb, svg,
 };
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthChar;
 
 use super::{CARD_RADIUS, ChatView, SMALL, TRANSCRIPT_PADDING};
 use crate::chat::diff::{Diff, DiffLine};
@@ -499,11 +501,36 @@ fn text_runs(
             run.font.weight = FontWeight::BOLD;
         }
         if span.emphasis {
-            run.font.style = FontStyle::Italic;
+            for (len, wide) in split_wide(&span.text) {
+                let mut part = TextRun { len, ..run.clone() };
+                if !wide {
+                    part.font.style = FontStyle::Italic;
+                }
+                runs.push(part);
+            }
+        } else {
+            runs.push(run);
         }
-        runs.push(run);
     }
     (text, runs)
+}
+
+/// `text` を全角文字の連続とそれ以外の連続に分けた、バイト長と全角か。強調の中の全角文字を
+/// 立体で描くために使う。結合文字は前の文字と分けない。
+///
+/// gpui 0.2.2 が Linux で使う cosmic-text 0.14 は、フォールバック先を同じ style のフォントに限る。
+/// CJK フォントは普通は斜体を持たないので、斜体のままだと豆腐になる（pop-os/cosmic-text#114）。
+/// gpui が cosmic-text 0.17 以降を使うようになれば、この回避策は要らない。
+fn split_wide(text: &str) -> Vec<(usize, bool)> {
+    let mut parts: Vec<(usize, bool)> = Vec::new();
+    for grapheme in text.graphemes(true) {
+        let wide = grapheme.chars().next().and_then(|c| c.width()) == Some(2);
+        match parts.last_mut() {
+            Some((len, last)) if *last == wide => *len += grapheme.len(),
+            _ => parts.push((grapheme.len(), wide)),
+        }
+    }
+    parts
 }
 
 #[cfg(test)]
@@ -595,5 +622,75 @@ mod tests {
             background,
         );
         assert_eq!(plain[0].font.weight, FontWeight::BOLD);
+    }
+
+    /// `span` の run の長さと、斜体か。
+    fn run_styles(span: Span) -> Vec<(usize, FontStyle)> {
+        let background = rgb(0x111111).into();
+        let (text, runs) = text_runs(
+            std::slice::from_ref(&span),
+            &TextStyle::default(),
+            &"Mono".into(),
+            background,
+        );
+        assert_eq!(text, span.text);
+        runs.iter().map(|run| (run.len, run.font.style)).collect()
+    }
+
+    #[test]
+    fn wide_characters_in_emphasis_stay_upright() {
+        use FontStyle::{Italic, Normal};
+        let cases: [(&str, &[(usize, FontStyle)]); 7] = [
+            ("ab", &[(2, Italic)]),
+            ("日本", &[(6, Normal)]),
+            ("日a", &[(3, Normal), (1, Italic)]),
+            ("a日", &[(1, Italic), (3, Normal)]),
+            ("a日本b", &[(1, Italic), (6, Normal), (1, Italic)]),
+            // 段落の中の改行は span に "\n" として入る
+            ("日\n本", &[(3, Normal), (1, Italic), (3, Normal)]),
+            // ターミナルと同じく、幅 1 の文字は全角として扱わない
+            ("①ｱ", &[(6, Italic)]),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(
+                run_styles(span(text, false, false, true)),
+                expected,
+                "{text:?}"
+            );
+        }
+        // 強調でなければ分けない
+        assert_eq!(
+            run_styles(span("a日本b", false, false, false)),
+            [(8, Normal)]
+        );
+    }
+
+    #[test]
+    fn emphasis_is_split_at_grapheme_boundaries() {
+        assert_eq!(
+            run_styles(span("か\u{3099}e\u{301}", false, false, true)),
+            [
+                ("か\u{3099}".len(), FontStyle::Normal),
+                ("e\u{301}".len(), FontStyle::Italic)
+            ]
+        );
+    }
+
+    #[test]
+    fn split_emphasis_keeps_the_other_styles() {
+        let mono = SharedString::from("Mono");
+        let background: Hsla = rgb(0x111111).into();
+        let base = TextStyle {
+            color: rgb(0x808080).into(),
+            ..TextStyle::default()
+        };
+        let (_, runs) = text_runs(&[span("a日", true, true, true)], &base, &mono, background);
+        assert_eq!(runs.len(), 2);
+        for run in runs {
+            assert_eq!(run.font.family, mono);
+            assert_eq!(run.font.weight, FontWeight::BOLD);
+            assert_eq!(run.background_color, Some(background));
+            assert_eq!(run.color, base.color);
+        }
     }
 }

@@ -19,7 +19,7 @@ use gpui::{
 use crate::agents::{self, AgentTracker};
 use crate::config::Config;
 use crate::font;
-use crate::terminal::content::{Cursor, Snapshot, Style};
+use crate::terminal::content::{Cursor, Segment, Snapshot, Style};
 use crate::terminal::scroll::{
     self, ButtonAction, ClickReporting, PointerMode, Wheel, WheelAccumulator, WheelMode,
 };
@@ -920,7 +920,7 @@ fn paint_snapshot(
             if is_blank(&segment.text, &segment.style) {
                 continue;
             }
-            let run = text_run(&segment.style, segment.text.len(), &metrics.font);
+            let run = segment_run(segment, &metrics.font);
             // 半角の連続区間はグリフ送り幅をセル幅に固定し、フォールバックグリフでも格子からずれないようにする
             let force_width = segment.monospaced.then_some(cell_width);
             let line = window.text_system().shape_line(
@@ -1028,6 +1028,19 @@ fn is_blank(text: &str, style: &Style) -> bool {
     !style.underline && !style.strikethrough && text.chars().all(|c| c == ' ')
 }
 
+/// 区間の文字の TextRun。全角文字は斜体の指定があっても立体にする。
+///
+/// gpui 0.2.2 が Linux で使う cosmic-text 0.14 は、フォールバック先を同じ style のフォントに限る。
+/// CJK フォントは普通は斜体を持たないので、斜体のままだと豆腐になる（pop-os/cosmic-text#114）。
+/// gpui が cosmic-text 0.17 以降を使うようになれば、この回避策は要らない。
+fn segment_run(segment: &Segment, base_font: &Font) -> TextRun {
+    let style = Style {
+        italic: segment.style.italic && !segment.is_wide(),
+        ..segment.style
+    };
+    text_run(&style, segment.text.len(), base_font)
+}
+
 /// 区間のスタイルを gpui の TextRun に変換する（背景は別途矩形で塗る）。
 fn text_run(style: &Style, len: usize, base_font: &Font) -> TextRun {
     let color: Hsla = rgb(style.fg).into();
@@ -1099,6 +1112,51 @@ mod tests {
         assert_eq!(run.font.style, FontStyle::Italic);
         assert!(run.underline.is_some());
         assert!(run.strikethrough.is_some());
+    }
+
+    #[test]
+    fn italic_wide_characters_stay_upright() {
+        let style = Style {
+            fg: 0x112233,
+            bold: true,
+            italic: true,
+            underline: true,
+            strikethrough: true,
+            ..plain()
+        };
+        let segment = Segment {
+            col: 0,
+            cells: 2,
+            text: "か\u{3099}".into(),
+            style,
+            monospaced: false,
+        };
+        // 斜体のほかの見た目は変わらない
+        let mut expected = text_run(&style, segment.text.len(), &font("Mono"));
+        expected.font.style = FontStyle::Normal;
+        assert_eq!(segment_run(&segment, &font("Mono")), expected);
+    }
+
+    #[test]
+    fn italic_narrow_characters_stay_italic() {
+        let style = Style {
+            italic: true,
+            ..plain()
+        };
+        for (text, cells, monospaced) in [("ab", 2, true), ("e\u{301}", 1, false)] {
+            let segment = Segment {
+                col: 0,
+                cells,
+                text: text.into(),
+                style,
+                monospaced,
+            };
+            assert_eq!(
+                segment_run(&segment, &font("Mono")),
+                text_run(&style, text.len(), &font("Mono")),
+                "{text}"
+            );
+        }
     }
 
     #[test]

@@ -62,6 +62,10 @@ icons! {
     ChevronDown => "chevron-down",
     ArrowUp => "arrow-up",
     Stop => "stop",
+    Dot => "dot",
+    Agent => "agent",
+    Skill => "skill",
+    Compact => "compact",
 }
 
 /// Agent の状態を表すアイコン。色だけでなく形でも区別できるようにする。

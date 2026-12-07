@@ -93,8 +93,8 @@ impl Terminal {
     ) -> io::Result<(Self, UnboundedReceiver<PtyEvent>)> {
         let cwd = options.cwd.map(working_directory).transpose()?;
         // `$PWD` を信じるシェルやツールがずれないよう、作業ディレクトリに合わせる。alacritty は
-        // 環境変数を文字列でしか受け取らないので、UTF-8 でないパスでは設定しない（`kugutsu.view` は
-        // そうしたパスを受け付けない）
+        // 環境変数を文字列でしか受け取らないので、UTF-8 でないパス（分割元から引き継いだもの）では設定
+        // しない。kugutsu の `$PWD` が残るが、シェルは実際のディレクトリと違えば直す
         let env = cwd
             .as_deref()
             .and_then(|cwd| cwd.to_str())
@@ -497,6 +497,24 @@ mod tests {
         );
     }
 
+    /// macOS のファイルシステム（APFS）は UTF-8 でない名前を作れないので Linux だけ。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_cwd_sets_the_working_directory() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = fresh_dir("non-utf8").join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let options = SpawnOptions {
+            cwd: Some(dir.clone()),
+            // シェルが `$PWD` を実際のディレクトリに直していなければ、すぐに終わって読めなくなる
+            ..sh("[ \"$PWD\" -ef . ] && exec sleep 30")
+        };
+        let (terminal, _events) = Terminal::spawn(options, SIZE).unwrap();
+        wait_for_sleep(&terminal);
+        assert_eq!(terminal.cwd_reader()(), Some(dir));
+    }
+
     #[test]
     fn missing_cwd_is_an_error() {
         let dir = fresh_dir("missing-cwd");
@@ -798,6 +816,19 @@ mod tests {
         }
     }
 
+    /// シェルが `exec sleep` し終えるまで待つ。
+    #[cfg(target_os = "linux")]
+    fn wait_for_sleep(terminal: &Terminal) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while terminal
+            .foreground_process()
+            .is_none_or(|process| process.comm != "sleep")
+        {
+            assert!(Instant::now() < deadline, "sleep never became foreground");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn reports_foreground_cwd() {
@@ -838,14 +869,7 @@ mod tests {
             dir.display()
         ));
         let (terminal, _events) = Terminal::spawn(options, SIZE).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while terminal
-            .foreground_process()
-            .is_none_or(|process| process.comm != "sleep")
-        {
-            assert!(Instant::now() < deadline, "sleep never became foreground");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_for_sleep(&terminal);
         assert_eq!(terminal.cwd_reader()(), None);
     }
 

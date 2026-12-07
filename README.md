@@ -80,6 +80,8 @@ Kugutsu uses a tmux-style prefix key. Press the prefix `Ctrl-b`, then press one 
 
 Keys without a binding are discarded after the prefix. The prefix can be changed with `kugutsu.opt.prefix`, and the bindings with `kugutsu.keymap` (see [Key mappings](#key-mappings)).
 
+A pane created by splitting starts in the working directory of the pane that was split: the directory of the program in its foreground, as returned by [`kugutsu.pane.cwd()`](#panes). If that directory cannot be determined or no longer exists, the new pane starts in the directory Kugutsu was launched from, as new tabs and workspaces do.
+
 ### Scrolling
 
 | Input                    | Action                          |

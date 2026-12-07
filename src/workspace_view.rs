@@ -11,7 +11,7 @@ use gpui::{
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -231,7 +231,7 @@ struct Workspace {
 }
 
 impl Workspace {
-    /// 新しいペインは kugutsu を起動したディレクトリで始まるので、報告が来るまではその名前を使う。
+    /// 最初のペインは kugutsu を起動したディレクトリで始まるので、報告が来るまではその名前を使う。
     fn new(first: Pane) -> Self {
         Self {
             tabs: Tabs::new(Tab {
@@ -253,7 +253,7 @@ impl Workspace {
 pub struct WorkspaceView {
     workspaces: Tabs<Workspace>,
     keymap: PrefixKeymap,
-    /// 新しいタブ・ペインで起動するプログラム。
+    /// 新しいタブ・ペインで起動するプログラム。分割では `cwd` だけ分割元のものに変える。
     spawn_options: SpawnOptions,
     /// Agent 一覧のサイドバーを表示するか。
     sidebar_visible: bool,
@@ -749,7 +749,7 @@ impl WorkspaceView {
         ))
     }
 
-    /// 新しいタブ・ペインのターミナルを起動する。
+    /// `spawn_options` のままターミナルを起動する（新しいタブ・workspace のペイン）。
     fn spawn_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Pane> {
         match self.spawn_terminal_pane(self.spawn_options.clone(), window, cx) {
             Ok(pane) => Some(pane),
@@ -758,6 +758,29 @@ impl WorkspaceView {
                 None
             }
         }
+    }
+
+    /// 分割したペインのターミナルを、分割元の作業ディレクトリ `cwd` で起動する。`cwd` が読めなかった
+    /// （`None`）ときや、もう無いなどで起動できないときは、新しいタブと同じ場所で起動する。
+    fn spawn_split_pane(
+        &self,
+        cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Pane> {
+        if cwd.is_some() {
+            let options = SpawnOptions {
+                cwd,
+                ..self.spawn_options.clone()
+            };
+            match self.spawn_terminal_pane(options, window, cx) {
+                Ok(pane) => return Some(pane),
+                Err(err) => {
+                    eprintln!("failed to start terminal in the active pane's directory: {err}");
+                }
+            }
+        }
+        self.spawn_pane(window, cx)
     }
 
     /// チャットビューでの操作を、そのビューを開いた Lua のコールバックに渡す。reload で
@@ -1007,11 +1030,11 @@ impl WorkspaceView {
     }
 
     fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
-        // プラグインのビューを分割して並べるのはまだできない
-        if self.active_tab().and_then(Tab::active_terminal).is_none() {
+        // ターミナルでなければ何もしない（プラグインのビューを分割して並べるのはまだできない）
+        let Some(read_cwd) = self.active_cwd_reader(cx) else {
             return;
-        }
-        let Some(pane) = self.spawn_pane(window, cx) else {
+        };
+        let Some(pane) = self.spawn_split_pane(read_cwd(), window, cx) else {
             return;
         };
         let Some(tab) = self.active_tab_mut() else {
@@ -5971,7 +5994,7 @@ mod tests {
             cx: &'a mut VisualTestContext,
             /// 最初のペインの作業ディレクトリ。
             first: String,
-            /// 以降に開くペインの作業ディレクトリ。
+            /// 以降に開くペインが起動後に `cd` するディレクトリ。
             later: String,
         }
 
@@ -5981,15 +6004,17 @@ mod tests {
         fn open<'a>(cx: &'a mut TestAppContext, name: &str, init_lua: &str) -> Setup<'a> {
             let first = fresh_dir(&format!("{name}-first"));
             let later = fresh_dir(&format!("{name}-later"));
-            let in_dir = |dir: &std::path::Path| SpawnOptions {
-                cwd: Some(dir.to_path_buf()),
+            let first_options = SpawnOptions {
+                cwd: Some(first.clone()),
                 ..sleep_options()
             };
+            // 分割したペインは分割元のディレクトリで始まるので、起動した後で `later` に移す
+            let later_options = sh(format!("cd '{}' && exec sleep 30", later.display()));
             let source = init_lua.to_string();
             let load: ConfigLoader =
                 Rc::new(move || crate::config::evaluate(&source, crate::config::FILE_NAME));
             let (workspace, cx) =
-                open_workspace_with_panes(cx, in_dir(&first), in_dir(&later), load(), load);
+                open_workspace_with_panes(cx, first_options, later_options, load(), load);
             let reader = active_terminal_view(&workspace, cx).read_with(cx, |v, _| v.cwd_reader());
             wait_until(cx, |_| reader().as_deref() == Some(first.as_path()));
             Setup {
@@ -6012,7 +6037,7 @@ mod tests {
                 self.value("cwd")
             }
 
-            /// 新しいペインはすぐに読めるはずだが、念のため `<prefix>w` を押し直しながら待つ。
+            /// 新しいペインは起動した後で `later` に `cd` するので、`<prefix>w` を押し直しながら待つ。
             fn press_until_cwd(&mut self, expected: &str) {
                 let workspace = self.workspace.clone();
                 wait_until(self.cx, |cx| {
@@ -6175,6 +6200,135 @@ mod tests {
             // 新しい Lua state に入れ替わっている
             assert_ne!(runtime(&mut s), before);
             assert_eq!(s.press_and_read_cwd("ctrl-b w"), s.first);
+        }
+    }
+
+    /// 分割したペインは、分割元のペインの作業ディレクトリで始まる。
+    mod split_cwd {
+        use super::*;
+
+        struct Setup<'a> {
+            workspace: Entity<WorkspaceView>,
+            cx: &'a mut VisualTestContext,
+            /// 最初のペインが起動後に `cd` したディレクトリ。
+            first: PathBuf,
+            /// 最初のペインで Enter を押すと `cd` するディレクトリ。
+            moved: PathBuf,
+            /// `spawn_options` の作業ディレクトリ（分割元に従わないペインが始まる場所）。
+            later: PathBuf,
+        }
+
+        /// 最初のペインが `<name>-first` に `cd` し終えたワークスペースを開く。
+        fn open<'a>(cx: &'a mut TestAppContext, name: &str) -> Setup<'a> {
+            let [first, moved, later] =
+                ["first", "moved", "later"].map(|dir| fresh_dir(&format!("{name}-{dir}")));
+            let script = format!(
+                "cd '{}' && read _ && cd '{}' && exec sleep 30",
+                first.display(),
+                moved.display()
+            );
+            let later_options = SpawnOptions {
+                cwd: Some(later.clone()),
+                ..sleep_options()
+            };
+            let (workspace, cx) = open_workspace_reporting(cx, sh(script), later_options);
+            let mut setup = Setup {
+                workspace,
+                cx,
+                first: first.clone(),
+                moved,
+                later,
+            };
+            setup.wait_for_active_cwd(&first);
+            setup
+        }
+
+        impl Setup<'_> {
+            /// アクティブなペインの作業ディレクトリが `expected` になるまで待つ。
+            fn wait_for_active_cwd(&mut self, expected: &Path) {
+                let view = active_terminal_view(&self.workspace, self.cx);
+                self.wait_for_cwd(&view, expected);
+            }
+
+            fn wait_for_cwd(&mut self, view: &Entity<TerminalView>, expected: &Path) {
+                let reader = view.read_with(self.cx, |view, _| view.cwd_reader());
+                wait_for(self.cx, |_| {
+                    let cwd = reader();
+                    if cwd.as_deref() == Some(expected) {
+                        Ok(())
+                    } else {
+                        Err(format!("in {cwd:?}, expected {expected:?}"))
+                    }
+                });
+            }
+        }
+
+        #[gpui::test]
+        fn new_tabs_and_workspaces_do_not_follow_the_active_pane(cx: &mut TestAppContext) {
+            let mut s = open(cx, "split-new-tab");
+            let (first, later) = (s.first.clone(), s.later.clone());
+            s.cx.simulate_keystrokes("ctrl-b c");
+            assert_eq!(active_tab_count(&s.workspace, s.cx), 2);
+            s.wait_for_active_cwd(&later);
+            s.cx.simulate_keystrokes("ctrl-b p");
+            s.wait_for_active_cwd(&first);
+            s.cx.simulate_keystrokes("ctrl-b shift-c");
+            assert_eq!(workspace_count(&s.workspace, s.cx), 2);
+            s.wait_for_active_cwd(&later);
+        }
+
+        #[gpui::test]
+        fn split_starts_in_the_active_panes_directory(cx: &mut TestAppContext) {
+            let mut s = open(cx, "split-active");
+            let first = s.first.clone();
+            for (keys, panes) in [("ctrl-b v", 2), ("ctrl-b s", 3)] {
+                s.cx.simulate_keystrokes(keys);
+                assert_eq!(active_pane_count(&s.workspace, s.cx), panes);
+                s.wait_for_active_cwd(&first);
+            }
+        }
+
+        #[gpui::test]
+        fn split_follows_the_active_pane_not_the_first_one(cx: &mut TestAppContext) {
+            let mut s = open(cx, "split-follow");
+            let (first, moved) = (s.first.clone(), s.moved.clone());
+            s.cx.simulate_keystrokes("ctrl-b v");
+            s.wait_for_active_cwd(&first);
+            // 最初のペインだけを `moved` に移す
+            s.cx.simulate_keystrokes("ctrl-b h enter");
+            s.wait_for_active_cwd(&moved);
+            s.cx.simulate_keystrokes("ctrl-b l ctrl-b s");
+            assert_eq!(active_pane_count(&s.workspace, s.cx), 3);
+            s.wait_for_active_cwd(&first);
+            s.cx.simulate_keystrokes("ctrl-b h ctrl-b s");
+            assert_eq!(active_pane_count(&s.workspace, s.cx), 4);
+            s.wait_for_active_cwd(&moved);
+        }
+
+        /// 読めたディレクトリが kugutsu から開けない場合。`split` からこの経路を通るかは OS による
+        /// （Linux では消えたディレクトリは読めない）ので、直接呼ぶ。
+        #[gpui::test]
+        fn spawn_split_pane_retries_without_a_missing_directory(cx: &mut TestAppContext) {
+            let mut s = open(cx, "split-missing");
+            let (missing, later) = (s.first.join("nope"), s.later.clone());
+            let pane = s
+                .workspace
+                .update_in(s.cx, |w, window, cx| {
+                    w.spawn_split_pane(Some(missing), window, cx)
+                })
+                .expect("a pane opens without the directory");
+            let view = pane.terminal().cloned().expect("terminal pane");
+            s.wait_for_cwd(&view, &later);
+        }
+
+        #[gpui::test]
+        fn split_falls_back_when_the_directory_was_removed(cx: &mut TestAppContext) {
+            let mut s = open(cx, "split-removed");
+            let later = s.later.clone();
+            std::fs::remove_dir(&s.first).unwrap();
+            s.cx.simulate_keystrokes("ctrl-b v");
+            assert_eq!(active_pane_count(&s.workspace, s.cx), 2);
+            s.wait_for_active_cwd(&later);
         }
     }
 }

@@ -4,6 +4,8 @@
 
 use std::collections::HashSet;
 
+use crate::icons::Icon;
+
 /// サイドバーの 1 セクション。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Section {
@@ -39,6 +41,33 @@ pub enum Item {
     },
     /// `lines` の 1 行と同じ。
     Text(String),
+    /// アイコン・ラベル・薄い説明・右揃えの時刻の 1 行。
+    Event(Event),
+}
+
+/// `event` の項目。連続する event はラベルの列を共有する。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    pub label: String,
+    pub text: Option<String>,
+    pub time: Option<String>,
+    pub icon: Option<Icon>,
+    /// アイコンの色。`None` なら `inactive_foreground`。
+    pub color: Option<ThemeColor>,
+}
+
+/// プラグインが名前で指定する、テーマの色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeColor {
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    Accent,
+    Error,
+    ChartHighlight,
 }
 
 /// 横棒グラフの 1 本。`value` は 0 以上の有限の数。

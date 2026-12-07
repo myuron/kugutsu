@@ -1359,7 +1359,7 @@ impl WorkspaceView {
         let ui = &self.config.theme.ui;
         let sections: Vec<_> = sidebar
             .visible()
-            .map(|section| render_section(ui, section))
+            .map(|section| render_section(&self.config.theme, section))
             .collect();
         if sections.is_empty() {
             return None;
@@ -2212,7 +2212,7 @@ fn bar_item(
 }
 
 /// 同梱の SVG アイコン（色は `text_color` で付ける）。
-fn icon(icon: Icon, size: f32) -> Svg {
+pub(crate) fn icon(icon: Icon, size: f32) -> Svg {
     svg().path(icon.path()).flex_none().size(px(size))
 }
 
@@ -4859,6 +4859,41 @@ mod tests {
         let other = bounds(cx, "plugin-section-u-item-2-2-bar-2-text");
         assert_eq!(text.right(), other.right());
         assert!(text.left() > tracks[0].right());
+    }
+
+    #[gpui::test]
+    fn event_items_are_drawn_in_the_plugin_sidebar(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with_init_lua(
+            cx,
+            r#"kugutsu.sidebar.set("t", { title = "T", items = {
+              { type = "card", items = {
+                { type = "heading", text = "kugutsu", value = "2m ago" },
+                { type = "event", icon = "agent", color = "magenta", label = "Agent",
+                  text = "Explore: Find the hooks", time = "20:58" },
+                { type = "event", icon = "dot", label = "Bash", text = "cargo test", time = "21:01" },
+              } },
+            } })"#,
+        );
+        cx.run_until_parked();
+        let theme = workspace.read_with(cx, |w, _| w.config.theme.clone());
+        let magenta = theme.terminal.ansi[5];
+        assert_ne!(magenta, theme.ui.inactive_foreground);
+        let card = bounds(cx, "plugin-section-t-item-1");
+        let label = bounds(cx, "plugin-section-t-item-1-2-label");
+        assert!(card.contains(&label.center()));
+        assert!(bounds(cx, "plugin-section-t-item-1-1").bottom() <= label.top());
+        let icon = |n: usize, color: u32| {
+            crate::test_support::selector(format!("plugin-section-t-item-1-{n}-icon-{color:06x}"))
+        };
+        assert!(cx.debug_bounds(icon(2, magenta)).is_some());
+        assert!(
+            cx.debug_bounds(icon(3, theme.ui.inactive_foreground))
+                .is_some()
+        );
+        assert_eq!(
+            bounds(cx, "plugin-section-t-item-1-2-text").left(),
+            bounds(cx, "plugin-section-t-item-1-3-text").left()
+        );
     }
 
     /// `kugutsu.view` で開くプラグインのビュー。

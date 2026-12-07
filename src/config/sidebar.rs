@@ -9,7 +9,34 @@ use mlua::{Lua, Table, Value};
 
 use super::fields::{Fields, field, key_text, list, value_text};
 use super::lua::lua_type_name;
-use crate::sidebar::{Bar, Body, Item, Section, Sidebar};
+use crate::icons::Icon;
+use crate::sidebar::{Bar, Body, Event, Item, Section, Sidebar, ThemeColor};
+
+/// `event` の `icon` に指定できる名前。UI の内部のアイコンは公開しない。
+const EVENT_ICONS: &[(&str, Icon)] = &[
+    ("dot", Icon::Dot),
+    ("circle", Icon::Circle),
+    ("check", Icon::Check),
+    ("alert", Icon::Alert),
+    ("agent", Icon::Agent),
+    ("skill", Icon::Skill),
+    ("compact", Icon::Compact),
+    ("terminal", Icon::Terminal),
+    ("chat", Icon::Chat),
+];
+
+/// `color` に指定できる名前。hex ではなく名前なので、ユーザーのテーマに従う。
+const COLORS: &[(&str, ThemeColor)] = &[
+    ("red", ThemeColor::Red),
+    ("green", ThemeColor::Green),
+    ("yellow", ThemeColor::Yellow),
+    ("blue", ThemeColor::Blue),
+    ("magenta", ThemeColor::Magenta),
+    ("cyan", ThemeColor::Cyan),
+    ("accent", ThemeColor::Accent),
+    ("error", ThemeColor::Error),
+    ("chart_highlight", ThemeColor::ChartHighlight),
+];
 
 /// Lua の関数とビューが共有するサイドバー。Lua の値は持たないので循環参照にならない。
 pub type SharedSidebar = Rc<RefCell<Sidebar>>;
@@ -131,6 +158,7 @@ fn parse_item(value: &Value, path: &str, in_card: bool) -> Result<Item, String> 
         "heading" => &["type", "text", "value"],
         "bars" => &["type", "bars", "highlight"],
         "text" => &["type", "text"],
+        "event" => &["type", "label", "text", "time", "icon", "color"],
         other => return Err(format!("{path}.type: unknown type '{other}'")),
     };
     fields.only(keys)?;
@@ -169,8 +197,50 @@ fn parse_item(value: &Value, path: &str, in_card: bool) -> Result<Item, String> 
             };
             Item::Bars { bars, highlight }
         }
+        "event" => Item::Event(parse_event(&fields)?),
         _ => Item::Text(fields.string("text")?),
     })
+}
+
+/// `event` の項目。キーは確かめ済み。
+fn parse_event(fields: &Fields) -> Result<Event, String> {
+    let path = fields.path();
+    let label = fields.string("label")?;
+    if label.is_empty() {
+        return Err(format!(
+            "{path}.label: expected a non-empty string, got an empty string"
+        ));
+    }
+    Ok(Event {
+        label,
+        text: fields.optional_string("text")?,
+        time: fields.optional_string("time")?,
+        icon: optional_named(fields, "icon", EVENT_ICONS)?,
+        color: optional_named(fields, "color", COLORS)?,
+    })
+}
+
+/// キー `key` の名前を `table` から引く。無ければ `None`、知らない名前ならエラー。
+fn optional_named<T: Copy>(
+    fields: &Fields,
+    key: &str,
+    table: &[(&str, T)],
+) -> Result<Option<T>, String> {
+    let Some(name) = fields.optional_string(key)? else {
+        return Ok(None);
+    };
+    table
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .map(|&(_, value)| Some(value))
+        .ok_or_else(|| {
+            let names: Vec<_> = table.iter().map(|(name, _)| *name).collect();
+            format!(
+                "{}.{key}: unknown {key} '{name}' (expected one of: {})",
+                fields.path(),
+                names.join(", ")
+            )
+        })
 }
 
 /// 横棒グラフの 1 本。
@@ -221,7 +291,8 @@ mod tests {
     use std::collections::HashSet;
 
     use crate::config::{Loaded, evaluate};
-    use crate::sidebar::{Bar, Body, Item, Section};
+    use crate::icons::Icon;
+    use crate::sidebar::{Bar, Body, Event, Item, Section, ThemeColor};
 
     fn eval(source: &str) -> Loaded {
         evaluate(source, "init.lua")
@@ -316,6 +387,175 @@ mod tests {
                 ]),
             }]
         );
+    }
+
+    #[test]
+    fn event_names_map_to_icons_and_colors() {
+        assert_eq!(
+            super::EVENT_ICONS,
+            [
+                ("dot", Icon::Dot),
+                ("circle", Icon::Circle),
+                ("check", Icon::Check),
+                ("alert", Icon::Alert),
+                ("agent", Icon::Agent),
+                ("skill", Icon::Skill),
+                ("compact", Icon::Compact),
+                ("terminal", Icon::Terminal),
+                ("chat", Icon::Chat),
+            ]
+        );
+        assert_eq!(
+            super::COLORS,
+            [
+                ("red", ThemeColor::Red),
+                ("green", ThemeColor::Green),
+                ("yellow", ThemeColor::Yellow),
+                ("blue", ThemeColor::Blue),
+                ("magenta", ThemeColor::Magenta),
+                ("cyan", ThemeColor::Cyan),
+                ("accent", ThemeColor::Accent),
+                ("error", ThemeColor::Error),
+                ("chart_highlight", ThemeColor::ChartHighlight),
+            ]
+        );
+    }
+
+    #[test]
+    fn set_accepts_event_items() {
+        let loaded = eval(
+            r#"kugutsu.sidebar.set("timeline", {
+              title = "TIMELINE",
+              items = {
+                { type = "event", icon = "agent", color = "magenta", label = "Agent",
+                  text = "Explore: Find the hooks", time = "20:58" },
+                { type = "card", items = {
+                  { type = "heading", text = "kugutsu" },
+                  { type = "event", label = "Bash" },
+                  { type = "event", label = "Edit", text = "", time = "" },
+                } },
+              },
+            })"#,
+        );
+        assert_eq!(loaded.errors, Vec::<String>::new());
+        let event = |label: &str| Event {
+            label: label.into(),
+            text: None,
+            time: None,
+            icon: None,
+            color: None,
+        };
+        assert_eq!(
+            sections(&loaded),
+            [Section {
+                id: "timeline".into(),
+                title: "TIMELINE".into(),
+                body: Body::Items(vec![
+                    Item::Event(Event {
+                        text: Some("Explore: Find the hooks".into()),
+                        time: Some("20:58".into()),
+                        icon: Some(Icon::Agent),
+                        color: Some(ThemeColor::Magenta),
+                        ..event("Agent")
+                    }),
+                    Item::Card(vec![
+                        Item::Heading {
+                            text: "kugutsu".into(),
+                            value: None,
+                        },
+                        Item::Event(event("Bash")),
+                        Item::Event(Event {
+                            text: Some(String::new()),
+                            time: Some(String::new()),
+                            ..event("Edit")
+                        }),
+                    ]),
+                ]),
+            }]
+        );
+    }
+
+    #[test]
+    fn invalid_event_items_are_errors() {
+        let set = |items: &str| {
+            format!(r#"kugutsu.sidebar.set("a", {{ title = "A", items = {items} }})"#)
+        };
+        let prefix = "kugutsu.sidebar.set: a: ";
+        let icons =
+            "expected one of: dot, circle, check, alert, agent, skill, compact, terminal, chat";
+        let colors = "expected one of: red, green, yellow, blue, magenta, cyan, accent, error, chart_highlight";
+        for (items, expected) in [
+            (
+                r#"{ { type = "event", label = "L", foo = "x" } }"#,
+                "items[1]: unknown key 'foo'".to_string(),
+            ),
+            (
+                r#"{ { type = "event", text = "T" } }"#,
+                "items[1].label: missing".into(),
+            ),
+            (
+                r#"{ { type = "event", label = "" } }"#,
+                "items[1].label: expected a non-empty string, got an empty string".into(),
+            ),
+            (
+                r#"{ { type = "event", label = 1 } }"#,
+                "items[1].label: expected string, got number".into(),
+            ),
+            (
+                r#"{ { type = "event", label = "L", text = 1 } }"#,
+                "items[1].text: expected string, got number".into(),
+            ),
+            (
+                r#"{ { type = "event", label = "L", time = 1 } }"#,
+                "items[1].time: expected string, got number".into(),
+            ),
+            (
+                r#"{ { type = "event", label = "L", icon = 1 } }"#,
+                "items[1].icon: expected string, got number".into(),
+            ),
+            (
+                r#"{ { type = "event", label = "L", color = 1 } }"#,
+                "items[1].color: expected string, got number".into(),
+            ),
+            (
+                r#"{ { type = "card", items = {
+                  { type = "text", text = "a" },
+                  { type = "text", text = "b" },
+                  { type = "event", label = "L", icon = "star" },
+                } } }"#,
+                format!("items[1].items[3].icon: unknown icon 'star' ({icons})"),
+            ),
+            (
+                r#"{ { type = "event", label = "L", icon = "spinner" } }"#,
+                format!("items[1].icon: unknown icon 'spinner' ({icons})"),
+            ),
+            (
+                r#"{ { type = "event", label = "L", icon = "chevron-left" } }"#,
+                format!("items[1].icon: unknown icon 'chevron-left' ({icons})"),
+            ),
+            (
+                r#"{ { type = "event", label = "L", icon = "Dot" } }"#,
+                format!("items[1].icon: unknown icon 'Dot' ({icons})"),
+            ),
+            (
+                r#"{ { type = "event", label = "L", icon = "" } }"#,
+                format!("items[1].icon: unknown icon '' ({icons})"),
+            ),
+            (
+                r#"{ { type = "event", label = "L", color = "pink" } }"#,
+                format!("items[1].color: unknown color 'pink' ({colors})"),
+            ),
+            (
+                r#"{ { type = "event", label = "L", color = "Red" } }"#,
+                format!("items[1].color: unknown color 'Red' ({colors})"),
+            ),
+            (
+                r#"{ { type = "event", label = "L", color = "" } }"#,
+                format!("items[1].color: unknown color '' ({colors})"),
+            ),
+        ] {
+            assert_error(&set(items), &format!("{prefix}{expected}"));
+        }
     }
 
     #[test]

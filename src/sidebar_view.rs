@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use gpui::{AnyElement, FontFeatures, FontWeight, div, prelude::*, px, relative, rgb};
 
-use crate::icons::Icon;
 use crate::sidebar::{Bar, Body, Event, Item, Section, ThemeColor, fractions};
 use crate::theme::{Theme, UiColors};
 use crate::workspace_view::{TEXT_LG, TEXT_SM, WORKSPACE_BAR_HEIGHT, icon};
@@ -418,6 +417,7 @@ fn tabular<E: Styled>(mut element: E) -> E {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::icons::Icon;
     use crate::theme::Theme;
 
     #[test]
